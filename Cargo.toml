@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/frame", "crates/kitty"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+authors = ["tmplay contributors"]
+publish = false
+
+# The dependency ring, in the order it is allowed to point.
+#
+# `frame` is geometry and pixels: it sees nothing. `kitty` is the protocol
+# encoder and also sees nothing, because an encoder that could touch a terminal
+# would be untestable. `media` will see `frame`; `terminal`, `audio` and `kitty`
+# stay independent of one another. `player` is the only crate that sees all of
+# them, and `tmplay` is the binary on top. A crate that needs something from a
+# crate to its right is a design error, not a manifest to edit (ADR 001).
+#
+# A crate is created when its first real content exists, not when the plan names
+# it. `frame` and `kitty` are here because they are implemented; `terminal`,
+# `media`, `audio`, `player`, `tmplay` and `testkit` join in the milestones that
+# give them working code (ADR 001).
+[workspace.dependencies]
+frame = { path = "crates/frame" }
+kitty = { path = "crates/kitty" }
+
+# The protocol requires base64, and zlib is the only compression it defines.
+base64 = "0.22"
+miniz_oxide = "0.9"
+
+# media (M3): in-process decode through the safe FFmpeg wrapper. It is linked,
+# never spawned as a child process (ADR 003). No avdevice or avfilter: the
+# player demuxes, decodes, scales and resamples, and nothing else. Uncommented
+# by the milestone that creates the crate, so the M0 graph carries no C
+# toolchain.
+# ffmpeg-next = { version = "9.1", default-features = false, features = [
+#     "codec",
+#     "format",
+#     "software-scaling",
+#     "software-resampling",
+# ] }
+
+# Test-only.
+proptest = "1"
+
+[workspace.lints.rust]
+# A media player has no reason to own raw memory. The one future exception is
+# the tty layer, and it will carry a module-level allow with a SAFETY note and
+# an ADR, the way the sibling projects confine their pty code (ADR 001).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Ratchet, not a resting place. Both are warnings now so a new call site is
+# visible in review; convert them as the crates land.
+unwrap_used = "warn"
+expect_used = "warn"
+# Timestamps, geometry and frame pacing are integer or rational. Audio DSP is
+# the only place a float is allowed, and that crate will carry a scoped allow
+# with the reason (ADR 004).
+float_arithmetic = "deny"
+
+# MSVC refuses a program database larger than 4 GB (LNK1140). Line tables keep a
+# panic's file and line; only variable inspection is traded away, and only for
+# tests. The dev profile keeps optimisation at 1 so a frame pipeline is usable
+# without a release build.
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.test]
+debug = 1

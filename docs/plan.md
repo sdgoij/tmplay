@@ -1,0 +1,692 @@
+# tmplay implementation plan
+
+Status: M0 complete. `crates/frame` and `crates/kitty` are implemented and
+gated; the remaining crates land in the milestones below.
+
+## Goal
+
+`tmplay my-amazing-video.mp4` opens the file and plays it in the terminal the
+command was run from: video scaled to the cell grid through the kitty graphics
+protocol, audio through the default output device, `q` quits and the screen is
+restored exactly.
+
+The player is a normal foreground program. It does not need a GUI toolkit, a
+daemon, a server, or a terminal-specific patch; it needs a terminal that speaks
+the protocol, and the protocol is detected, not guessed from `$TERM`.
+
+## The command
+
+```sh
+tmplay my-amazing-video.mp4
+tmplay --fps 24 --start 00:01:30 --loop talk.mkv
+tmplay --protocol halfblock fallback.webm
+tmplay --probe
+```
+
+While playing:
+
+| Key | Action |
+|---|---|
+| `q`, `Esc` | Quit and restore the screen |
+| `Space`, `p` | Pause / resume |
+| `←`, `→` | Seek −5 s / +5 s |
+| `Shift+←`, `Shift+→` | Seek −1 s / +1 s |
+| `j`, `l` | Seek −10 s / +10 s |
+| `0`–`9` | Seek to 0%–90% |
+| `↑`, `↓` | Volume ±5% |
+| `m` | Mute |
+| `f` | Toggle fit / stretch |
+| `s` | Toggle the status row |
+| `c` | Cycle compression off / fast / best |
+| `[`, `]` | Decrease / increase the frame-rate cap |
+| `?` | Help overlay |
+
+The status row is the last terminal row and is plain text, not an image:
+`▶ 00:12 / 03:45   30 fps   kitty   zlib   fit`. Keeping it outside the image
+avoids depending on negative z-index blending and keeps the OSD legible on
+every terminal.
+
+## Scope
+
+v1 decodes local files through linked FFmpeg, plays one file at a time, and
+supports video plus stereo audio. It does not implement playlists, subtitles,
+network streams, HDR tone mapping, or hardware decoding. Those are listed as
+future work, not hidden options.
+
+## Terminal support and detection
+
+The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,
+Warp, wayst, iTerm2, xterm.js and a patched `st`. Inside tmux it needs
+`allow-passthrough on` (tmux 3.3+). Windows Terminal, Alacritty and GNOME
+Terminal do not implement it; they get the half-block fallback.
+
+Detection is the specification's procedure, not a name table:
+
+1. Send the support query followed by primary device attributes:
+   ```
+   ESC _ G i=31,s=1,v=1,a=q,t=d,f=24;AAAA ESC \
+   CSI c
+   ```
+2. Send feature queries for the actions and keys the player will use:
+   ```
+   ESC _ G a=q,i=32,e=T,U=1,C=1 ESC \
+   ESC _ G a=q,i=33,e=f ESC \
+   ESC _ G a=q,i=34,e=a ESC \
+   ESC _ G i=35,e=c ESC \
+   ```
+   `e=T` confirms transmit-and-display, `U=1` Unicode placeholders, `C=1` the
+   no-cursor-move policy, `e=f`/`e=a`/`e=c` animation. v1 requires `e=T` and
+   `C=1`; it does not require animation.
+3. A graphics reply with `i=31` before the device-attributes reply means the
+   protocol is present. A device-attributes reply without it means it is not.
+4. Read replies until the device-attributes reply, with a bounded timeout
+   (150 ms). A timeout is "unknown", which is treated as unsupported for
+   auto-detection and reported by `--probe`.
+
+The reader must classify replies instead of discarding them: the same stdin
+stream carries the user's keystrokes. The terminal crate owns one buffer and
+one parser for `CSI 4;…t`, `CSI 6;…t`, `CSI 8;…t`, `CSI ?…c`, `ESC _ G … ESC \`
+and ordinary input events.
+
+## Geometry
+
+The terminal is measured in cells and pixels:
+
+- `CSI 14 t` → `CSI 4;<height>;<width> t`, the text area in pixels.
+- `CSI 16 t` → `CSI 6;<height>;<width> t`, one cell in pixels. Less widely
+  implemented; when absent, cell size is `ceil(pixel / cells)`.
+- `CSI 18 t` → `CSI 8;<rows>;<cols> t`, the text area in cells.
+- `crossterm::terminal::size` is the fallback for rows/columns; `rustix`'s
+  `TIOCGWINSZ` supplies `ws_xpixel`/`ws_ypixel` on Unix when the terminal does
+  not answer `CSI 14 t`.
+- `--cell-size WxH` and `TMPLAY_CELL_SIZE=WxH` override the probe. Without a
+  pixel reply the fallback is 10×20; `--probe` prints which source was used.
+
+The layout is computed once per size and once per resize:
+
+```text
+status row           1 row, omitted by --no-status
+video area           rows - status rows
+area pixels          (columns * cell_width, video_rows * cell_height)
+image pixels         frame::fit(source, area_pixels, Contain | Stretch)
+image cells          ceil(image_pixels / cell) clamped to the video area
+origin cell          ((columns - image_columns) / 2,
+                      (video_rows - image_rows) / 2)
+```
+
+The image is placed at the origin cell with `C=1`, and the cursor is left
+there. Every later frame replaces the image at the same anchor, so no escape
+sequence per frame moves the cursor. `frame::fit_cells` is the tested function
+that performs the cell conversion; it is already in `crates/frame`.
+
+A resize is a restart, not a stretch: delete the image, recompute the layout,
+restart the decoder at the current media time, and keep the same clock base.
+The alternative (decode at a fixed maximum and rescale in the client) is kept
+as a fallback if restart latency proves visible.
+
+## Kitty graphics protocol mapping
+
+The encoder is `crates/kitty`; it is pure and builds bytes. The player writes
+them. The choices below are recorded in [ADR 006](adr/0006-kitty-encoding.md).
+
+### Transmit and display one frame
+
+```text
+ESC _ G a=T,f=24,s=<w>,v=<h>,i=<id>,p=1,c=<cols>,r=<rows>,C=1,N=1,o=z,m=<more>,q=2;<base64 chunk>ESC \
+ESC _ G m=<more>,q=2;<base64 chunk>ESC \
+...
+ESC _ G m=0,q=2;<base64 chunk>ESC \
+```
+
+- `f=24` RGB24. Video has no alpha, and 24-bit saves a quarter of the payload.
+  PNG (`f=100`) is kept for still images and future screenshots, not frames.
+- `i=<id>` is allocated once per image. `p=1` gives the placement an id so a
+  retransmission replaces the same placement.
+- `c`, `r` are the cell rectangle from the layout; the terminal scales the
+  image into it and letterboxes rather than distorting when both are present.
+- `C=1` leaves the cursor alone. The cursor is positioned once, before the
+  first frame.
+- `N=1` is the transient usage hint: a replaced video frame is the first data
+  the terminal may evict under quota pressure.
+- `o=z` is optional. Default is zlib level 1: video frames compress poorly, and
+  the CPU is better spent on the next decode. `--compress best` selects 9 for
+  a still image or a slow link; `--compress off` removes the deflate cost.
+- `q=2` suppresses both success and error replies. Setup commands use `q=1` so
+  an error is visible; only media frames are quiet.
+- Chunks are at most 4096 base64 bytes and a multiple of 4 except the last.
+  Only the first chunk carries control data; continuations carry `m` and
+  optionally `q`. The encoder enforces both, and a property test reassembles
+  arbitrary frames.
+- `t=d` (direct) is the default and is omitted.
+
+### Replacing frames
+
+The specification says retransmitting an image id deletes the old image and
+all its placements, and the new data is not displayed until a placement is
+created. `a=T` transmits and places in one command. The first implementation
+reuses one id and one placement id, which is the smallest number of commands
+per frame.
+
+If a real terminal shows a flash between the delete and the new placement, the
+fallback is two image ids with an increasing z-index, or `a=t` followed
+immediately by `a=p`; both are measured in M2 before being adopted. A third
+option, terminal-driven animation frames (`a=f` plus `a=a,c=<frame>`), is
+rejected for v1: a long video would fill the terminal's frame quota, and seeks
+would need frame renumbering.
+
+### Cleanup
+
+Every image id the player creates is deleted with the uppercase form on exit:
+
+```text
+ESC _ G a=d,d=I,i=<id>,q=2 ESC \
+```
+
+A panic hook writes the same sequence, shows the cursor, leaves the alternate
+screen and disables raw mode before the default hook prints. `Drop` does the
+same on a normal return. A `SIGTERM` handler sets the quit flag; `SIGKILL`
+cannot be handled and the terminal's own reset (`reset`, `stty sane`) is the
+documented recovery.
+
+### tmux
+
+When `$TMUX` is set, each APC is wrapped for tmux's passthrough:
+
+- every `ESC` inside the APC body becomes `ESC ESC`;
+- the result is `ESC P tmux; <escaped APC> ESC \`;
+- tmux must have `set -g allow-passthrough on`.
+
+The wrapper is a byte transform with a unit test; it never parses the APC. A
+tmux older than 3.3 gets the half-block fallback with a named warning.
+
+## Media pipeline
+
+Decoding is in-process through `ffmpeg-next`, the safe wrapper over
+`libavformat`, `libavcodec`, `libswscale` and `libswresample` (ADR 003). There
+is no `ffmpeg`/`ffprobe` sidecar and no rawvideo pipe. One demux/decode thread
+per playback owns the input context and both decoders.
+
+### Probe
+
+`ffmpeg::format::input(path)` opens the container. The player reads:
+
+- `input.duration()` for the OSD and the end condition, converted from
+  `AV_TIME_BASE` with integer math;
+- the first video stream's `width`, `height`, `time_base`, `avg_frame_rate`,
+  `r_frame_rate`, `duration`, and display-matrix or `rotate` metadata;
+- the first audio stream's `sample_rate`, `channels`, `channel_layout` and
+  `codec_id`;
+- whether a decoder exists for each stream's codec (`codec::decoder::find`).
+
+Rotation is applied to the display geometry: ±90° swaps width and height. The
+decoder's own output is used as-is; no autorotate filter is inserted.
+
+### Demux and decode
+
+One thread reads `input.packets()` and routes each packet to the video or audio
+decoder by its stream index:
+
+```text
+packet -> video decoder -> swscale(win_x, win_y, RGB24) -> bounded video queue
+       -> audio decoder -> swresample(f32, 48 kHz, stereo) -> audio ring
+```
+
+- `send_packet`/`receive_frame` loops handle `EAGAIN` and end-of-stream; both
+  decoders are flushed at EOF.
+- The video scaler is built once per geometry with
+  `software::scaling::Context::get(..., Pixel::RGB24, width, height,
+  Flags::BILINEAR)` and reused for every frame. The output is exactly the
+  rectangle the terminal layout asks for; the encoder never rescales.
+- A video frame becomes `VideoFrame { pts_micros, data: Vec<u8> }` with the
+  packed RGB24 bytes. The first implementation copies out of the
+  `ffmpeg::Frame` because the decoder reuses its buffers; a borrowed view is a
+  measured optimisation.
+- Audio is resampled to interleaved f32, 48 kHz, stereo. Planar input is
+  handled by `swresample`, not by a hand-written loop.
+- Seeking sends a command to the decode thread: `input.seek(target_avts,
+  AVSEEK_FLAG_BACKWARD)`, `decoder.flush()` for both codecs, then decode and
+  discard frames whose PTS is before the target. The clock base is reset to the
+  target after the first post-seek frame arrives.
+- A stream with no usable PTS falls back to `index / avg_frame_rate`; the
+  fallback is recorded in the decode diagnostics.
+
+The video queue is a bounded `sync_channel(3)`. A full queue blocks the decode
+thread, which bounds memory and lets the scheduler drop late frames instead of
+accumulating them. The audio ring is never dropped from; a full ring blocks the
+decode thread. `--fps` is a presentation cap (the scheduler skips frames), not a
+decoder filter, so VFR files keep their real timing.
+
+### Audio
+
+The audio decoder feeds a single-producer/single-consumer ring buffer
+(`ringbuf`) sized for one second of 48 kHz stereo f32. The `cpal` callback
+drains it; if it is empty it writes silence and counts the frames it hands to
+the device. The decode thread blocks on a full ring rather than dropping
+samples: an audio gap is more noticeable than a dropped video frame.
+
+### Backpressure and dropping
+
+- The video queue is bounded. If the terminal cannot accept frames, the
+  decode thread blocks and the clock runs ahead; the scheduler then drops every
+  frame whose timestamp is more than 1.5 frame intervals behind the clock.
+- The audio ring is never dropped from. If it is full, the decode thread waits.
+- If stdout returns `EPIPE` (the terminal closed), the player exits 141 after
+  attempting cleanup.
+
+## Playback and synchronisation
+
+The master clock is the audio device playhead when audio is enabled and the
+file has an audio stream; otherwise it is a monotonic clock (ADR 004).
+
+```text
+clock.now() = start_offset + (frames_consumed / sample_rate)   // audio
+            = start_offset + elapsed_since(Instant::now())      // no audio
+```
+
+- Pause freezes the clock: the audio stream is paused and the elapsed base is
+  stored; resume restarts it. The video queue is allowed to fill, so no work is
+  lost.
+- Seek sets `start_offset` to the target and resets the base instant.
+- A loop seeks to zero at end of stream and resets the clock.
+- Video selection:
+  - `Wait` while the next frame is more than half a frame interval in the
+    future.
+  - `Show` when it is within the interval.
+  - `Drop` when it is more than 1.5 intervals in the past and a newer frame is
+    queued.
+- If audio and video drift by more than 50 ms, the clock wins: video drops or
+  repeats a frame; audio is never stretched, cut or resampled to catch up.
+- Tests own a `FakeClock`. No test sleeps to wait for a frame.
+
+## Terminal lifecycle
+
+`crates/terminal` owns one session:
+
+1. Check that stdin and stdout are terminals. If not, exit 2 with a usage
+   message; never write APC bytes to a pipe.
+2. Enter raw mode (no echo, no line buffering, no `^C` translation).
+3. Probe capabilities and size, consuming replies from the same reader the
+   input loop will use.
+4. Enter the alternate screen (`CSI ? 1049 h`), hide the cursor
+   (`CSI ? 25 l`), clear, and home.
+5. Install the `Drop` guard and the panic hook.
+6. On exit: delete every image, show the cursor, leave the alternate screen,
+   disable raw mode, restore the title. The order matters: images first, then
+   the screen switch.
+
+The session exposes a `Writer` that coalesces one frame's chunks into one
+`write_all`. A frame is several hundred kilobytes; a syscall per chunk would
+dominate.
+
+`--no-alt-screen` is for debugging and for terminals whose alternate screen
+does not clear images; it leaves the image on the main screen and deletes it on
+exit.
+
+## Input and OSD
+
+`crossterm` delivers key, resize and paste events. The input loop is the same
+thread as presentation in v1:
+
+```text
+loop {
+    drain input (non-blocking)
+    drain the frame queue
+    select the frame for clock.now()
+    write it, or wait until its deadline
+}
+```
+
+A separate render thread is considered only if input latency under a slow
+terminal is measurable; the current design keeps the frame and the key that
+paused it in one place.
+
+The status row is rebuilt only when a displayed value changes (position,
+duration, state, fps, protocol, compression). It is written with a single
+`CSI <row>;1 H` plus `CSI 2K` and the text, never in the image rectangle.
+
+Titles, file names and error text are sanitised before they reach the terminal:
+C0/C1 controls and `ESC` are replaced with `?`, and the text is truncated by
+display width with `unicode-width`. Metadata is untrusted input.
+
+## CLI and errors
+
+```text
+Usage: tmplay [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  The media file to play
+
+Options:
+  -f, --fps <FPS>                    Maximum frame rate [default: 30]
+      --start <TIME>                 Start position (seconds or hh:mm:ss)
+      --duration <TIME>              Stop after this much media time
+  -l, --loop                         Restart at the end
+      --mute
+      --volume <PERCENT>             [default: 100]
+      --no-audio
+      --no-input
+      --no-status
+      --no-alt-screen
+      --scale <fit|stretch>          [default: fit]
+      --protocol <auto|kitty|halfblock> [default: auto]
+      --compress <off|fast|best>     [default: fast]
+      --cell-size <WxH>              Override the pixel probe
+      --size <WxH>                   Render at this size instead of the terminal
+      --stats                        Print frame and byte counts on exit
+      --probe                        Print capabilities and codecs, then exit
+      --list-devices                 Print audio output devices and exit
+  -q, --quiet
+  -v, --verbose
+  -h, --help
+  -V, --version
+```
+
+`--probe` is the diagnostic contract: it prints the detected protocol, feature
+results, cell and pixel sizes, protocol source (CSI 14 t, CSI 16 t, ioctl,
+fallback), the linked FFmpeg version and codec availability, audio devices and
+the computed layout, then exits 0. It writes no images.
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Played to the end, or a diagnostic command succeeded |
+| 1 | Runtime failure (decode, audio, terminal write) |
+| 2 | Usage error, or stdin/stdout is not a terminal |
+| 3 | Terminal lacks the kitty protocol and the fallback was disabled |
+| 4 | Decoder or codec unavailable, or failed to initialise |
+| 5 | File missing, unreadable, or no decodable video stream |
+| 130 | Interrupted by `SIGINT` |
+| 141 | `SIGPIPE` / `EPIPE` while writing to the terminal |
+
+Errors go to stderr after the screen is restored, so the message is not lost
+with the alternate screen.
+
+## Fallbacks
+
+The half-block renderer is the portability floor: it needs only truecolor SGR
+and works in Windows Terminal, Alacritty, GNOME Terminal and over any SSH
+connection.
+
+- Downsample the frame with `frame::Frame::scaled(Filter::Area)` to
+  `columns × (rows * 2)` pixels.
+- Each cell prints `▀` (U+2580) with the top pixel as foreground and the bottom
+  pixel as background, using `CSI 38;2;r;g;b m` and `CSI 48;2;r;g;b m`.
+- Coalesce a row's SGR changes and write one line per frame; do not emit a
+  cursor move per cell.
+- The same status row, key map and cleanup apply.
+
+Sixel is the next fallback when a terminal has it but not kitty; it needs
+palette quantisation and six-pixel band encoding, and is a later milestone.
+`--protocol auto` tries kitty, then sixel when implemented, then half-block,
+and prints one warning to stderr when it degrades. `--protocol kitty` never
+degrades; an unsupported terminal is exit 3.
+
+## Testing strategy
+
+### Unit
+
+Every rule in its owning module: fit rectangles, cell conversion, scaling,
+chunk boundaries, placement key order, clock arithmetic, frame selection,
+timestamp rationals, CLI value parsing, exit-code mapping.
+
+### Conformance
+
+- **Kitty:** every command against the specification's control-data reference
+  and examples. The expected APC strings are written from the specification,
+  not from the encoder. `crates/kitty` already tests the support query, the
+  one-pixel example, chunk invariants, placement order, deletion, feature
+  queries, PNG validation and the transient hint.
+- **Terminal replies:** `CSI 4;480;800t`, `CSI 6;20;10t`, `CSI 8;24;80t`,
+  `CSI ?62;c`, `ESC_Gi=31;OK ESC\`, and malformed/truncated variants.
+- **Container mapping:** fixtures under `crates/media/fixtures/` with the
+  expected probe values beside them; rotation, VFR, audio-only and no-audio
+  cases.
+- **Timebase:** stream timebase + frame PTS → microseconds for 23.976, 24, 25,
+  29.97, 30, 50 and 60 fps, plus the index/`avg_frame_rate` fallback; seek and
+  loop reset; no float.
+
+### Property
+
+`proptest` covers the open-ended rules: every chunked frame reassembles
+(implemented), every fit rectangle stays inside its target, every scaled frame
+has the requested geometry, every terminal reply parser survives arbitrary
+bytes, and every scheduler sequence is monotonic.
+
+### Integration
+
+`crates/media/tests/` opens a committed fixture through the linked decoder:
+frame count, dimensions, pixel format, first-frame colour within tolerance,
+seek accuracy, audio sample count and resampler output. There is no external
+binary to find; a build without FFmpeg is a build error, and a codec that is
+not compiled in is a named runtime error. A slow decode case is `#[ignore]`d
+and run by `just test-long`.
+
+### End-to-end
+
+`crates/player/tests/pty/` spawns `tmplay` under a PTY (`portable-pty`) with a
+fake terminal on the other end:
+
+- answer `CSI 14 t`, `CSI 16 t`, `CSI 18 t`, the kitty query and `CSI c`;
+- capture the byte stream;
+- assert the alternate screen is entered, the probe precedes the first frame,
+  the first `a=T` carries the expected `s`, `v`, `c`, `r` and `i`, the cursor
+  is not moved per frame, `q` produces the delete sequence, and the terminal is
+  restored;
+- run once with a 1-second fixture and once with a file whose codec is not
+  compiled in (exit 4).
+
+The harness is a test crate (`crates/testkit`), not a dependency of production
+code.
+
+### Long-running
+
+Real audio devices, real terminals, large fixtures and tmux passthrough are
+`#[ignore]`d. They are run in release mode by `just test-long` and by CI's
+`Full tests` job, never by `just gate`.
+
+### Fuzz
+
+`fuzz/fuzz_targets/terminal_reply.rs` and `fuzz/fuzz_targets/container_metadata.rs`.
+A crash is a bug: fix the root cause, then add the input to `fuzz/seeds/`.
+FFmpeg's own decoders are fuzzed upstream; our target is the metadata, timebase
+and seek mapping around them.
+
+## Performance budgets
+
+Measured on a 4-core laptop, release build, 80×24 terminal at 10×20 px/cell
+(800×480):
+
+| Budget | Target | Why |
+|---|---|---|
+| Frame encode (RGB24 + base64, no zlib) | < 4 ms | leaves 30 fps headroom |
+| Frame encode with zlib level 1 | < 8 ms | CPU is not the bottleneck until then |
+| End-to-end presentation | 30 fps, no unbounded queue | the terminal is the limiter |
+| Resident memory | < 150 MB | one frame queue plus decoder buffers |
+| Startup to first frame | < 500 ms | probe + open + decode + encode |
+| Dropped frames on a 1080p30 file | 0 at 800×480 | the decode is scaled by swscale |
+
+The player prints `--stats` with frame counts, drops, bytes written and encode
+time. A benchmark is a wall-clock loop in an `#[ignore]`d test; the result is
+recorded in the commit body (and in `docs/perf.md` once there is more than one
+measurement), never asserted in the gate.
+
+## Milestones
+
+### M0 — scaffold and foundations (done)
+
+- Workspace, toolchain, lints, `deny.toml`, `Justfile`, CI, hooks, working
+  agreement, ADRs.
+- `crates/frame`: geometry, fit, cell conversion, frames, nearest/area scaling,
+  property tests.
+- `crates/kitty`: APC encoder, chunking, zlib, placement, deletion, support and
+  feature queries, conformance and property tests.
+
+Exit: `just gate` green; a 100×100 frame encodes into spec-shaped chunks that
+reassemble byte-for-byte.
+
+### M1 — terminal session and probes
+
+- `crates/terminal`: session guard (raw mode, alternate screen, cursor, title),
+  capability probe, size probe, reply parser, input events, panic hook.
+- A `probe` binary in `crates/terminal` that prints the detected capabilities;
+  the public `tmplay --probe` form arrives with the binary in M2.
+- PTY harness in `crates/testkit`.
+
+Exit: probe results are correct against a fake terminal; every exit path
+restores the screen; the panic hook is tested by a deliberate panic in a test
+child process.
+
+### M2 — still frame and the render loop
+
+- `crates/player`: layout, kitty renderer, status row, frame scheduler with a
+  fake clock.
+- `crates/tmplay`: `--demo` renders an animated SMPTE-like pattern at the
+  terminal's size, with no media dependency.
+
+Exit: `tmplay --demo` runs on kitty, Ghostty and WezTerm; a PTY test captures
+the exact `a=T` geometry and the delete on quit; resizing restarts the
+geometry.
+
+### M3 — video-only playback
+
+- `crates/media`: libavformat probe, decoder port, in-process video decode,
+  `swscale`, timebase.
+- Extend `crates/tmplay` from `--demo` to file playback: `tmplay file.mp4` plays
+  video with no audio; pause, seek, quit, `--start`, `--loop`, `--fps`,
+  `--scale`.
+- Error paths: missing file (5), codec unavailable (4), unsupported terminal
+  (3).
+
+Exit: a 10-second 30 fps fixture presents 300 frames at the clock's pace;
+seek to 5 s produces the expected first frame; no queue grows without bound.
+
+### M4 — audio and synchronisation
+
+- `crates/audio`: cpal output, ring buffer, playhead clock, device selection,
+  volume/mute.
+- `crates/media`: audio decode and `swresample` to 48 kHz stereo f32.
+- The player uses the audio clock when audio is present; drift test with a
+  5-minute fixture.
+
+Exit: A/V drift under 50 ms after 5 minutes; a fake-clock suite proves drop
+and repeat decisions; no audio device degrades to the monotonic clock with one
+warning and no exit failure.
+
+### M5 — resize, OSD and half-block
+
+- Resize restart, status row polish, help overlay, sanitisation.
+- `crates/player` half-block renderer; `--protocol auto|kitty|halfblock`.
+
+Exit: a resize mid-playback continues at the same media time; half-block plays
+in a non-kitty terminal; an escape sequence in a file name cannot reach the
+terminal unescaped.
+
+### M6 — performance, tmux and release
+
+- tmux passthrough, `--probe` completeness, `--stats`, benchmarks.
+- Packaging: a release binary per platform, FFmpeg linkage and LGPL notices,
+  licence audit, and a `vendored` static build check.
+- CI: installs the FFmpeg development libraries for the gate and the long job;
+  `Gate` runs the same commands as local.
+
+Exit: the budgets in the table are met on the reference laptop; tmux 3.3+
+passthrough is tested; a tagged release produces archives whose `tmplay
+--version` matches the tag.
+
+## Repository layout (target)
+
+```text
+Cargo.toml                 workspace, ring, lints, profiles
+crates/
+  frame/                   integer geometry, frames, scaling          (M0)
+  kitty/                   graphics-protocol encoder                 (M0)
+  terminal/                tty session, probes, input, reply parser  (M1)
+  media/                   decoder port, FFmpeg demux/decode loop    (M3)
+  audio/                   cpal output, ring, playhead clock         (M4)
+  player/                  clock, scheduler, layout, renderers       (M2–M5)
+  tmplay/                  the binary: CLI, exit codes               (M2–M3)
+  testkit/                 fake clock, fake decoder, recording sink  (M1, dev)
+docs/
+  plan.md                  this file
+  adr/                     decisions that constrain future code
+.agents/skills/            proven procedures
+```
+
+A crate is created when its first real content exists (ADR 001). `frame` and
+`kitty` exist because they are implemented; the rest are added by the milestone
+that gives them a testable surface.
+
+## Dependencies
+
+Every dependency is declared once in the workspace root and inherited by the
+crate that needs it.
+
+| Crate | Why | Licence |
+|---|---|---|
+| `base64` | the protocol's payload encoding | MIT/Apache-2.0 |
+| `miniz_oxide` | zlib (`o=z`) in pure Rust | MIT/Apache-2.0/Zlib |
+| `clap` | the CLI, with derive and env fallbacks | MIT/Apache-2.0 |
+| `crossterm` | raw mode, events, size, cursor | MIT |
+| `rustix` | `TIOCGWINSZ` without writing an ioctl by hand | Apache-2.0/MIT |
+| `cpal` | audio output device | Apache-2.0/MIT |
+| `ringbuf` | the SPSC audio ring | MIT/Apache-2.0 |
+| `ffmpeg-next` | safe in-process demux, decode, `swscale`, `swresample` (no avdevice/avfilter) | WTFPL |
+| `thiserror` | named error enums | MIT/Apache-2.0 |
+| `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
+| `signal-hook` | `SIGINT`/`SIGTERM` without unsafe | Apache-2.0/MIT |
+| `proptest` | property tests | MIT/Apache-2.0 |
+| `portable-pty` | the end-to-end PTY harness | MIT |
+| `tempfile` | integration fixtures | MIT/Apache-2.0 |
+
+`ffmpeg-next` links the system FFmpeg through `ffmpeg-sys-next`; there is no
+`ffmpeg`/`ffprobe` process. The default build finds the libraries with
+`pkg-config` (or `FFMPEG_DIR`); a `vendored` feature enables
+`ffmpeg-next/build`, which compiles a static FFmpeg with GPL components
+disabled. Release artifacts ship FFmpeg's LGPL notices and the relinking terms
+for the linkage they use (ADR 003).
+
+## Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Terminal image quota is exceeded | `N=1` transient hint, one image id, delete on exit, target the terminal's pixel size |
+| A flash between retransmit and placement | measure in M2; two-id/z-index or `a=t`+`a=p` fallback |
+| Size probe is wrong or absent | `--probe` explains the source; `--cell-size` overrides; default is documented |
+| Audio device latency or drift | audio playhead clock, 50 ms resync, fake-clock tests, monotonic fallback |
+| FFmpeg version or codec set differs | pin the supported major in `media`, print it in `--probe`, exit 4 with the codec name when it is absent, keep the `vendored` build as the reproducible release |
+| A decoder bug aborts the process | pinned FFmpeg, fixtures and fuzzed metadata inputs, a dedicated decode thread; a C abort/segfault is an accepted in-process risk, not a handled error |
+| Build prerequisites block a contributor | document the C toolchain and dev packages, make `vendored` the one-command fallback, and keep the gate error message actionable |
+| LGPL compliance for a shipped binary | release links an LGPL-only FFmpeg (or the vendored static build), ships notices and relinking terms, and records the FFmpeg configure line |
+| Terminal is slow or over SSH | target-size decode, zlib level 1, frame dropping, `--fps` cap |
+| tmux eats the APC | `allow-passthrough` check, wrapper unit test, half-block fallback |
+| Untrusted metadata injects escapes | sanitise every string before it reaches a control sequence or the OSD |
+| VFR/rotation changes the grid | PTS-driven scheduling, rotation-aware probe, integration fixture |
+| HDR/10-bit input looks wrong | v1 accepts SDR 8-bit; a libav tonemap filter or a named refusal, never a silent colour shift |
+
+## Open questions
+
+- Does a real terminal flicker on same-id retransmission with `a=T`? M2
+  measures; the plan carries two fallbacks.
+- Is `CSI 16 t` common enough to rely on, or should the default be the
+  fallback cell size plus `--cell-size`? `--probe` will collect the answer.
+- Should `--protocol auto` silently choose half-block, or require an explicit
+  opt-in? Current decision: choose it with one warning, because the command
+  should play on the terminal the user has.
+- Should the default release link the system FFmpeg or ship the `vendored`
+  static LGPL build? Current decision: system linkage for development, the
+  vendored build for release artifacts.
+- Which FFmpeg major is the minimum? The `ffmpeg-next` release and the CI image
+  decide; `--probe` prints it so a bug report can name it.
+- Should the status row reserve a row from the video, or overlay with a
+  negative z-index? Current decision: reserve the row; no blending dependency.
+- Sixel before or after half-block in the auto order? Sixel is better for
+  photos, half-block is more portable; decide when sixel lands.
+
+## Future work
+
+Subtitles (rendered as text over the image or burned in), playlists, network
+URLs with buffering, Unicode placeholder mode, terminal-driven animation for
+short loops, sixel, 10-bit/HDR tone mapping, hardware decode through FFmpeg's
+hwaccel API, and a Windows console backend if Microsoft ever exposes a graphics
+protocol.

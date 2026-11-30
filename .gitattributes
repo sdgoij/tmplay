@@ -1,0 +1,15 @@
+# Line endings are LF in the index and in the working tree, on every platform.
+# The toolchain, rustfmt, the hooks, and the fixture hashes assume LF.
+* text=auto eol=lf
+
+# Scripts are executed, not read: a CRLF shebang does not run.
+*.sh text eol=lf
+.githooks/* text eol=lf
+
+# Never let Git guess about an artefact it cannot normalise.
+*.png binary
+*.jpg binary
+*.mp4 binary
+*.mkv binary
+*.webm binary
+*.wav binary

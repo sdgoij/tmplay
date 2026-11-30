@@ -1,0 +1,78 @@
+# tmplay developer tasks.
+#
+# One place for the commands in CONTRIBUTING.md. `.github/workflows/ci.yml` runs
+# the same recipes on every platform; if the two disagree, CI is the truth.
+#
+#   just            list what is here
+#   just gate       everything CI runs, before committing
+#   just fast       the inner loop while a change is still in progress
+
+# The recipes are POSIX and every platform runs `sh`, which Git for Windows
+# provides. The minimum version makes an older just say so rather than
+# mis-parse the file.
+set minimum-version := "1.56.0"
+set shell := ["sh", "-cu"]
+
+# List the recipes.
+default:
+    @just --list
+
+# Check formatting and whitespace. This is the whole gate for docs-only changes.
+fmt:
+    cargo fmt --all --check
+    @if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git --no-pager diff --check; fi
+
+# Rewrite formatting in place.
+fmt-fix:
+    cargo fmt --all
+
+# Lints, with warnings treated as errors.
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Licences, advisories, yanked crates and sources (needs `cargo-deny`).
+deny:
+    cargo deny check
+
+# The workspace suite.
+test:
+    cargo test --workspace
+
+# Release-mode suite with the ignored cases. Not part of `gate`: the decoder and
+# PTY cases need ffmpeg and a terminal host, and CI runs them in a job of their
+# own. A missing tool fails by name; it is never a silent pass.
+test-long:
+    cargo test --workspace --release -- --include-ignored
+
+# One crate: `just test-crate kitty`.
+test-crate crate:
+    cargo test -p {{crate}}
+
+# Doc tests. There are none yet; the recipe exists so a broken example fails.
+doc:
+    cargo test --workspace --doc
+
+# Every gate, in the order CI runs them.
+gate: fmt clippy deny test doc
+
+# The inner loop. Not the gate.
+fast: fmt clippy test
+
+# Build the workspace without optimisation.
+build:
+    cargo build --workspace
+
+# Enable the pre-commit hook for this clone and silence the Windows CRLF warning.
+hooks:
+    git config core.hooksPath .githooks
+    git config core.safecrlf false
+
+# Rewrite tracked files as LF after an editor saved them as CRLF (needs a clean tree).
+lf:
+    git diff --quiet
+    git ls-files -z | xargs -0 touch
+    git checkout -- .
+
+# Remove build artefacts.
+clean:
+    cargo clean

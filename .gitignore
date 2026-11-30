@@ -1,0 +1,8 @@
+/target
+/dist
+/scratch
+.commit-msg-tmp
+*.log
+.DS_Store
+Thumbs.db
+*.pdb

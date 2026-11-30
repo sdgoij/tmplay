@@ -1,0 +1,85 @@
+---
+name: terminal-testing
+description: Test tmplay's terminal behaviour under a PTY. Use when adding an end-to-end case for the probe, alternate screen, frame placement or cleanup, building the fake terminal in crates/testkit, or debugging a test that hangs waiting for a terminal reply.
+---
+
+# End-to-end tests under a PTY
+
+`CONTRIBUTING.md` states the rules; this is the procedure. The harness lives in
+`crates/testkit` (dev only) and uses `portable-pty`. Production crates never
+depend on it.
+
+## The shape
+
+```text
+test thread                         child: tmplay
+    spawn in a pty  <-------------->  stdin/stdout are the pty
+    fake terminal loop:
+      read bytes
+      classify input events and replies
+      answer CSI 14 t / 16 t / 18 t
+      answer the kitty query with ESC_Gi=31;OK ESC\
+      answer CSI c with CSI ?62;c
+      capture every APC
+    send "q"
+    wait with a timeout
+    assert the captured stream and the child's exit status
+```
+
+The fake terminal is a small state machine over bytes, not a terminal emulator.
+It needs only the replies tmplay asks for, plus enough buffering to keep a
+partial APC across reads.
+
+## Add a case
+
+1. Add the case to `crates/player/tests/pty/` (or the crate that owns the
+   behaviour). The fixture is a generated media file or `--demo`.
+2. Spawn with the minimum terminal size the case needs and a fake cell size
+   (for example 80×24 cells, 10×20 px).
+3. Answer the probe in the order tmplay sends it. Record the raw bytes before
+   parsing; a failing case should print them.
+4. Drive one behaviour: first frame, pause, seek, resize, quit, decoder missing.
+5. Assert the sequence and the exit code. For a frame, parse the APC and check
+   `a`, `f`, `s`, `v`, `c`, `r`, `i`, and the payload length; do not assert the
+   whole payload.
+6. Assert cleanup: the delete APC, the cursor-show sequence, the alternate-screen
+   exit and raw-mode restoration all appear before the child exits.
+7. Run it:
+
+   ```sh
+   just test-crate player -- --ignored --nocapture
+   ```
+
+## Traps
+
+- **A sleep is not synchronisation.** Read until the expected sequence or a
+  channel signal; use a bounded timeout as a verdict, never as the wait.
+- **Replies and keys share the stream.** The parser must buffer a partial
+  `CSI`/APC and classify it; do not throw away bytes while waiting for a reply.
+- **The DA1 reply is the probe's full stop.** Without `CSI c`, a missing
+  graphics reply is indistinguishable from a slow one.
+- **The APC terminator is `ESC \`.** `BEL`-terminated APC is not this protocol.
+- **The alternate screen is `CSI ? 1049 h` and `CSI ? 1049 l`.** A test that
+  only looks for `CSI ? 1049 h` misses a cleanup regression.
+- **Windows ConPTY is not a Unix pty.** It can rewrite input and buffer output
+  differently. Keep the harness's assertions on the byte stream tmplay writes
+  to its stdout, and mark a host-specific case `#[ignore]` with the reason.
+- **A panic still owes cleanup.** Add a case that makes the child panic and
+  asserts the hook's delete/show/leave sequences; a normal `Drop` test does not
+  cover it.
+- **Output buffering hides the first frame.** The session writes one coalesced
+  buffer per frame; if a case hangs, check that the writer is flushed before
+  the next read, not that the frame is missing.
+
+## Verify
+
+```sh
+just test-crate testkit
+just test-crate player -- --ignored --nocapture
+just test-long
+```
+
+A PTY case that uses `--demo` is testing the render loop, not the media
+pipeline; name it accordingly. A case that asserts exit 4 must use a fixture
+whose codec is not compiled in; it is not testing a missing executable, because
+there is no sidecar binary.

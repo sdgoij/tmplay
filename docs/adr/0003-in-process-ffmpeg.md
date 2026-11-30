@@ -1,0 +1,118 @@
+# ADR 003 — Decode in-process with linked FFmpeg
+
+- Status: Accepted
+- Date: 2026-11-30
+- Related: ADR 001, ADR 004
+- Supersedes: the rejected sidecar draft (no child processes)
+
+## Context
+
+tmplay needs to demux and decode the containers and codecs users actually
+have: MP4/H.264, MKV/H.264/HEVC/AV1, WebM/VP9/Opus, and whatever else is in the
+file. A general decoder is a large, C, platform-specific dependency with its
+own licence and its own build system.
+
+The maintainer rejected the first draft, which spawned `ffmpeg`/`ffprobe` and
+read raw frames from pipes: tmplay must not depend on sidecar binaries. The
+remaining approaches are:
+
+1. Link FFmpeg's libraries in-process through a safe Rust wrapper.
+2. Link FFmpeg through lower-level bindings (`rsmpeg`).
+3. Use GStreamer.
+4. Use pure-Rust decoders (`symphonia` for audio, `openh264`/`dav1d` bindings
+   for video).
+5. Use the platform's media framework.
+6. Spawn `ffmpeg` (rejected).
+
+## Decision
+
+Decode in-process with the `ffmpeg-next` crate, the safe wrapper over
+`libavformat`, `libavcodec`, `libswscale` and `libswresample`.
+
+- `ffmpeg-next` is built with only `codec`, `format`, `software-scaling` and
+  `software-resampling`; `avdevice` and `avfilter` are not linked.
+- `crates/media` opens the file with `ffmpeg::format::input`.
+- One demux/decode thread per playback reads packets and sends them to a video
+  decoder and an audio decoder. There is no child process and no pipe.
+- Video is decoded to its native pixel format, then scaled by `swscale` to the
+  exact RGB24 rectangle the terminal layout asks for. The encoder never
+  rescales.
+- Audio is decoded, then resampled by `swresample` to 48 kHz stereo f32 for the
+  `cpal` device. Planar and packed formats are both handled.
+- Timestamps come from the stream timebase and the frame's PTS, converted with
+  rational arithmetic. There is no forced constant frame rate; VFR plays as
+  VFR, and the scheduler's frame selection uses the timestamps.
+- A seek calls `Input::seek` with a backward range, flushes both decoders, then
+  decodes and discards frames before the target PTS. No process restart.
+- The binding crate is the only unsafe boundary. Our crates stay
+  `unsafe_code = "deny"`. If a direct `ffmpeg::ffi` call is ever needed, it gets
+  a scoped allow, a `SAFETY:` note per call, and an amendment to this ADR.
+- The default build links the system FFmpeg found by `pkg-config` (or
+  `FFMPEG_DIR`). A `vendored` feature enables `ffmpeg-next/build`, which builds
+  a static, LGPL-only FFmpeg (`build-license-gpl` is not enabled) for a
+  self-contained release binary.
+- CI installs the FFmpeg development packages for the version the binding
+  supports. The `media` crate's `build.rs`/CI records the minimum.
+- Exit code 4 means "decoder or codec unavailable / failed to initialise";
+  exit 5 means "file missing, unreadable or no decodable video stream".
+- There is no `--ffmpeg`, `--ffprobe` or `TMPLAY_FFMPEG`.
+
+## Rationale
+
+- **No sidecar process.** The player is one process: no PATH lookup, no child
+  to reap, no pipe framing, no version skew between a binary and the player.
+- **True timestamps.** The demuxer gives packet and frame PTS directly. The
+  sidecar design had to normalise to a constant rate because rawvideo carries
+  no timestamps; in-process does not.
+- **One demux pass.** Video and audio come from the same demuxer, so a 4K file
+  is read once.
+- **Exact seeking.** `Input::seek` plus decoder flush is the library's own
+  path; there is no process restart and no keyframe-only approximation.
+- **A safe wrapper.** `ffmpeg-next` exposes frames, planes, scalers and
+  resamplers through safe Rust. `rsmpeg` is MIT but is a thin, unsafe-heavy
+  binding; the unsafe policy is worth more than the licence difference.
+- **Licence isolation is still possible.** A release can build FFmpeg without
+  `--enable-gpl` and link it; the player's own code stays MIT/Apache-2.0. The
+  FFmpeg build's licence and notices are recorded in the release.
+
+## Consequences
+
+Positive:
+
+- One process, one decode thread, one set of buffers.
+- VFR, rotation and exact seeks work from the container's own metadata.
+- Audio and video are decoded in one pass and resampled in-process.
+- A future hardware-decode path is an `ffmpeg` hwaccel configuration behind
+  the same decoder port, not a new protocol.
+
+Negative:
+
+- A C compiler and FFmpeg development libraries are build prerequisites, or a
+  long `vendored` build. The README and CI must carry this.
+- A decoder bug can abort the whole process; there is no child to isolate it.
+  The mitigations are a pinned FFmpeg, fixtures, fuzzed inputs and a decode
+  thread, not a claim of isolation.
+- Linking a system FFmpeg means the system's codec set and version decide what
+  plays. `--probe` prints both.
+- LGPL compliance: a distributed binary linked against FFmpeg must ship the
+  FFmpeg licence and offer the relinking terms for a dynamic build, or use the
+  LGPL static build and its object-file requirement. This is a release task,
+  not a runtime one.
+- Static (`vendored`) binaries are large and slow to build.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Spawn `ffmpeg`/`ffprobe` | Rejected by the maintainer: no sidecar binaries |
+| `rsmpeg` | MIT and capable, but its API is unsafe-heavy; it would put `unsafe` in `media` |
+| `ac-ffmpeg` | A smaller safe wrapper; fewer features and a smaller maintenance surface, revisit if `ffmpeg-next` lags |
+| Pure Rust (`symphonia`, `openh264`, `dav1d`) | No general video decoder; a matrix of one-codec crates is not a player |
+| GStreamer | A runtime plugin surface larger than the player, with its own packaging story |
+| Platform frameworks | Three implementations, three test stories, and no consistent Linux story |
+| Bundle/copy an ffmpeg binary | Still a sidecar, plus redistribution and versioning |
+
+## Amendment log
+
+- 2026-11-30: Replaced the sidecar decision with in-process `ffmpeg-next`.
+  The ring, the audio clock and the test layers are unchanged.

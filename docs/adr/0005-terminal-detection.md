@@ -1,0 +1,79 @@
+# ADR 005 — Detect the graphics protocol by query, and fall back in a fixed order
+
+- Status: Accepted
+- Date: 2026-11-30
+- Related: ADR 006
+
+## Context
+
+`$TERM` does not identify a graphics implementation. kitty, WezTerm, Ghostty,
+Konsole and a patched `st` can all present as `xterm-256color`; tmux sits
+between the program and the terminal; an SSH session can change what is
+reachable without changing the name. A name table would be wrong on the first
+new terminal and wrong inside tmux.
+
+The kitty protocol defines a detection procedure: a query action followed by a
+primary device-attributes request. A graphics reply before the device-attributes
+reply means the protocol is present; a device-attributes reply without one means
+it is absent. Feature queries answer which parts are implemented.
+
+## Decision
+
+- Detection is the specification's query procedure, with a bounded timeout
+  (150 ms) while entering raw mode.
+- The probe also sends `CSI 14 t`, `CSI 16 t`, `CSI 18 t` and `CSI c`, and
+  classifies every reply from the same input buffer the user's keys will use.
+- The protocol is available only when the graphics reply arrives before the
+  device-attributes reply. A timeout is "unknown", not "yes".
+- `--protocol auto` (the default) orders the renderers:
+  1. kitty graphics, if `e=T` and `C=1` are confirmed;
+  2. sixel, when implemented;
+  3. half-block truecolor, which needs no graphics protocol.
+  Degrading prints one line to stderr before the alternate screen is entered.
+- `--protocol kitty` and `--protocol sixel` never degrade. An unsupported
+  terminal is exit 3 with a hint.
+- `--probe` prints the raw answers, the chosen protocol, the source of the cell
+  metrics and the computed layout, and exits without drawing.
+- tmux is not a protocol detector: `$TMUX` selects the passthrough wrapper, and
+  tmux older than 3.3 or `allow-passthrough` being off produces a named warning
+  and the fallback.
+
+## Rationale
+
+- **Queries survive renaming, wrappers and SSH.** The terminal answers for
+  itself; the program does not guess.
+- **Feature queries are the difference between "OK" and "OK for what I need".**
+  A terminal can accept `a=q` and still not support the no-cursor-move policy or
+  animation.
+- **A timeout is not consent.** Treating silence as support produces garbage
+  escape sequences in a terminal that ignored them.
+- **A visible fallback is honest.** A silent half-block downgrade would make a
+  user think the graphics path is broken.
+
+## Consequences
+
+Positive:
+
+- One probe path, tested with a fake terminal that answers byte-for-byte.
+- The same binary plays something useful in every terminal, with the best
+  available renderer.
+- `--probe` is a support artifact: a user can paste its output into a bug
+  report.
+
+Negative:
+
+- The probe costs up to 150 ms at startup and must not consume the user's first
+  keystroke; the reader buffers it.
+- The terminal can lie or answer partially; the feature queries are the
+  mitigation, and `--probe` exposes the raw answers.
+- Half-block is much more expensive in bytes per cell than the graphics path;
+  it is a fallback, not the default when the protocol works.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| `$TERM`/`$TERM_PROGRAM` name table | Wrong for tmux, SSH and new terminals; impossible to keep current |
+| Assume kitty and fail otherwise | A user in Windows Terminal gets escape noise instead of video |
+| Always use half-block | Discards the protocol the project exists to use |
+| Probe only once and cache globally | A terminal can change between tabs and multiplexers; the cost is small |

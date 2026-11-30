@@ -1,0 +1,18 @@
+# Architecture decision records
+
+A decision that constrains future code lives here. The plan describes what is
+being built; an ADR records why a boundary, a format or a dependency was chosen,
+and what was rejected.
+
+| ADR | Decision |
+|---|---|
+| [001](0001-workspace-layering.md) | The crate dependency ring and the "first real content" rule |
+| [002](0002-one-home-per-type.md) | One home per type; re-export, never redefine |
+| [003](0003-in-process-ffmpeg.md) | Decode in-process with linked FFmpeg; no sidecar binaries |
+| [004](0004-audio-master-clock.md) | Audio is the master clock; video follows |
+| [005](0005-terminal-detection.md) | Detect the graphics protocol by query; fall back in a fixed order |
+| [006](0006-kitty-encoding.md) | The encoder's protocol subset and per-frame strategy |
+
+A superseded ADR stays in the tree with its status changed; the replacement
+names it. Do not silently edit an accepted decision: write the new one and link
+both.

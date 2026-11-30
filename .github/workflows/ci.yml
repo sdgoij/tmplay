@@ -1,0 +1,74 @@
+name: CI
+
+# One pipeline, one file. The gate runs on every push, pull request and tag.
+# The same `just gate` a contributor runs locally is the gate CI runs, on every
+# platform the player claims to support. If the two disagree, CI wins.
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request supersedes its own earlier runs. A tag's build must not be
+  # cancelled half-uploaded.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      # `rustup show` reads rust-toolchain.toml, so the pin in the repository is
+      # the toolchain CI uses; there is no second version to keep in sync.
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Run the gate
+        run: just gate
+
+  # The gate leaves out the `#[ignore]`d cases: they need a PTY-capable host and
+  # the slower fixtures, which is the wrong trade for every contributor's `just
+  # gate`. They still have to pass somewhere, so they get a job of their own in
+  # the release profile. Media decoding is linked, so the media milestone adds
+  # the FFmpeg development packages to both jobs; there is no sidecar binary to
+  # install.
+  long:
+    name: Full tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - name: Run the release suite, ignored cases included
+        run: just test-long

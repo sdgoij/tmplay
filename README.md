@@ -1,0 +1,101 @@
+# tmplay
+
+A terminal media player for the kitty graphics protocol.
+
+```sh
+tmplay my-amazing-video.mp4
+```
+
+The file plays in the terminal you are already in: video is scaled to the
+terminal's cell grid, encoded as RGBA/RGB frames and placed with the kitty
+graphics protocol; audio goes to the default output device; `q` quits and
+restores the screen.
+
+## Status
+
+Pre-alpha. This tree is the scaffold and the two crates that every later layer
+depends on:
+
+| Crate | State | What it owns |
+|---|---|---|
+| `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
+| `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
+
+`terminal`, `media`, `audio`, `player` and the `tmplay` binary land in the
+milestones in [`docs/plan.md`](docs/plan.md). A crate is created when its first
+real content exists, not when the plan names it; see
+[ADR 001](docs/adr/0001-workspace-layering.md).
+
+## Where it will run
+
+The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,
+Warp, wayst, iTerm2, xterm.js, and a patched `st`. Inside tmux it needs
+`allow-passthrough on` (tmux 3.3+). Windows Terminal, Alacritty and GNOME
+Terminal do not implement it; those get the half-block fallback, which needs
+only truecolor SGR.
+
+Capability detection is a query, not a terminal-name guess: the player sends
+the specification's `a=q` query, feature queries, `CSI 14 t`/`CSI 16 t`/
+`CSI 18 t` for the pixel grid, and `CSI c`; a graphics reply before the
+device-attributes reply is the answer. See [ADR 005](docs/adr/0005-terminal-detection.md).
+
+## Design
+
+[`docs/plan.md`](docs/plan.md) is the implementation plan: the crate ring, the
+protocol mapping, the in-process decode pipeline, the audio master clock, the
+test layers, the milestones and their acceptance criteria.
+
+The short version:
+
+- **Protocol**: direct transmission (`t=d`), RGB24 (`f=24`), 4096-byte base64
+  chunks, optional zlib, one placement per frame (`a=T,i=…,p=1,C=1,q=2`),
+  deletion on every exit path.
+- **Decode**: linked FFmpeg through the safe `ffmpeg-next` wrapper, in the
+  player's own process. No `ffmpeg`/`ffprobe` sidecar, no rawvideo pipe: the
+  demuxer's real timestamps drive the scheduler, and `swscale`/`swresample`
+  produce the exact RGB24 frame and 48 kHz stereo the player needs (ADR 003).
+- **Clock**: the audio device's playhead when audio is present, a monotonic
+  clock otherwise. Video frames are scheduled against it and late frames are
+  dropped; audio is never stretched to catch up (ADR 004).
+- **Geometry**: every rectangle is integer. `frame::fit` is cross-multiplied
+  and centre-rounded, so 1920×1080 and 2560×1440 produce the same grid.
+
+## Development
+
+The working agreement is [`CONTRIBUTING.md`](CONTRIBUTING.md). The gate is the
+same command CI runs:
+
+```sh
+just gate        # fmt, clippy, deny, test, doc
+just fast        # the inner loop
+just test-crate kitty
+just test-long   # release, --include-ignored (needs a terminal host)
+```
+
+Once the media layer lands, building links FFmpeg: a C toolchain and the
+FFmpeg development libraries (`libavformat`, `libavcodec`, `libswscale`,
+`libswresample`) are required, or `--features vendored` builds a static,
+LGPL-only FFmpeg instead. CI installs the development packages.
+
+Enable the hook once per clone:
+
+```sh
+just hooks
+```
+
+The repository follows the rules and layout of the sibling projects
+[`winterm`](https://github.com/sdgoij/winterm),
+[`perseus`](https://github.com/sdgoij/perseus),
+[`slag`](https://github.com/sdgoij/slag) and
+[`goats`](https://github.com/sdgoij/goats): a pointer `AGENTS.md`, the working
+agreement in `CONTRIBUTING.md`, proven procedures in `.agents/skills/`, and
+decisions in `docs/adr/`.
+
+## License
+
+MIT OR Apache-2.0. See [`LICENSE.md`](LICENSE.md).
+
+A distributed binary links FFmpeg, which is LGPL-2.1-or-later when built
+without `--enable-gpl`. The release ships FFmpeg's licence and notices, and the
+`vendored` build leaves GPL components disabled; see
+[ADR 003](docs/adr/0003-in-process-ffmpeg.md).

@@ -1,0 +1,550 @@
+//! Pixel frames, integer geometry, and scaling.
+//!
+//! Every rectangle the player computes is an integer. A float would make the
+//! same terminal size fit differently on two hosts, and one pixel at a cell
+//! boundary is visible. Rounding is explicit here and tested.
+//!
+//! Nothing in this crate touches a terminal, a decoder, or a clock.
+
+use std::fmt;
+
+/// A width and height in pixels or cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Size {
+    pub const ZERO: Self = Self { width: 0, height: 0 };
+
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub const fn area(self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+}
+
+/// A rectangle in a target space. The origin is the top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+/// The pixel size of one terminal cell.
+///
+/// The fallback is deliberately conservative: a terminal that answers neither
+/// `CSI 16 t` nor `TIOCGWINSZ`'s pixel fields still gets a usable, slightly
+/// letterboxed picture, and `--cell-size` overrides the guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellMetrics {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CellMetrics {
+    pub const FALLBACK: Self = Self { width: 10, height: 20 };
+
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+impl Default for CellMetrics {
+    fn default() -> Self {
+        Self::FALLBACK
+    }
+}
+
+/// A terminal rectangle measured in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Grid {
+    pub columns: u32,
+    pub rows: u32,
+}
+
+impl Grid {
+    pub const fn new(columns: u32, rows: u32) -> Self {
+        Self { columns, rows }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.columns == 0 || self.rows == 0
+    }
+}
+
+/// How a source rectangle is placed inside a target rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fit {
+    /// The whole source is visible; the shorter axis is letterboxed.
+    #[default]
+    Contain,
+    /// The source is stretched to the target, changing its aspect ratio.
+    Stretch,
+}
+
+/// Places `source` inside `target`, centring it and preserving the aspect ratio
+/// unless [`Fit::Stretch`] says otherwise.
+pub fn fit(source: Size, target: Size, fit: Fit) -> Rect {
+    if source.is_empty() || target.is_empty() {
+        return Rect::default();
+    }
+
+    if fit == Fit::Stretch {
+        return Rect::new(0, 0, target.width, target.height);
+    }
+
+    // Cross-multiply instead of dividing: 1920x1080 and 2560x1440 are the same
+    // aspect, and integer division would round one of them to a different rect.
+    let source_wide =
+        u128::from(source.width) * u128::from(target.height) > u128::from(target.width) * u128::from(source.height);
+
+    let (width, height) = if source_wide {
+        (
+            target.width,
+            round_div(
+                u128::from(source.height) * u128::from(target.width),
+                u128::from(source.width),
+            ),
+        )
+    } else {
+        (
+            round_div(
+                u128::from(source.width) * u128::from(target.height),
+                u128::from(source.height),
+            ),
+            target.height,
+        )
+    };
+
+    let width = width.clamp(1, target.width);
+    let height = height.clamp(1, target.height);
+    Rect::new((target.width - width) / 2, (target.height - height) / 2, width, height)
+}
+
+/// The cell rectangle a source occupies in a terminal area.
+///
+/// The terminal scales an image to the `c`/`r` cells it is given, so the image
+/// is measured in whole cells after the pixel fit: a picture that needs 22.5
+/// rows occupies 23 and the terminal letterboxes the half row.
+pub fn fit_cells(source: Size, area: Grid, cell: CellMetrics) -> Grid {
+    if source.is_empty() || area.is_empty() || cell.is_zero() {
+        return Grid::default();
+    }
+
+    let target = Size::new(
+        area.columns.saturating_mul(cell.width),
+        area.rows.saturating_mul(cell.height),
+    );
+    let pixels = fit(source, target, Fit::Contain);
+
+    Grid::new(
+        pixels.width.div_ceil(cell.width).min(area.columns),
+        pixels.height.div_ceil(cell.height).min(area.rows),
+    )
+}
+
+fn round_div(numerator: u128, denominator: u128) -> u32 {
+    debug_assert!(denominator > 0);
+    let rounded = (numerator + denominator / 2) / denominator;
+    rounded.min(u128::from(u32::MAX)) as u32
+}
+
+/// How the bytes of a pixel are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb24,
+    Rgba32,
+}
+
+impl PixelFormat {
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb24 => 3,
+            Self::Rgba32 => 4,
+        }
+    }
+}
+
+/// An owned, tightly packed pixel buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    size: Size,
+    format: PixelFormat,
+    data: Vec<u8>,
+}
+
+impl Frame {
+    /// Builds a frame from tightly packed bytes. A length that does not match
+    /// the geometry is an error, not something to pad or truncate.
+    pub fn new(size: Size, format: PixelFormat, data: Vec<u8>) -> Result<Self, FrameError> {
+        let expected = expected_len(size, format);
+        if data.len() != expected {
+            return Err(FrameError::LengthMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        Ok(Self { size, format, data })
+    }
+
+    /// Builds a frame where every pixel is `color`. RGB24 ignores the alpha
+    /// byte; RGBA32 keeps it.
+    pub fn filled(size: Size, format: PixelFormat, color: [u8; 4]) -> Result<Self, FrameError> {
+        let len = expected_len(size, format);
+        if len == usize::MAX {
+            return Err(FrameError::LengthMismatch {
+                expected: usize::MAX,
+                actual: 0,
+            });
+        }
+        let bpp = format.bytes_per_pixel();
+        let mut data = Vec::with_capacity(len);
+        for _ in 0..(len / bpp) {
+            data.extend_from_slice(&color[..bpp]);
+        }
+        Self::new(size, format, data)
+    }
+
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    pub const fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn stride(&self) -> usize {
+        self.size.width as usize * self.format.bytes_per_pixel()
+    }
+
+    /// Reads one pixel as RGBA, with 255 for the alpha of an RGB source.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.size.width || y >= self.size.height {
+            return None;
+        }
+        let bpp = self.format.bytes_per_pixel();
+        let index = (y as usize * self.size.width as usize + x as usize) * bpp;
+        let bytes = &self.data[index..index + bpp];
+        match self.format {
+            PixelFormat::Rgb24 => Some([bytes[0], bytes[1], bytes[2], 255]),
+            PixelFormat::Rgba32 => Some([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        }
+    }
+
+    /// Resamples the frame to `target`.
+    ///
+    /// `Nearest` is for exact integer enlargements and for a fast preview.
+    /// `Area` averages each destination pixel's source rectangle, which is the
+    /// right filter when a 1080p frame is reduced to a terminal's 800x450.
+    pub fn scaled(&self, target: Size, filter: Filter) -> Result<Self, FrameError> {
+        if target == self.size {
+            return Ok(self.clone());
+        }
+        if target.is_empty() || self.size.is_empty() {
+            return Self::new(target, self.format, Vec::new());
+        }
+
+        let len = expected_len(target, self.format);
+        if len == usize::MAX {
+            return Err(FrameError::LengthMismatch {
+                expected: usize::MAX,
+                actual: 0,
+            });
+        }
+        let bpp = self.format.bytes_per_pixel();
+        let mut data = vec![0u8; len];
+        match filter {
+            Filter::Nearest => self.scale_nearest(target, bpp, &mut data),
+            Filter::Area => self.scale_area(target, bpp, &mut data),
+        }
+        Self::new(target, self.format, data)
+    }
+
+    fn scale_nearest(&self, target: Size, bpp: usize, out: &mut [u8]) {
+        let source_width = self.size.width as usize;
+        let target_width = target.width as usize;
+
+        for y in 0..target.height as usize {
+            let source_y = y * self.size.height as usize / target.height as usize;
+            let source_row = (source_y * source_width) * bpp;
+            let destination_row = (y * target_width) * bpp;
+            let source_pixels = &self.data[source_row..source_row + source_width * bpp];
+            let destination_pixels = &mut out[destination_row..destination_row + target_width * bpp];
+
+            for (x, destination) in destination_pixels.chunks_exact_mut(bpp).enumerate() {
+                let source_x = x * source_width / target_width;
+                let source = &source_pixels[source_x * bpp..source_x * bpp + bpp];
+                destination.copy_from_slice(source);
+            }
+        }
+    }
+
+    fn scale_area(&self, target: Size, bpp: usize, out: &mut [u8]) {
+        let source_width = self.size.width as usize;
+        let source_height = self.size.height as usize;
+        let target_width = target.width as usize;
+        let target_height = target.height as usize;
+
+        for y in 0..target_height {
+            let source_y0 = y * source_height / target_height;
+            let source_y1 = ((y + 1) * source_height)
+                .div_ceil(target_height)
+                .max(source_y0 + 1)
+                .min(source_height);
+            let destination_row = y * target_width * bpp;
+            let destination_pixels = &mut out[destination_row..destination_row + target_width * bpp];
+
+            for (x, destination) in destination_pixels.chunks_exact_mut(bpp).enumerate() {
+                let source_x0 = x * source_width / target_width;
+                let source_x1 = ((x + 1) * source_width)
+                    .div_ceil(target_width)
+                    .max(source_x0 + 1)
+                    .min(source_width);
+
+                let mut sums = [0u64; 4];
+                for source_y in source_y0..source_y1 {
+                    let row = source_y * source_width * bpp;
+                    for source_x in source_x0..source_x1 {
+                        let pixel = row + source_x * bpp;
+                        for (channel, sum) in sums.iter_mut().take(bpp).enumerate() {
+                            *sum += u64::from(self.data[pixel + channel]);
+                        }
+                    }
+                }
+
+                let samples = ((source_y1 - source_y0) * (source_x1 - source_x0)) as u64;
+                for (channel, destination) in destination.iter_mut().enumerate() {
+                    *destination = ((sums[channel] + samples / 2) / samples) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn expected_len(size: Size, format: PixelFormat) -> usize {
+    usize::try_from(size.area())
+        .ok()
+        .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
+        .unwrap_or(usize::MAX)
+}
+
+/// How [`Frame::scaled`] resamples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    Nearest,
+    Area,
+}
+
+/// A bad frame is a length that disagrees with its geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    LengthMismatch { expected: usize, actual: usize },
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LengthMismatch { expected, actual } => {
+                write!(formatter, "frame length is {actual} bytes, expected {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+// A test may `expect` with a message; production code may not.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn rgb(size: Size, data: Vec<u8>) -> Frame {
+        Frame::new(size, PixelFormat::Rgb24, data).expect("a valid RGB frame")
+    }
+
+    #[test]
+    fn a_wide_source_letterboxes_at_the_top_and_bottom() {
+        let rect = fit(Size::new(1920, 1080), Size::new(800, 600), Fit::Contain);
+        assert_eq!(rect, Rect::new(0, 75, 800, 450));
+    }
+
+    #[test]
+    fn a_tall_source_letterboxes_at_the_left_and_right() {
+        let rect = fit(Size::new(1080, 1920), Size::new(800, 600), Fit::Contain);
+        assert_eq!(rect, Rect::new(231, 0, 338, 600));
+    }
+
+    #[test]
+    fn an_exact_aspect_ratio_uses_the_whole_target() {
+        let rect = fit(Size::new(1600, 1200), Size::new(800, 600), Fit::Contain);
+        assert_eq!(rect, Rect::new(0, 0, 800, 600));
+    }
+
+    #[test]
+    fn a_stretch_ignores_the_source_aspect_ratio() {
+        let rect = fit(Size::new(1920, 1080), Size::new(800, 600), Fit::Stretch);
+        assert_eq!(rect, Rect::new(0, 0, 800, 600));
+    }
+
+    #[test]
+    fn an_empty_source_has_no_rectangle() {
+        assert_eq!(fit(Size::ZERO, Size::new(800, 600), Fit::Contain), Rect::default());
+        assert_eq!(fit(Size::new(1920, 1080), Size::ZERO, Fit::Contain), Rect::default());
+    }
+
+    #[test]
+    fn cells_cover_the_fitted_pixels() {
+        let grid = fit_cells(Size::new(1920, 1080), Grid::new(80, 24), CellMetrics::new(10, 20));
+        assert_eq!(grid, Grid::new(80, 23));
+    }
+
+    #[test]
+    fn cells_are_zero_without_an_area_or_a_cell() {
+        let source = Size::new(1920, 1080);
+        assert_eq!(
+            fit_cells(source, Grid::default(), CellMetrics::default()),
+            Grid::default()
+        );
+        assert_eq!(
+            fit_cells(source, Grid::new(80, 24), CellMetrics::new(0, 0)),
+            Grid::default()
+        );
+        assert_eq!(
+            fit_cells(Size::ZERO, Grid::new(80, 24), CellMetrics::default()),
+            Grid::default()
+        );
+    }
+
+    #[test]
+    fn a_frame_rejects_a_length_that_does_not_match_its_geometry() {
+        let error = Frame::new(Size::new(2, 2), PixelFormat::Rgb24, vec![0; 11]);
+        assert_eq!(
+            error,
+            Err(FrameError::LengthMismatch {
+                expected: 12,
+                actual: 11
+            })
+        );
+    }
+
+    #[test]
+    fn a_filled_rgb_frame_ignores_the_alpha_byte() {
+        let frame = Frame::filled(Size::new(2, 1), PixelFormat::Rgb24, [1, 2, 3, 4]).expect("a filled frame");
+        assert_eq!(frame.data(), &[1, 2, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn pixels_are_read_as_rgba() {
+        let frame = rgb(Size::new(2, 1), vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(frame.pixel(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(frame.pixel(1, 0), Some([40, 50, 60, 255]));
+        assert_eq!(frame.pixel(2, 0), None);
+    }
+
+    #[test]
+    fn nearest_repeats_a_single_pixel() {
+        let frame = rgb(Size::new(1, 1), vec![9, 8, 7]);
+        let scaled = frame.scaled(Size::new(2, 2), Filter::Nearest).expect("scaled");
+        assert_eq!(scaled.data(), &[9, 8, 7, 9, 8, 7, 9, 8, 7, 9, 8, 7]);
+    }
+
+    #[test]
+    fn the_area_filter_averages_a_two_by_two_block() {
+        let frame = rgb(
+            Size::new(2, 2),
+            vec![
+                255, 0, 0, // red
+                0, 255, 0, // green
+                0, 0, 255, // blue
+                255, 255, 255, // white
+            ],
+        );
+        let scaled = frame.scaled(Size::new(1, 1), Filter::Area).expect("scaled");
+        assert_eq!(scaled.data(), &[128, 128, 128]);
+    }
+
+    #[test]
+    fn scaling_to_the_same_size_is_a_copy() {
+        let frame = rgb(Size::new(2, 1), vec![1, 2, 3, 4, 5, 6]);
+        let scaled = frame.scaled(frame.size(), Filter::Area).expect("scaled");
+        assert_eq!(scaled, frame);
+    }
+
+    #[test]
+    fn scaling_to_an_empty_size_produces_an_empty_frame() {
+        let frame = rgb(Size::new(2, 1), vec![1, 2, 3, 4, 5, 6]);
+        let scaled = frame.scaled(Size::ZERO, Filter::Area).expect("scaled");
+        assert!(scaled.size().is_empty());
+        assert!(scaled.data().is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn scaling_always_produces_the_requested_geometry(
+            width in 1u32..64,
+            height in 1u32..64,
+            target_width in 1u32..64,
+            target_height in 1u32..64,
+            seed in any::<u8>(),
+        ) {
+            let size = Size::new(width, height);
+            let data: Vec<u8> = (0..size.area())
+                .flat_map(|index| {
+                    let value = (index as u8).wrapping_add(seed);
+                    [value, value.wrapping_add(1), value.wrapping_add(2)]
+                })
+                .collect();
+            let frame = Frame::new(size, PixelFormat::Rgb24, data).expect("a valid frame");
+            let target = Size::new(target_width, target_height);
+
+            for filter in [Filter::Nearest, Filter::Area] {
+                let scaled = frame.scaled(target, filter).expect("a scaled frame");
+                prop_assert_eq!(scaled.size(), target);
+                prop_assert_eq!(
+                    scaled.data().len(),
+                    usize::try_from(target.area()).expect("a small target") * 3
+                );
+            }
+        }
+    }
+}

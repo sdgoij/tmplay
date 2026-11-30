@@ -1,0 +1,74 @@
+# ADR 004 — Audio is the master clock; video follows
+
+- Status: Accepted
+- Date: 2026-11-30
+- Related: ADR 003, ADR 001
+
+## Context
+
+Video and audio arrive from one demuxer with separate streams and separate
+presentation timestamps. The player must decide which one defines "now". The
+options are a monotonic clock, the video frame's presentation time, or the
+audio device's playhead.
+
+Audio is consumed by a device at a fixed rate and cannot be silently dropped
+without an audible click. Video is a sequence of still frames and dropping one
+is usually invisible. That asymmetry should decide the clock.
+
+## Decision
+
+- When audio is enabled and the file has an audio stream, the master clock is
+  the frame count the audio callback has handed to the device, divided by the
+  sample rate, plus the seek base.
+- Without audio, the master clock is `Instant::now()` minus a paused base.
+- Video frames are selected against the master clock:
+  - wait while the next frame is more than half a frame interval ahead;
+  - show when it is within the interval;
+  - drop when it is more than 1.5 intervals behind and a newer frame is queued.
+- If the audio and video positions differ by more than 50 ms, the audio clock
+  wins. Video drops or repeats a frame; audio is never resampled, cut or
+  stretched to catch up.
+- Pause freezes the clock and pauses the device stream. Resume restores both
+  bases. Seek sets the clock base to the target and restarts both decoders.
+- A `Clock` trait with a monotonic implementation and a fake implementation is
+  the test seam. No test sleeps to wait for a frame.
+
+## Rationale
+
+- **Audio errors are audible; a dropped frame is not.** Aligning to the device
+  keeps the sound continuous, which is what a viewer notices first.
+- **A wall clock drifts against the device.** Device clocks are not the system
+  clock; a long file exposes the difference as lip-sync error.
+- **Video timestamps are optional.** Rawvideo has no timestamps; a monotonic
+  clock plus the decoder's frame index is simple, and the audio playhead is a
+  better correction when audio exists.
+- **Testability.** A fake clock makes "drop, show, wait" a pure decision with a
+  table of cases, not a timing test.
+
+## Consequences
+
+Positive:
+
+- A slow terminal sheds video frames and keeps audio intact.
+- The scheduler is small and unit-testable.
+- A missing audio device degrades to the monotonic clock with one warning.
+
+Negative:
+
+- Device latency is not the same as the audible position. The callback count
+  lags by the device buffer; the plan's 50 ms correction absorbs a typical
+  buffer, and `OutputCallbackInfo`'s timestamp is the refinement if a device is
+  worse.
+- A seek has to flush both decoders to stay aligned; the gap is visible but
+  bounded.
+- Pausing must coordinate the device, the ring and the clock, which is more
+  state than a single "paused" flag.
+
+## Alternatives considered
+
+| Alternative | Why not |
+|---|---|
+| Video frame time is the clock | Audio gets dropped or repeated, which is the most audible failure |
+| Monotonic clock only | Drifts against the audio device; long files lose lip sync |
+| Resample audio to match video | Pitch and duration change; a correction becomes an artefact |
+| Let the device pull and block the player | No policy for a slow terminal; the queue grows or the UI stalls |
