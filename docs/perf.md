@@ -85,3 +85,23 @@ the honest zlib worst case.
 
 The reference-laptop run is the same command on the four-core host; these
 figures are from a faster machine and are an upper bound on headroom.
+
+## 2026-12-01 — the same harnesses on four CPUs
+
+`taskset -c 0-3` in WSL on the same Ryzen 9 limits the process to four CPUs. It
+is a stand-in for the budget table's four-core laptop, not that machine: clock
+and IPC still differ, so treat the result as a sanity check rather than the
+sign-off.
+
+| Harness | Result | Budget |
+|---|---|---|
+| Encoder, none | 1.73 ms/frame | < 4 ms |
+| Encoder, zlib level 1 | 4.63 ms/frame | < 8 ms |
+| Pipeline startup | 53 ms | < 500 ms |
+| Pipeline per frame | 8.2 ms (122 fps) | one 33.3 ms interval |
+| Peak RSS | 100–104 MiB | < 150 MB |
+| Drops on the 1080p30 file | none expected | 0 |
+
+Run each measurement test with `--exact`. Both pipeline configurations in one
+process raise `VmHWM` to about 157 MiB, because the high-water mark covers both
+playbacks and the allocator does not return the first one's memory.
