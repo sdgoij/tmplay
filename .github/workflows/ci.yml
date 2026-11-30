@@ -19,6 +19,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The Windows runner has no MSVC-compatible FFmpeg development package, so
+  # the gate downloads this immutable LGPL-shared build and verifies its
+  # digest. Bump the URL and the digest together.
+  FFMPEG_WINDOWS_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
+  FFMPEG_WINDOWS_SHA256: 6a8af335105d39a89a4314b03d913e5e2d37a54301ba3c88e9d4a02b04fdced7
 
 permissions:
   contents: read
@@ -27,9 +32,7 @@ jobs:
   gate:
     name: Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The Windows job builds the FFmpeg vcpkg port once; the other platforms
-    # install distribution packages in seconds.
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,8 +55,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install ffmpeg:x64-windows
-          "FFMPEG_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          Invoke-WebRequest -Uri $env:FFMPEG_WINDOWS_URL -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:FFMPEG_WINDOWS_SHA256) { throw "FFmpeg checksum mismatch: $hash" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $root = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          $dir = Get-ChildItem $root -Directory | Select-Object -First 1
+          "FFMPEG_DIR=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Join-Path $dir.FullName 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
@@ -92,8 +105,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install ffmpeg:x64-windows
-          "FFMPEG_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          Invoke-WebRequest -Uri $env:FFMPEG_WINDOWS_URL -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:FFMPEG_WINDOWS_SHA256) { throw "FFmpeg checksum mismatch: $hash" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $root = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
+          $dir = Get-ChildItem $root -Directory | Select-Object -First 1
+          "FFMPEG_DIR=$($dir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Join-Path $dir.FullName 'bin' | Out-File -FilePath $env:GITHUB_PATH -Append
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
