@@ -5,10 +5,10 @@ description: Test tmplay's terminal behaviour under a PTY. Use when adding an en
 
 # End-to-end tests under a PTY
 
-`CONTRIBUTING.md` states the rules; this is the procedure. The first harness is
-`crates/terminal/tests/pty_probe.rs`, next to its only user, and uses
-`portable-pty`. A shared `crates/testkit` is created when a second crate needs
-the same fake terminal. Production crates never depend on it.
+`CONTRIBUTING.md` states the rules; this is the procedure. The harness is
+`crates/testkit`: it owns the fake terminal, the PTY and the ConPTY handshake.
+`crates/terminal/tests/pty_probe.rs` and `crates/tmplay/tests/pty_demo.rs` use
+it; production crates never depend on it.
 
 ## The shape
 
@@ -77,14 +77,22 @@ partial APC across reads.
 - **Output buffering hides the first frame.** The session writes one coalesced
   buffer per frame; if a case hangs, check that the writer is flushed before
   the next read, not that the frame is missing.
+- **The exit status races the final bytes.** The delete sequence is often the
+  last write before exit. `FakeTerminal::wait` drains the PTY after the status;
+  a test that waits only for the status can miss the cleanup it asserts.
 
 ## Verify
 
 ```sh
 just test-crate terminal
-just test-crate terminal --test pty_probe -- --ignored --nocapture
+just test-crate terminal --test pty_probe -- --nocapture
+just test-crate tmplay --test pty_demo -- --nocapture
 just test-long
 ```
+
+On Windows the two PTY cases are ignored by name, not skipped silently; run
+them under WSL or another Unix pty. The rest of `testkit` compiles on Windows
+so the tests still build.
 
 A PTY case that uses `--demo` is testing the render loop, not the media
 pipeline; name it accordingly. A case that asserts exit 4 must use a fixture

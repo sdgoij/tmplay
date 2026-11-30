@@ -50,8 +50,12 @@ test-crate crate:
 
 # Print the terminal's capability and size answers. Run it in the terminal you
 # want to test; a pipe is refused because there is no terminal to ask.
-probe:
-    cargo run -p terminal --bin probe
+probe *args:
+    cargo run -p tmplay -- --probe {{args}}
+
+# Render the animated test pattern. Needs a kitty-capable terminal.
+demo *args:
+    cargo run -p tmplay -- --demo {{args}}
 
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:

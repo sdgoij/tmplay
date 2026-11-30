@@ -11,7 +11,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 use terminal::input::InputReader;
-use terminal::probe::{MAX_PROBE_TIMEOUT, ProbeResult, probe};
+use terminal::probe::{MAX_PROBE_TIMEOUT, probe};
 use terminal::session::{RawMode, size};
 
 fn main() -> ExitCode {
@@ -42,34 +42,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     )?;
 
     drop(raw);
-    print_result(&result);
+    print!("{}", result.summary());
     Ok(())
-}
-
-fn print_result(result: &ProbeResult) {
-    let capabilities = &result.capabilities;
-    let features = &capabilities.features;
-
-    println!("protocol: {}", capabilities.protocol);
-    println!(
-        "features: transmit={} placeholders={} no-cursor-move={} animation={}/{}/{}",
-        features.transmit_and_display,
-        features.placeholders,
-        features.no_cursor_move,
-        features.animation_frames,
-        features.animation_control,
-        features.animation_compose,
-    );
-    println!("size: {}x{} cells", capabilities.size.columns, capabilities.size.rows);
-    if let Some(pixels) = capabilities.size.pixels {
-        println!("pixels: {}x{}", pixels.width, pixels.height);
-    }
-    if let Some(cell) = capabilities.cell_metrics() {
-        println!("cell: {}x{} px", cell.width, cell.height);
-    }
-    println!("size source: {:?}", capabilities.size_source);
-
-    if !result.input.is_empty() {
-        println!("pending input: {} bytes", result.input.len());
-    }
 }

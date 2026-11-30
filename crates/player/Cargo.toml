@@ -1,0 +1,16 @@
+[package]
+name = "player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Layout, kitty rendering, pacing and demo frames for tmplay"
+
+[dependencies]
+frame.workspace = true
+kitty.workspace = true
+terminal.workspace = true
+
+[lints]
+workspace = true

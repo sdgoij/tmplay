@@ -50,6 +50,48 @@ pub struct ProbeResult {
     pub input: Vec<u8>,
 }
 
+impl ProbeResult {
+    /// The multi-line diagnostic printed by `tmplay --probe` and the `probe`
+    /// binary.
+    pub fn summary(&self) -> String {
+        use std::fmt::Write as _;
+
+        let capabilities = &self.capabilities;
+        let features = &capabilities.features;
+        let mut out = String::new();
+
+        // Writing to a String cannot fail.
+        let _ = writeln!(out, "protocol: {}", capabilities.protocol);
+        let _ = writeln!(
+            out,
+            "features: transmit={} placeholders={} no-cursor-move={} animation={}/{}/{}",
+            features.transmit_and_display,
+            features.placeholders,
+            features.no_cursor_move,
+            features.animation_frames,
+            features.animation_control,
+            features.animation_compose,
+        );
+        let _ = writeln!(
+            out,
+            "size: {}x{} cells",
+            capabilities.size.columns, capabilities.size.rows
+        );
+        if let Some(pixels) = capabilities.size.pixels {
+            let _ = writeln!(out, "pixels: {}x{}", pixels.width, pixels.height);
+        }
+        if let Some(cell) = capabilities.cell_metrics() {
+            let _ = writeln!(out, "cell: {}x{} px", cell.width, cell.height);
+        }
+        let _ = writeln!(out, "size source: {:?}", capabilities.size_source);
+        if !self.input.is_empty() {
+            let _ = writeln!(out, "pending input: {} bytes", self.input.len());
+        }
+
+        out
+    }
+}
+
 /// A probe can fail to encode its own query or to write it.
 #[derive(Debug)]
 pub enum ProbeError {
@@ -230,6 +272,23 @@ mod tests {
         assert_eq!(result.capabilities.protocol, Protocol::None);
         assert!(result.replies.is_empty());
         assert!(result.input.is_empty());
+    }
+
+    #[test]
+    fn the_summary_names_the_protocol_size_and_input() {
+        let result = ProbeResult {
+            capabilities: Capabilities {
+                protocol: Protocol::Kitty,
+                ..Capabilities::default()
+            },
+            replies: Vec::new(),
+            input: b"q".to_vec(),
+        };
+
+        let summary = result.summary();
+        assert!(summary.contains("protocol: kitty"));
+        assert!(summary.contains("size: 0x0 cells"));
+        assert!(summary.contains("pending input: 1 bytes"));
     }
 
     #[test]

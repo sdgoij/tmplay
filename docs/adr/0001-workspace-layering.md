@@ -43,9 +43,9 @@ testkit          dev-only fakes
   the member. Adding an edge is a `Cargo.toml` diff, which is the moment a
   reviewer should think about it.
 - A crate is created when its first real content exists, not when the plan
-  names it. `frame`, `kitty` and `terminal` exist because they are implemented;
-  `media`, `audio`, `player` and `tmplay` join in the milestone that gives them
-  a testable surface.
+  names it. `frame`, `kitty`, `terminal`, `player`, `tmplay` and `testkit`
+  exist because they are implemented; `media` and `audio` join in the milestone
+  that gives them a testable surface.
 - There is no `utils` crate until two crates genuinely share a primitive.
   Geometry is in `frame`, not in a bag of helpers.
 - A crate that needs something from a crate to its right is a design error,
@@ -97,3 +97,6 @@ Negative:
 - 2026-11-30: M1 landed `terminal` with edges to `frame` (measured cells) and
   `kitty` (probe commands). Neither edge lets `terminal` touch media, audio or
   the player, and the crate is the only home of the tty boundary.
+- 2026-11-30: M2 landed `player` (edges to `frame`, `kitty`, `terminal`) and
+  `tmplay` (edge to `player`), plus the dev-only `testkit` fake terminal. The
+  binary is the only crate that owns argument parsing and exit codes.

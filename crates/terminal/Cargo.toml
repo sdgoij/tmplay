@@ -13,7 +13,7 @@ frame.workspace = true
 kitty.workspace = true
 
 [dev-dependencies]
-portable-pty.workspace = true
+testkit.workspace = true
 proptest.workspace = true
 
 [lints]

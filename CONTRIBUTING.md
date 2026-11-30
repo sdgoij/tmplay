@@ -83,7 +83,7 @@ rule, and do not leave a protocol command without a conformance case.
 | Conformance | `crates/<crate>/tests/conformance/` | every APC command against the kitty specification, every reply parser against `CSI`/APC grammar, every container/timebase mapping |
 | Property | `proptest` in the owning crate | chunk reassembly, scaling geometry, fit invariants, terminal reply parsing |
 | Integration | `crates/media/tests/` | a real container through the linked decoder; committed fixtures |
-| End-to-end | `crates/<crate>/tests/` under a PTY, later `crates/player/tests/pty/` | the terminal probe today; `tmplay` probe, first frame, quit and cleanup from M2 |
+| End-to-end | `crates/<crate>/tests/` under a PTY | the terminal probe and `tmplay --demo` today; media playback, seek and audio from M3–M4 |
 | Long-running | `#[ignore]` in the owning module | host fonts, audio devices, large fixtures, real terminals |
 | Fuzz | `fuzz/fuzz_targets/` | terminal reply parsing, container metadata and timebase mapping, any byte slice from outside the process |
 
@@ -112,10 +112,8 @@ parsers.
   from a synthetic source, never downloaded, and pinned by hash; the test does
   not run a media binary. Do not commit a fixture whose bytes came from an
   untracked local file.
-- **A shared `testkit` owns fakes once it exists.** A fake clock, a fake
-  decoder and a recording terminal sink live there; production crates never
-  depend on it. The first PTY harness stays beside its only user until a second
-  crate needs the same fake terminal.
+- **`testkit` owns fakes.** The fake terminal and PTY harness live there; it is
+  a dev-dependency only, and production crates never depend on it.
 - **No `TODO` reaches `main`.** No `todo!()`, `unimplemented!()`, or placeholder
   success. A deferred feature is not exposed.
 
@@ -238,13 +236,14 @@ writing one.
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
 | `crates/media` | Decoder port, in-process FFmpeg adapter, demux/decode loop, timebase (M3) |
 | `crates/audio` | cpal output, ring buffer, playhead clock (M4) |
-| `crates/player` | Orchestration: clock, scheduler, layout, input policy, cleanup (M2–M5) |
-| `crates/tmplay` | The `tmplay` binary: CLI, exit codes, shell selection (M2–M3) |
-| `crates/testkit` | Fake clock, fake decoder, recording terminal sink (dev only) |
+| `crates/player` | Layout, kitty renderer, status row, pacing, demo pattern; the media/clock orchestration joins in M3–M5 |
+| `crates/tmplay` | The `tmplay` binary: `--demo`, `--probe`, CLI and exit codes; file playback in M3 |
+| `crates/testkit` | The fake terminal and PTY harness (dev only) |
 
-A row marked with a milestone does not exist yet. The plan is not a promise
-that every crate will stay separate: merging two is a decision for the milestone
-that gives them content, and it is recorded in the ADR that changes the ring.
+`crates/media` and `crates/audio` are still milestones; the other rows exist.
+The plan is not a promise that every crate will stay separate: merging two is a
+decision for the milestone that gives them content, and it is recorded in the
+ADR that changes the ring.
 
 ## Definition of done
 

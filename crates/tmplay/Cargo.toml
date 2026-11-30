@@ -1,0 +1,21 @@
+[package]
+name = "tmplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A terminal media player for the kitty graphics protocol"
+
+[dependencies]
+clap.workspace = true
+frame.workspace = true
+kitty.workspace = true
+player.workspace = true
+terminal.workspace = true
+
+[dev-dependencies]
+testkit.workspace = true
+
+[lints]
+workspace = true

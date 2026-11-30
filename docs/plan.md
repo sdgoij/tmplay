@@ -1,8 +1,9 @@
 # tmplay implementation plan
 
-Status: M0 and M1 complete. `crates/frame`, `crates/kitty` and
-`crates/terminal` are implemented and gated; the remaining crates land in the
-milestones below.
+Status: M0, M1 and M2 complete. `crates/frame`, `crates/kitty`,
+`crates/terminal`, `crates/player`, `crates/tmplay` and the dev-only
+`crates/testkit` are implemented and gated; `media`, `audio` and file playback
+land in the milestones below.
 
 ## Goal
 
@@ -465,9 +466,10 @@ and run by `just test-long`.
 
 ### End-to-end
 
-The terminal probe's case is in `crates/terminal/tests/pty_probe.rs` today; the
-player's case lands as `crates/player/tests/pty/` in M2. Both spawn the binary
-under a PTY (`portable-pty`) with a fake terminal on the other end:
+The terminal probe's case is in `crates/terminal/tests/pty_probe.rs`; the demo
+cases are in `crates/tmplay/tests/pty_demo.rs`. Both spawn the binary under a
+PTY (`portable-pty`, through `crates/testkit`) with a fake terminal on the other
+end:
 
 - answer `CSI 14 t`, `CSI 16 t`, `CSI 18 t`, the kitty query and `CSI c`;
 - capture the byte stream;
@@ -475,12 +477,13 @@ under a PTY (`portable-pty`) with a fake terminal on the other end:
   the first `a=T` carries the expected `s`, `v`, `c`, `r` and `i`, the cursor
   is not moved per frame, `q` produces the delete sequence, and the terminal is
   restored;
-- run once with a 1-second fixture and once with a file whose codec is not
+- the media layer adds a 1-second fixture and a file whose codec is not
   compiled in (exit 4).
 
-The harness lives with its first user (`crates/terminal/tests/pty_probe.rs`); a
-shared `crates/testkit` arrives when a second crate needs the same fake
-terminal. It is never a dependency of production code.
+`crates/testkit` is the shared fake terminal: a reply state machine, not a
+screen emulator. It answers the probe, handles ConPTY's cursor-position
+handshake, records the child's bytes, and drains the PTY after the exit status
+so the final delete sequence is not lost. It is a dev-dependency only.
 
 ### Long-running
 
@@ -536,11 +539,10 @@ reassemble byte-for-byte.
 - A `probe` binary in `crates/terminal` that prints the detected capabilities
   and sizes; the public `tmplay --probe` form arrives with the binary in M2.
 - A PTY end-to-end case in `crates/terminal/tests/pty_probe.rs` using
-  `portable-pty`. It stays next to its first user; a shared `crates/testkit`
-  arrives when a second crate needs the same fake terminal.
+  `crates/testkit`.
 
 Exit: the probe sequence, reply parser, capability fold, session bytes, size
-math and input parser have unit and property tests (44 in `terminal`); the
+math and input parser have unit and property tests (45 in `terminal`); the
 panic hook is tested in a child process; the PTY probe runs on Unix. On Windows
 the PTY case is ignored because ConPTY is the child's terminal and consumes the
 APC probe, which is also why the probe reports `none` there (ADR 005).
@@ -549,16 +551,21 @@ The probe binary is the manual exit criterion: `cargo run -p terminal --bin
 probe` in kitty, Ghostty or WezTerm prints `protocol: kitty`, the confirmed
 features and the cell size.
 
-### M2 — still frame and the render loop
+### M2 — still frame and the render loop (done)
 
-- `crates/player`: layout, kitty renderer, status row, frame scheduler with a
-  fake clock.
-- `crates/tmplay`: `--demo` renders an animated SMPTE-like pattern at the
-  terminal's size, with no media dependency.
+- `crates/player`: integer layout with the status row excluded, the kitty
+  renderer, the status line, the show/wait/drop pacing decision, and the
+  animated colour-bar/scan-line demo pattern.
+- `crates/tmplay`: `--demo` and `--probe`, the CLI and exit codes, `--frames`
+  as a bounded test hook, `--cell-size`, `--scale` and `--compress`.
+- `crates/testkit`: the fake terminal and PTY harness.
 
-Exit: `tmplay --demo` runs on kitty, Ghostty and WezTerm; a PTY test captures
-the exact `a=T` geometry and the delete on quit; resizing restarts the
-geometry.
+Exit: the renderer's byte-level tests pin the `a=T` geometry, the `C=1`/`N=1`
+policy and the delete; the PTY cases for `tmplay --demo` (two frames, and `q`)
+pass on Unix, and the probe PTY case passes there too. On Windows they are
+ignored because ConPTY consumes the APC probe. The demo's resize path recomputes
+the layout and clears the old image; the PTY resize case lands with M5's resize
+polish.
 
 ### M3 — video-only playback
 
@@ -616,9 +623,9 @@ crates/
   terminal/                tty session, probes, input, reply parser  (M1, done)
   media/                   decoder port, FFmpeg demux/decode loop    (M3)
   audio/                   cpal output, ring, playhead clock         (M4)
-  player/                  clock, scheduler, layout, renderers       (M2–M5)
-  tmplay/                  the binary: CLI, exit codes               (M2–M3)
-  testkit/                 fakes shared by a second crate           (dev, later)
+  player/                  layout, renderer, pacing, demo           (M2, done)
+  tmplay/                  the binary: demo/probe, CLI, exit codes   (M2, done)
+  testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
   plan.md                  this file
   adr/                     decisions that constrain future code
@@ -648,7 +655,8 @@ crate that needs it.
 | `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
 | `signal-hook` | `SIGINT`/`SIGTERM` without unsafe | Apache-2.0/MIT |
 | `proptest` | property tests | MIT/Apache-2.0 |
-| `portable-pty` | the end-to-end PTY harness | MIT |
+| `portable-pty` | the end-to-end PTY harness (testkit) | MIT |
+| `anyhow` | the PTY harness's error type (testkit) | MIT/Apache-2.0 |
 | `tempfile` | integration fixtures | MIT/Apache-2.0 |
 
 `ffmpeg-next` links the system FFmpeg through `ffmpeg-sys-next`; there is no
