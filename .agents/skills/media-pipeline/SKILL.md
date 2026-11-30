@@ -16,7 +16,7 @@ crates/media
   input     ffmpeg::format::input(path)
   streams   video index + decoder, audio index + decoder
   thread    packets -> decoders -> swscale/swresample -> queues
-  frames    VideoFrame { pts_micros, data: Vec<u8> }  -> player
+  frames    VideoFrame { pts_nanos: u64, image: frame::Frame } -> player
             interleaved f32 stereo 48 kHz              -> audio ring
 ```
 
@@ -73,7 +73,13 @@ Context::get(
 `target_width`/`target_height` come from `frame::fit` and the terminal layout;
 the encoder never rescales. Run the scaler into an output `ffmpeg::Frame`, then
 copy its plane 0 into the owned `Vec<u8>`: the decoder reuses frame buffers, so
-a pointer into the old frame is not stable across `receive_frame`.
+a pointer into the old frame is not stable across `receive_frame`. Copy row by
+row honouring `stride(0)`; a stride wider than the row is normal.
+
+Rotation is metadata, not decoder output. Scale to the *swapped* geometry when
+the rotation is a quarter turn (the scaler cannot rotate), then call
+`frame::Frame::rotated`. The final size must equal the layout's target; a
+mismatch is an error, not a resize.
 
 ## Audio
 
@@ -128,6 +134,12 @@ the decode thread, not a new thread and not a process restart.
   the new position.
 - **Rotation is metadata.** Read the display matrix or `rotate`; the decoder
   may not have applied it.
+- **A rolling FFmpeg snapshot outruns the wrapper.** A nightly FFmpeg can add a
+  side-data enum value before `ffmpeg-next` gates it for a release, and the
+  wrapper's exhaustive match then fails to compile. The workspace enables
+  `non-exhaustive-enums` for that case. Its wildcard arm panics on an unknown
+  type, so `media` checks a side data's payload length first and only converts
+  a known 36-byte display matrix.
 - **`unsafe` stays out of our code.** Use the safe wrapper. A direct
   `ffmpeg::ffi` call needs an ADR, a scoped allow and a `SAFETY:` note.
 - **The build links FFmpeg.** A missing dev package is a build error; a codec

@@ -27,7 +27,9 @@ jobs:
   gate:
     name: Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The Windows job builds the FFmpeg vcpkg port once; the other platforms
+    # install distribution packages in seconds.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +40,20 @@ jobs:
       # the toolchain CI uses; there is no second version to keep in sync.
       - name: Install the pinned toolchain
         run: rustup show
+      # `media` links FFmpeg; there is no sidecar binary to install. These are
+      # the development packages the wrapper's build script finds.
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install ffmpeg:x64-windows
+          "FFMPEG_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
@@ -66,6 +82,18 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install ffmpeg:x64-windows
+          "FFMPEG_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:

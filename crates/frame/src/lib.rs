@@ -253,6 +253,41 @@ impl Frame {
         self.size.width as usize * self.format.bytes_per_pixel()
     }
 
+    /// Rotates the pixels clockwise. A quarter turn swaps the dimensions.
+    pub fn rotated(&self, rotation: Rotation) -> Result<Self, FrameError> {
+        if rotation == Rotation::None || self.size.is_empty() {
+            return Ok(self.clone());
+        }
+
+        let (width, height) = if rotation.swaps_dimensions() {
+            (self.size.height, self.size.width)
+        } else {
+            (self.size.width, self.size.height)
+        };
+        let bpp = self.format.bytes_per_pixel();
+        let mut data = Vec::with_capacity(
+            usize::try_from(Size::new(width, height).area())
+                .unwrap_or(0)
+                .saturating_mul(bpp),
+        );
+
+        for y in 0..height {
+            for x in 0..width {
+                let (source_x, source_y) = match rotation {
+                    Rotation::None => (x, y),
+                    Rotation::Clockwise90 => (y, self.size.height - 1 - x),
+                    Rotation::Clockwise180 => (self.size.width - 1 - x, self.size.height - 1 - y),
+                    Rotation::Clockwise270 => (self.size.width - 1 - y, x),
+                };
+                if let Some(pixel) = self.pixel(source_x, source_y) {
+                    data.extend_from_slice(&pixel[..bpp]);
+                }
+            }
+        }
+
+        Self::new(Size::new(width, height), self.format, data)
+    }
+
     /// Reads one pixel as RGBA, with 255 for the alpha of an RGB source.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.size.width || y >= self.size.height {
@@ -370,6 +405,32 @@ pub enum Filter {
     #[default]
     Nearest,
     Area,
+}
+
+/// A clockwise display rotation from the container's metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rotation {
+    #[default]
+    None,
+    Clockwise90,
+    Clockwise180,
+    Clockwise270,
+}
+
+impl Rotation {
+    /// Rounds an arbitrary metadata angle to the nearest quarter turn.
+    pub fn from_degrees(degrees: i32) -> Self {
+        match degrees.rem_euclid(360) {
+            45..=134 => Self::Clockwise90,
+            135..=224 => Self::Clockwise180,
+            225..=314 => Self::Clockwise270,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn swaps_dimensions(self) -> bool {
+        matches!(self, Self::Clockwise90 | Self::Clockwise270)
+    }
 }
 
 /// A bad frame is a length that disagrees with its geometry.
@@ -501,6 +562,67 @@ mod tests {
         );
         let scaled = frame.scaled(Size::new(1, 1), Filter::Area).expect("scaled");
         assert_eq!(scaled.data(), &[128, 128, 128]);
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_dimensions() {
+        let frame = rgb(Size::new(2, 1), vec![10, 20, 30, 40, 50, 60]);
+        let rotated = frame.rotated(Rotation::Clockwise90).expect("a rotation");
+        assert_eq!(rotated.size(), Size::new(1, 2));
+        assert_eq!(rotated.data(), &[10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn a_half_turn_reverses_the_pixels() {
+        let frame = rgb(Size::new(2, 1), vec![10, 20, 30, 40, 50, 60]);
+        let rotated = frame.rotated(Rotation::Clockwise180).expect("a rotation");
+        assert_eq!(rotated.size(), Size::new(2, 1));
+        assert_eq!(rotated.data(), &[40, 50, 60, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_three_quarter_turn_is_the_counter_clockwise_quarter() {
+        let frame = rgb(Size::new(2, 1), vec![10, 20, 30, 40, 50, 60]);
+        let rotated = frame.rotated(Rotation::Clockwise270).expect("a rotation");
+        assert_eq!(rotated.size(), Size::new(1, 2));
+        assert_eq!(rotated.data(), &[40, 50, 60, 10, 20, 30]);
+    }
+
+    #[test]
+    fn four_quarter_turns_return_the_original() {
+        let frame = rgb(Size::new(3, 2), (0..18).collect::<Vec<u8>>());
+        let mut rotated = frame.clone();
+        for _ in 0..4 {
+            rotated = rotated.rotated(Rotation::Clockwise90).expect("a rotation");
+        }
+        assert_eq!(rotated, frame);
+    }
+
+    #[test]
+    fn rotation_keeps_the_alpha_channel() {
+        let frame = Frame::new(Size::new(2, 1), PixelFormat::Rgba32, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("a frame");
+        let rotated = frame.rotated(Rotation::Clockwise90).expect("a rotation");
+        assert_eq!(rotated.size(), Size::new(1, 2));
+        assert_eq!(rotated.data(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn metadata_angles_round_to_quarter_turns() {
+        assert_eq!(Rotation::from_degrees(0), Rotation::None);
+        assert_eq!(Rotation::from_degrees(44), Rotation::None);
+        assert_eq!(Rotation::from_degrees(45), Rotation::Clockwise90);
+        assert_eq!(Rotation::from_degrees(90), Rotation::Clockwise90);
+        assert_eq!(Rotation::from_degrees(135), Rotation::Clockwise180);
+        assert_eq!(Rotation::from_degrees(225), Rotation::Clockwise270);
+        assert_eq!(Rotation::from_degrees(-90), Rotation::Clockwise270);
+        assert_eq!(Rotation::from_degrees(315), Rotation::None);
+    }
+
+    #[test]
+    fn an_empty_frame_rotates_to_an_empty_frame() {
+        let frame = Frame::filled(Size::ZERO, PixelFormat::Rgb24, [0; 4]).expect("a frame");
+        let rotated = frame.rotated(Rotation::Clockwise90).expect("a rotation");
+        assert!(rotated.size().is_empty());
     }
 
     #[test]

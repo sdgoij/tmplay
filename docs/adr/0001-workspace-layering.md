@@ -100,3 +100,9 @@ Negative:
 - 2026-11-30: M2 landed `player` (edges to `frame`, `kitty`, `terminal`) and
   `tmplay` (edge to `player`), plus the dev-only `testkit` fake terminal. The
   binary is the only crate that owns argument parsing and exit codes.
+- 2026-11-30: M3 landed `media` (edge to `frame`) and file playback in
+  `tmplay`. The binary now sees `media`, `player`, `frame`, `kitty` and
+  `terminal`; `player` deliberately stays free of `media` so its layout,
+  renderer, clock and pacer tests need no FFmpeg. The diagram above is the
+  target ring; the orchestration edges move into `player` when M4 adds audio and
+  the bounded decode queue.

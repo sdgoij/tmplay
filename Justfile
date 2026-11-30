@@ -57,6 +57,10 @@ probe *args:
 demo *args:
     cargo run -p tmplay -- --demo {{args}}
 
+# Play a file. Needs a kitty-capable terminal.
+play file:
+    cargo run -p tmplay -- {{file}}
+
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:
     cargo test --workspace --doc

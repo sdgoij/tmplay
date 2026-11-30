@@ -21,28 +21,35 @@ depend on:
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
-| `crates/player` | implemented | Layout, kitty renderer, status row, pacing decision, animated demo pattern |
-| `crates/tmplay` | implemented (demo/probe) | The binary: `--demo` and `--probe`; file playback arrives with the media layer |
+| `crates/media` | implemented | In-process FFmpeg probe and video decode, timebase, rotation, committed fixture |
+| `crates/player` | implemented | Layout, kitty renderer, status row, pacing, monotonic clock, animated demo pattern |
+| `crates/tmplay` | implemented (video only) | The binary: file playback, `--demo` and `--probe`; audio arrives with M4 |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
-`media`, `audio` and file playback land in the milestones in
-[`docs/plan.md`](docs/plan.md). A crate is created when its first real content
-exists, not when the plan names it; see
-[ADR 001](docs/adr/0001-workspace-layering.md).
+`tmplay file.mp4` plays video without audio today. `crates/audio` and the audio
+master clock land in M4; the milestones are in [`docs/plan.md`](docs/plan.md).
+A crate is created when its first real content exists, not when the plan names
+it; see [ADR 001](docs/adr/0001-workspace-layering.md).
 
-Run the diagnostic, or the animated test pattern, in the terminal you want to
-test:
+Run the diagnostic, the animated test pattern, or a file in the terminal you
+want to test:
 
 ```sh
-just probe   # tmplay --probe: protocol, features, cell and pixel size
+just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
 just demo    # animated colour bars, scan line and progress bar
+just play crates/media/fixtures/testsrc/testsrc.mp4
 ```
 
+During playback, `q` or Escape quits, Space pauses, and the left and right
+arrows seek by five seconds. `--start`, `--loop`, `--fps` and `--scale` are
+`tmplay --help` options.
+
 The probe prints the detected protocol, the confirmed features, the cell and
-pixel sizes, and which query supplied them. Run it directly in the terminal; a
-pipe is refused because there is no terminal to ask. On Windows, ConPTY is the
-child's terminal and consumes the APC probe, so a native kitty-capable terminal
-is needed for a positive result; the half-block fallback is the portable path.
+pixel sizes, which query supplied them, and the linked FFmpeg versions. Run it
+directly in the terminal; a pipe is refused because there is no terminal to
+ask. On Windows, ConPTY is the child's terminal and consumes the APC probe, so a
+native kitty-capable terminal is needed for a positive result; the half-block
+fallback is the portable path.
 
 ## Where it will run
 
@@ -92,10 +99,11 @@ just demo        # run the animated test pattern
 just test-long   # release, --include-ignored (needs a terminal host)
 ```
 
-Once the media layer lands, building links FFmpeg: a C toolchain and the
-FFmpeg development libraries (`libavformat`, `libavcodec`, `libswscale`,
-`libswresample`) are required, or `--features vendored` builds a static,
-LGPL-only FFmpeg instead. CI installs the development packages.
+Building now links FFmpeg: a C toolchain and the FFmpeg development libraries
+(`libavformat`, `libavcodec`, `libswscale`, `libswresample`) are required. On
+Windows set `FFMPEG_DIR` to the directory holding `include/` and `lib/`. CI
+installs the development packages; a self-contained `vendored` release build is
+a later milestone (ADR 003).
 
 Enable the hook once per clone:
 

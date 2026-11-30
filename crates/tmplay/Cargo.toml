@@ -11,6 +11,7 @@ description = "A terminal media player for the kitty graphics protocol"
 clap.workspace = true
 frame.workspace = true
 kitty.workspace = true
+media.workspace = true
 player.workspace = true
 terminal.workspace = true
 

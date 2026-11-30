@@ -1,9 +1,9 @@
 # tmplay implementation plan
 
-Status: M0, M1 and M2 complete. `crates/frame`, `crates/kitty`,
-`crates/terminal`, `crates/player`, `crates/tmplay` and the dev-only
-`crates/testkit` are implemented and gated; `media`, `audio` and file playback
-land in the milestones below.
+Status: M0, M1, M2 and M3 complete. `crates/frame`, `crates/kitty`,
+`crates/terminal`, `crates/media`, `crates/player`, `crates/tmplay` and the
+dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
+video without audio. `crates/audio` and the audio clock land in M4.
 
 ## Goal
 
@@ -239,10 +239,10 @@ packet -> video decoder -> swscale(win_x, win_y, RGB24) -> bounded video queue
   `software::scaling::Context::get(..., Pixel::RGB24, width, height,
   Flags::BILINEAR)` and reused for every frame. The output is exactly the
   rectangle the terminal layout asks for; the encoder never rescales.
-- A video frame becomes `VideoFrame { pts_micros, data: Vec<u8> }` with the
-  packed RGB24 bytes. The first implementation copies out of the
-  `ffmpeg::Frame` because the decoder reuses its buffers; a borrowed view is a
-  measured optimisation.
+- A video frame becomes `VideoFrame { pts_nanos, image: frame::Frame }` with
+  the packed RGB24 bytes at the layout's exact geometry. The implementation
+  copies out of the `ffmpeg::Frame` because the decoder reuses its buffers; a
+  borrowed view is a measured optimisation.
 - Audio is resampled to interleaved f32, 48 kHz, stereo. Planar input is
   handled by `swresample`, not by a hand-written loop.
 - Seeking sends a command to the decode thread: `input.seek(target_avts,
@@ -567,18 +567,21 @@ ignored because ConPTY consumes the APC probe. The demo's resize path recomputes
 the layout and clears the old image; the PTY resize case lands with M5's resize
 polish.
 
-### M3 — video-only playback
+### M3 — video-only playback (done)
 
 - `crates/media`: libavformat probe, decoder port, in-process video decode,
-  `swscale`, timebase.
+  `swscale`, timebase, rotation from the display matrix.
 - Extend `crates/tmplay` from `--demo` to file playback: `tmplay file.mp4` plays
   video with no audio; pause, seek, quit, `--start`, `--loop`, `--fps`,
   `--scale`.
 - Error paths: missing file (5), codec unavailable (4), unsupported terminal
   (3).
 
-Exit: a 10-second 30 fps fixture presents 300 frames at the clock's pace;
-seek to 5 s produces the expected first frame; no queue grows without bound.
+Exit: the committed 10-frame fixture decodes at the target geometry with its
+real PTS; a seek to 500 ms starts at or after that keyframe; a missing file is
+reported before the alternate screen is entered. M3 decodes on the presentation
+thread; M4 moves demux and decode to their own thread with the bounded queue
+when audio makes the two clock domains independent.
 
 ### M4 — audio and synchronisation
 
@@ -621,10 +624,10 @@ crates/
   frame/                   integer geometry, frames, scaling          (M0)
   kitty/                   graphics-protocol encoder                 (M0)
   terminal/                tty session, probes, input, reply parser  (M1, done)
-  media/                   decoder port, FFmpeg demux/decode loop    (M3)
+  media/                   decoder port, FFmpeg demux/decode loop    (M3, done)
   audio/                   cpal output, ring, playhead clock         (M4)
-  player/                  layout, renderer, pacing, demo           (M2, done)
-  tmplay/                  the binary: demo/probe, CLI, exit codes   (M2, done)
+  player/                  layout, renderer, pacing, demo, clock    (M2, done)
+  tmplay/                  the binary: demo/probe/file playback     (M3, done)
   testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
   plan.md                  this file

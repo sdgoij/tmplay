@@ -1,0 +1,15 @@
+[package]
+name = "media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "In-process FFmpeg probe and video decoder for tmplay"
+
+[dependencies]
+ffmpeg-next.workspace = true
+frame.workspace = true
+
+[lints]
+workspace = true

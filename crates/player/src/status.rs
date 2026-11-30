@@ -4,28 +4,58 @@ use std::time::Duration;
 
 use frame::Size;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
+    /// The already-sanitised title, `demo` or the file's name.
+    pub label: String,
     pub elapsed: Duration,
+    /// The container's duration, when it has one.
+    pub duration: Option<Duration>,
     pub fps: u32,
+    pub paused: bool,
     pub protocol: &'static str,
     pub compression: &'static str,
     pub size: Size,
 }
 
 impl Status {
-    /// `> demo mm:ss.t  fps  protocol  compression  WxH`.
+    /// `> label mm:ss.t[/mm:ss.t][ paused]  fps  protocol  compression  WxH`.
     pub fn line(&self) -> String {
-        let total = self.elapsed.as_secs();
-        let minutes = total / 60;
-        let seconds = total % 60;
-        let tenths = self.elapsed.subsec_millis() / 100;
+        let total = match self.duration {
+            Some(duration) => format!("/{}", clock(duration)),
+            None => String::new(),
+        };
+        let state = if self.paused { " paused" } else { "" };
 
         format!(
-            "> demo {minutes:02}:{seconds:02}.{tenths}  {} fps  {}  {}  {}x{}",
-            self.fps, self.protocol, self.compression, self.size.width, self.size.height
+            "> {} {}{}{}  {} fps  {}  {}  {}x{}",
+            self.label,
+            clock(self.elapsed),
+            total,
+            state,
+            self.fps,
+            self.protocol,
+            self.compression,
+            self.size.width,
+            self.size.height
         )
     }
+}
+
+/// Replaces control characters so untrusted file names cannot reach the
+/// terminal as escape data.
+pub fn sanitise(text: &str) -> String {
+    text.chars()
+        .map(|character| if character.is_control() { '?' } else { character })
+        .collect()
+}
+
+fn clock(value: Duration) -> String {
+    let total = value.as_secs();
+    let minutes = total / 60;
+    let seconds = total % 60;
+    let tenths = value.subsec_millis() / 100;
+    format!("{minutes:02}:{seconds:02}.{tenths}")
 }
 
 #[cfg(test)]
@@ -34,8 +64,11 @@ mod tests {
 
     fn status(elapsed: Duration) -> Status {
         Status {
+            label: "demo".to_owned(),
             elapsed,
+            duration: None,
             fps: 30,
+            paused: false,
             protocol: "kitty",
             compression: "zlib",
             size: Size::new(800, 450),
@@ -57,10 +90,31 @@ mod tests {
     }
 
     #[test]
+    fn a_duration_is_shown_after_the_position() {
+        let mut value = status(Duration::from_secs(5));
+        value.duration = Some(Duration::from_secs(90));
+        assert!(value.line().contains("00:05.0/01:30.0"), "{}", value.line());
+    }
+
+    #[test]
+    fn a_paused_clock_says_so() {
+        let mut value = status(Duration::from_secs(1));
+        value.paused = true;
+        assert!(value.line().contains(" paused "), "{}", value.line());
+    }
+
+    #[test]
     fn the_line_names_the_renderer_and_size() {
         let line = status(Duration::from_secs(1)).line();
         assert!(line.contains("kitty"));
         assert!(line.contains("zlib"));
         assert!(line.contains("800x450"));
+    }
+
+    #[test]
+    fn control_characters_are_replaced() {
+        assert_eq!(sanitise("a\u{1b}[31mb"), "a?[31mb");
+        assert_eq!(sanitise("caf\u{e9}"), "caf\u{e9}");
+        assert_eq!(sanitise("\u{9b}2J"), "?2J");
     }
 }

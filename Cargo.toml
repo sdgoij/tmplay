@@ -6,6 +6,7 @@ members = [
     "crates/terminal",
     "crates/player",
     "crates/tmplay",
+    "crates/media",
     "crates/testkit",
 ]
 
@@ -37,6 +38,7 @@ frame = { path = "crates/frame" }
 kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
+media = { path = "crates/media" }
 testkit = { path = "crates/testkit" }
 
 # The protocol requires base64, and zlib is the only compression it defines.
@@ -57,15 +59,19 @@ anyhow = "1"
 
 # media (M3): in-process decode through the safe FFmpeg wrapper. It is linked,
 # never spawned as a child process (ADR 003). No avdevice or avfilter: the
-# player demuxes, decodes, scales and resamples, and nothing else. Uncommented
-# by the milestone that creates the crate, so the M0 graph carries no C
-# toolchain.
-# ffmpeg-next = { version = "9.1", default-features = false, features = [
-#     "codec",
-#     "format",
-#     "software-scaling",
-#     "software-resampling",
-# ] }
+# player demuxes, decodes, scales and resamples, and nothing else.
+ffmpeg-next = { version = "9.1", default-features = false, features = [
+    "codec",
+    "format",
+    "software-scaling",
+    "software-resampling",
+    # A rolling FFmpeg snapshot can add a side-data enum value before the
+    # wrapper gates it for a release, which makes its exhaustive match fail to
+    # compile. This feature adds the wildcard arm; `media` reads the raw
+    # payload before it converts a type, so an unknown one is skipped rather
+    # than panicked on.
+    "non-exhaustive-enums",
+] }
 
 # Test-only.
 proptest = "1"

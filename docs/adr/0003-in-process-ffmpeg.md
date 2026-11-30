@@ -116,3 +116,10 @@ Negative:
 
 - 2026-11-30: Replaced the sidecar decision with in-process `ffmpeg-next`.
   The ring, the audio clock and the test layers are unchanged.
+- 2026-11-30: M3 linked the system FFmpeg through `ffmpeg-next` with the
+  `non-exhaustive-enums` feature. A rolling FFmpeg snapshot can add a side-data
+  enum value before the wrapper gates it for a release, and the wildcard arm is
+  what keeps the wrapper compiling across those builds. `media` checks a side
+  data's payload length before converting its type, so an unknown type is
+  skipped rather than panicked on. M3 decodes on the presentation thread; the
+  dedicated demux/decode thread and its bounded queue land with audio in M4.
