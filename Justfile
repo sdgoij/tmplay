@@ -79,7 +79,7 @@ demo *args: _ffmpeg
 
 # Play a file. Needs a kitty-capable terminal.
 play file: _ffmpeg
-    {{cargo}} run -p tmplay -- {{file}}
+    {{cargo}} run -p tmplay -- {{quote(file)}}
 
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc: _ffmpeg
