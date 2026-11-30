@@ -22,6 +22,17 @@ set shell := ["sh", "-cu"]
 # the system pkg-config is used. A bare `cargo` still needs FFMPEG_DIR.
 cargo := "sh scripts/cargo.sh"
 
+# Fetch the pinned FFmpeg when it is missing. The pin is scripts/ffmpeg.pin,
+# the same one CI uses; this is a no-op on Linux and macOS, where pkg-config
+# finds the system packages.
+_ffmpeg:
+    @sh scripts/ffmpeg-fetch.sh
+
+# Fetch the pinned FFmpeg and print its directory for a bare cargo command.
+ffmpeg:
+    @sh scripts/ffmpeg-fetch.sh
+    @sh scripts/ffmpeg-dir.sh
+
 # List the recipes.
 default:
     @just --list
@@ -36,7 +47,7 @@ fmt-fix:
     {{cargo}} fmt --all
 
 # Lints, with warnings treated as errors.
-clippy:
+clippy: _ffmpeg
     {{cargo}} clippy --workspace --all-targets -- -D warnings
 
 # Licences, advisories, yanked crates and sources (needs `cargo-deny`).
@@ -44,34 +55,34 @@ deny:
     {{cargo}} deny check
 
 # The workspace suite.
-test:
+test: _ffmpeg
     {{cargo}} test --workspace
 
 # Release-mode suite with the ignored cases. Not part of `gate`: the decoder and
 # PTY cases need ffmpeg and a terminal host, and CI runs them in a job of their
 # own. A missing tool fails by name; it is never a silent pass.
-test-long:
+test-long: _ffmpeg
     {{cargo}} test --workspace --release -- --include-ignored
 
 # One crate: `just test-crate kitty`.
-test-crate crate:
+test-crate crate: _ffmpeg
     {{cargo}} test -p {{crate}}
 
 # Print the terminal's capability and size answers. Run it in the terminal you
 # want to test; a pipe is refused because there is no terminal to ask.
-probe *args:
+probe *args: _ffmpeg
     {{cargo}} run -p tmplay -- --probe {{args}}
 
 # Render the animated test pattern. Needs a kitty-capable terminal.
-demo *args:
+demo *args: _ffmpeg
     {{cargo}} run -p tmplay -- --demo {{args}}
 
 # Play a file. Needs a kitty-capable terminal.
-play file:
+play file: _ffmpeg
     {{cargo}} run -p tmplay -- {{file}}
 
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
-doc:
+doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
 # Every gate, in the order CI runs them.
@@ -81,7 +92,7 @@ gate: fmt clippy deny test doc
 fast: fmt clippy test
 
 # Build the workspace without optimisation.
-build:
+build: _ffmpeg
     {{cargo}} build --workspace
 
 # Enable the pre-commit hook for this clone and silence the Windows CRLF warning.

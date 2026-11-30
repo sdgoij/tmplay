@@ -145,3 +145,17 @@ Negative:
   `[env]` in `.cargo/config.toml` cannot be scoped to one host
   (`[target.<triple>.env]` is ignored), and a global one would break the
   `pkg-config` platforms.
+- 2026-11-30: The pin and the extraction are one file and one script.
+  `scripts/ffmpeg.pin` holds the URL and digest; both CI jobs and
+  `scripts/ffmpeg-fetch.sh` read it, so the workflow no longer carries its own
+  copy. The script downloads, verifies and unpacks into `target/ffmpeg-ci/` on
+  Windows only, exporting `FFMPEG_DIR` and the tree's `bin` when
+  `GITHUB_ENV`/`GITHUB_PATH` exist. It is a no-op when `FFMPEG_DIR` is set,
+  when the tree is already unpacked, or on a `pkg-config` platform. An offline
+  machine with a local install falls back to it only when the download fails;
+  a checksum mismatch is always fatal. `just` runs the fetch as a dependency
+  of every recipe that builds, so a fresh clone needs no manual download.
+  A repository `.cargo/config.toml` is still deliberately absent: the same
+  checkout opened in WSL would read it and point the Linux build at the MSVC
+  tree. Bare `cargo` therefore uses `just ffmpeg` to print the directory and
+  exports `FFMPEG_DIR` itself.

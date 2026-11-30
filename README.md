@@ -104,23 +104,25 @@ just test-long   # release, --include-ignored (needs a terminal host)
 
 Building now links FFmpeg: a C toolchain and the FFmpeg development libraries
 (`libavformat`, `libavcodec`, `libswscale`, `libswresample`) are required. The
-`just` recipes find FFmpeg themselves (`scripts/ffmpeg-dir.sh`): an explicit
-`FFMPEG_DIR` wins, then the pinned tree under `target/ffmpeg-ci/`, then
-`C:\Program Files\ffmpeg`, and the tree's `bin/` joins `PATH` so the shared
-libraries load. On Linux and macOS nothing is injected and `pkg-config` finds
-the system packages.
+`just` recipes fetch the pinned build on first use into `target/ffmpeg-ci/`
+(`scripts/ffmpeg.pin` is the URL and digest CI uses), then find it themselves
+(`scripts/ffmpeg-dir.sh`): an explicit `FFMPEG_DIR` wins, then the pinned tree,
+then `C:\Program Files\ffmpeg`; the tree's `bin/` joins `PATH` so the shared
+libraries load. On Linux and macOS nothing is downloaded or injected:
+`pkg-config` finds the system packages.
 
-A bare `cargo` command does not go through that wrapper, so it needs the
-variable itself (or a per-machine `.cargo/config.toml`). `default-members`
-makes the root's `cargo run` mean the player:
+A bare `cargo` command does not go through that wrapper. `just ffmpeg` fetches
+the pinned build and prints its directory; export that and add its `bin` to
+`PATH`. `default-members` makes the root's `cargo run` mean the player:
 
 ```powershell
-$env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the pinned tree
+$env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the directory `just ffmpeg` printed
 cargo run -r -- video.mp4
 ```
 
-If you point `FFMPEG_DIR` at the pinned tree instead, add its `bin` to `PATH`
-too; the Windows install's `bin` is usually already there.
+The repository does not ship a `.cargo/config.toml` for this: a Windows
+checkout opened in WSL would read it too and try to link the MSVC tree. Use a
+per-machine config if you want the variable without exporting it.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
 the development packages; a self-contained `vendored` release build is a later
