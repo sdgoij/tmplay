@@ -10,5 +10,5 @@ mod output;
 mod playhead;
 
 pub use error::AudioError;
-pub use output::{CHANNELS, Output, SAMPLE_RATE};
+pub use output::{CHANNELS, Output, SAMPLE_RATE, devices};
 pub use playhead::Playhead;

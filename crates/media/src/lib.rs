@@ -33,6 +33,39 @@ pub fn init() -> Result<(), MediaError> {
     })
 }
 
+/// A decoder the player expects FFmpeg to provide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Codec {
+    pub name: &'static str,
+    pub available: bool,
+}
+
+/// The decoders tmplay relies on, in `--probe` order.
+///
+/// H.264 and AAC are the committed fixtures' codecs; the rest are the
+/// containers and codecs the README claims play. A build missing one still
+/// runs, and the probe is how the gap is seen before a file fails with exit 4.
+///
+/// The lookup is by codec id, like `Media::open`: a distribution may ship the
+/// H.264 decoder under a name other than `h264` (Fedora's free build does),
+/// and the question is whether a stream with that codec can be decoded at all.
+pub fn codecs() -> [Codec; 6] {
+    use ffmpeg_next::codec::{Id, decoder};
+
+    [
+        ("h264", Id::H264),
+        ("hevc", Id::HEVC),
+        ("av1", Id::AV1),
+        ("vp9", Id::VP9),
+        ("aac", Id::AAC),
+        ("opus", Id::OPUS),
+    ]
+    .map(|(name, id)| Codec {
+        name,
+        available: decoder::find(id).is_some(),
+    })
+}
+
 /// The linked library versions, for `tmplay --probe`.
 ///
 /// A build compiles against one FFmpeg and runs against another often enough
@@ -65,5 +98,22 @@ mod tests {
     fn initialisation_is_idempotent() {
         init().expect("the first init");
         init().expect("the second init");
+    }
+
+    #[test]
+    fn the_codecs_the_fixtures_use_are_present() {
+        init().expect("init");
+        let codecs = codecs();
+        let available = |name: &str| {
+            codecs
+                .iter()
+                .find(|codec| codec.name == name)
+                .expect("a named codec")
+                .available
+        };
+        // The committed fixtures are H.264 with AAC; a build without these
+        // cannot run the integration tests either.
+        assert!(available("h264"), "the H.264 decoder is missing");
+        assert!(available("aac"), "the AAC decoder is missing");
     }
 }

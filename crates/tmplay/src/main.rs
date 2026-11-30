@@ -244,7 +244,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Failure> {
     if cli.probe {
-        return run_probe();
+        return run_probe(&cli);
     }
     if cli.demo {
         return run_demo(&cli);
@@ -255,7 +255,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
     Err(Failure::new(2, "no file to play"))
 }
 
-fn run_probe() -> Result<(), Failure> {
+fn run_probe(cli: &Cli) -> Result<(), Failure> {
     require_terminal()?;
     let fallback = terminal_size()?;
     let raw = RawMode::enable()?;
@@ -271,7 +271,45 @@ fn run_probe() -> Result<(), Failure> {
     drop(raw);
 
     print!("{}", result.summary());
+    media::init()?;
     println!("ffmpeg: {}", media::version());
+
+    let codecs = media::codecs()
+        .iter()
+        .map(|codec| format!("{}={}", codec.name, if codec.available { "yes" } else { "no" }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("codecs: {codecs}");
+
+    match audio::devices() {
+        Ok(devices) if devices.is_empty() => println!("audio: no output devices"),
+        Ok(devices) => println!(
+            "audio: {} device(s): {}",
+            devices.len(),
+            devices.iter().map(|name| sanitise(name)).collect::<Vec<_>>().join(", ")
+        ),
+        Err(error) => println!("audio: unavailable ({error})"),
+    }
+
+    // The area a picture would get here, before any file's aspect ratio
+    // decides the fitted rectangle inside it.
+    let cell = cli
+        .cell_size
+        .or_else(|| result.capabilities.cell_metrics())
+        .unwrap_or(CellMetrics::FALLBACK);
+    let columns = result.capabilities.size.columns;
+    let rows = result
+        .capabilities
+        .size
+        .rows
+        .saturating_sub(if cli.no_status { 0 } else { 1 })
+        .max(1);
+    println!(
+        "video area: {columns}x{rows} cells ({}x{} px)",
+        columns.saturating_mul(cell.width),
+        rows.saturating_mul(cell.height)
+    );
+
     if tmux {
         println!("tmux: yes; the graphics queries are wrapped for passthrough");
     }

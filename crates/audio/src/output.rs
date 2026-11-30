@@ -40,6 +40,23 @@ pub struct Output {
     device: String,
 }
 
+/// Every output device the host reports, by description. Diagnostics only;
+/// [`Output::open`] still chooses the default.
+pub fn devices() -> Result<Vec<String>, AudioError> {
+    let host = cpal::default_host();
+    let devices = host.output_devices().map_err(|error| AudioError::Device {
+        message: error.to_string(),
+    })?;
+    Ok(devices
+        .map(|device| {
+            device
+                .description()
+                .map(|description| description.name().to_owned())
+                .unwrap_or_else(|_| "unnamed".to_owned())
+        })
+        .collect())
+}
+
 impl Output {
     /// Opens the default device at f32 stereo 48 kHz and starts the stream.
     ///

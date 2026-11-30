@@ -52,8 +52,9 @@ prints one counters line to stderr after the screen is restored: frames shown,
 frames dropped, bytes written and encode time.
 
 The probe prints the detected protocol, the confirmed features, the cell and
-pixel sizes, which query supplied them, the linked FFmpeg versions, and whether
-tmux was detected. Run it
+pixel sizes, which query supplied them, the linked FFmpeg versions, which
+decoders are available, the audio output devices, the video area a picture
+would get, and whether tmux was detected. Run it
 directly in the terminal; a pipe is refused because there is no terminal to
 ask. On Windows, ConPTY is the child's terminal and consumes the APC probe, so a
 native kitty-capable terminal is needed for a positive result; the half-block
