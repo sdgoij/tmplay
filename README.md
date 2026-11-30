@@ -46,8 +46,10 @@ just play crates/media/fixtures/av/av.mp4
 
 During playback, `q` or Escape quits, Space pauses, `m` mutes, the left and
 right arrows seek by five seconds, and `?` shows the key help. `--start`,
-`--loop`, `--fps`, `--mute`, `--scale` and `--protocol auto|kitty|halfblock`
-are `tmplay --help` options.
+`--loop`, `--fps`, `--mute`, `--stats`, `--scale` and
+`--protocol auto|kitty|halfblock` are `tmplay --help` options. `--stats`
+prints one counters line to stderr after the screen is restored: frames shown,
+frames dropped, bytes written and encode time.
 
 The probe prints the detected protocol, the confirmed features, the cell and
 pixel sizes, which query supplied them, the linked FFmpeg versions, and whether

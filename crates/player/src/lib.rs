@@ -10,6 +10,7 @@ pub mod halfblock;
 pub mod layout;
 pub mod pacer;
 pub mod renderer;
+pub mod stats;
 pub mod status;
 
 pub use clock::Clock;
@@ -17,4 +18,5 @@ pub use halfblock::HalfBlockRenderer;
 pub use layout::{Layout, LayoutOptions, Scale};
 pub use pacer::{Decision, decide, frame_time};
 pub use renderer::{KittyRenderer, Surface};
+pub use stats::{RenderStats, Stats};
 pub use status::Status;

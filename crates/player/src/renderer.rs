@@ -5,13 +5,16 @@
 //! resize) may have moved it; `C=1` then keeps the cursor anchored while the
 //! image is placed.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, PixelFormat};
 use kitty::{Compression, Encoder, Format, Frame, ImageId, Placement, PlacementId, Quiet};
 
 use crate::layout::Layout;
+use crate::stats::RenderStats;
 
 /// What the playback loop asks a renderer to do.
 pub trait Surface {
@@ -24,6 +27,8 @@ pub trait Surface {
     /// Erases the video area and writes `lines` centred in it. An empty slice
     /// just erases, which is how the help panel closes.
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
+    /// Frame and delete bytes written, and frame encoding time.
+    fn stats(&self) -> RenderStats;
 }
 
 pub struct KittyRenderer<W: Write> {
@@ -34,6 +39,8 @@ pub struct KittyRenderer<W: Write> {
     compression: Compression,
     tmux: bool,
     shown: bool,
+    bytes: u64,
+    encode: Duration,
 }
 
 impl<W: Write> KittyRenderer<W> {
@@ -51,6 +58,8 @@ impl<W: Write> KittyRenderer<W> {
             compression,
             tmux,
             shown: false,
+            bytes: 0,
+            encode: Duration::ZERO,
         })
     }
 
@@ -76,8 +85,8 @@ impl<W: Write> KittyRenderer<W> {
         }
 
         let (row, column) = layout.cursor();
-        write!(self.writer, "\x1b[{row};{column}H")?;
 
+        let started = Instant::now();
         let image = Frame::new(frame.size().width, frame.size().height, Format::Rgb24, frame.data());
         let placement = Placement::new()
             .with_id(self.placement)
@@ -85,14 +94,20 @@ impl<W: Write> KittyRenderer<W> {
             .stay()
             .transient();
 
-        let bytes = self
+        let encoded = self
             .encoder
             .transmit_and_display(self.image, image, placement, self.compression, Quiet::SuppressAll)
             .map_err(io::Error::other)?;
-        let bytes = self.wrap(&bytes);
+        let payload = self.wrap(&encoded);
+        self.encode = self.encode.saturating_add(started.elapsed());
 
-        self.writer.write_all(&bytes)?;
+        let cursor = format!("\x1b[{row};{column}H");
+        self.writer.write_all(cursor.as_bytes())?;
+        self.writer.write_all(&payload)?;
         self.writer.flush()?;
+        self.bytes = self
+            .bytes
+            .saturating_add(count(cursor.len()).saturating_add(count(payload.len())));
         self.shown = true;
         Ok(())
     }
@@ -111,16 +126,17 @@ impl<W: Write> KittyRenderer<W> {
         let bytes = self.wrap(&bytes);
         self.writer.write_all(&bytes)?;
         self.writer.flush()?;
+        self.bytes = self.bytes.saturating_add(count(bytes.len()));
         self.shown = false;
         Ok(())
     }
 
     /// Wraps an APC run for tmux when the renderer was built inside one.
-    fn wrap(&self, bytes: &[u8]) -> Vec<u8> {
+    fn wrap<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         if self.tmux {
-            kitty::passthrough(bytes)
+            Cow::Owned(kitty::passthrough(bytes))
         } else {
-            bytes.to_vec()
+            Cow::Borrowed(bytes)
         }
     }
 }
@@ -142,6 +158,18 @@ impl<W: Write> Surface for KittyRenderer<W> {
         self.clear()?;
         write_overlay(&mut self.writer, layout, lines)
     }
+
+    fn stats(&self) -> RenderStats {
+        RenderStats {
+            bytes: self.bytes,
+            encode: self.encode,
+        }
+    }
+}
+
+/// Widens a byte count without a float or a lossy cast.
+pub(crate) fn count(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 /// Writes the status row, truncated to the terminal width.
@@ -316,6 +344,20 @@ mod tests {
 
         let error = renderer.render(&wrong, &layout).expect_err("a size error");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_renderer_counts_what_it_writes() {
+        let layout = layout();
+        let mut renderer = KittyRenderer::new(Vec::new(), Compression::None, false).expect("a renderer");
+        assert_eq!(Surface::stats(&renderer).bytes, 0);
+
+        renderer.render(&frame(&layout), &layout).expect("a frame");
+        let after_render = Surface::stats(&renderer).bytes;
+        assert!(after_render > 0, "a frame writes bytes");
+
+        renderer.clear().expect("a clear");
+        assert!(Surface::stats(&renderer).bytes > after_render, "the delete is counted");
     }
 
     #[test]

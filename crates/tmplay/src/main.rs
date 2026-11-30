@@ -22,6 +22,7 @@ use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{Layout, LayoutOptions, Scale};
 use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{KittyRenderer, Surface};
+use player::stats::Stats;
 use player::status::{Status, sanitise};
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
@@ -92,6 +93,10 @@ struct Cli {
     /// Play video without sound; the audio clock still advances.
     #[arg(long, conflicts_with_all = ["demo", "probe"])]
     mute: bool,
+
+    /// Print playback counters when the file ends.
+    #[arg(long, conflicts_with_all = ["demo", "probe"])]
+    stats: bool,
 
     /// How the picture fills the video area.
     #[arg(long, value_enum, default_value_t = ScaleArg::Fit)]
@@ -459,7 +464,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         layout,
     };
 
-    let warning = {
+    let (warning, stats) = {
         let _session = Session::enter(SessionOptions {
             alternate_screen: !cli.no_alt_screen,
         })?;
@@ -476,11 +481,17 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             &mut *renderer,
         );
         let played = player.run();
+        let (frames, drops) = (player.frames(), player.drops());
         let cleared = renderer.clear();
         match played {
             Ok(reported) => {
                 cleared?;
-                reported
+                // Read the renderer after the final clear so the delete is
+                // counted; the input is taken above to end its borrow.
+                let stats = cli
+                    .stats
+                    .then(|| Stats::with_render(frames, drops, renderer.stats()).line());
+                (reported, stats)
             }
             Err(failure) => {
                 // The session guard restores the screen on the way out; a
@@ -493,6 +504,9 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
 
     if let Some(warning) = warning {
         eprintln!("tmplay: {warning}");
+    }
+    if let Some(stats) = stats {
+        eprintln!("{stats}");
     }
     Ok(())
 }
@@ -735,6 +749,8 @@ struct Player<'a> {
     pending: Option<VideoFrame>,
     last_shown: Option<Duration>,
     first_video: bool,
+    frames: u64,
+    drops: u64,
 }
 
 impl<'a> Player<'a> {
@@ -768,7 +784,20 @@ impl<'a> Player<'a> {
             pending: None,
             last_shown: None,
             first_video: true,
+            frames: 0,
+            drops: 0,
         }
+    }
+
+    /// Frames placed on screen.
+    fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Decoded frames that were not placed: late, over the rate cap, or stale
+    /// after a resize.
+    fn drops(&self) -> u64 {
+        self.drops
     }
 
     fn run(&mut self) -> Result<Option<String>, Failure> {
@@ -835,14 +864,19 @@ impl<'a> Player<'a> {
             if let Some(last) = self.last_shown
                 && due < last.saturating_add(cap)
             {
+                self.drops = self.drops.saturating_add(1);
                 timeout = Duration::ZERO;
                 continue;
             }
 
             match decide(self.master.now(), due, interval) {
-                Decision::Drop => timeout = Duration::ZERO,
+                Decision::Drop => {
+                    self.drops = self.drops.saturating_add(1);
+                    timeout = Duration::ZERO;
+                }
                 Decision::Show => {
                     self.renderer.render(&frame.image, &self.presentation.layout)?;
+                    self.frames = self.frames.saturating_add(1);
                     self.write_status()?;
                     self.last_shown = Some(due);
                     timeout = Duration::ZERO;
@@ -898,6 +932,8 @@ impl<'a> Player<'a> {
                         self.pending = Some(frame);
                         return Ok(());
                     }
+                    // Decoded before a resize: the target no longer matches.
+                    self.drops = self.drops.saturating_add(1);
                 }
                 Poll::Failed(error) => return Err(Failure::from(error)),
                 Poll::Empty => return Ok(()),
@@ -1349,6 +1385,15 @@ mod tests {
         assert!(cli.mute);
         assert!(Cli::try_parse_from(["tmplay", "--demo", "--mute"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--mute"]).is_err());
+    }
+
+    #[test]
+    fn stats_belongs_to_a_file() {
+        let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--stats"]).expect("a stats cli");
+        assert!(cli.stats);
+        assert!(!cli.mute);
+        assert!(Cli::try_parse_from(["tmplay", "--demo", "--stats"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--probe", "--stats"]).is_err());
     }
 
     #[test]

@@ -8,12 +8,14 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Grid, PixelFormat, Size};
 use terminal::TerminalSize;
 
 use crate::layout::{Layout, LayoutOptions};
-use crate::renderer::{Surface, write_overlay, write_status};
+use crate::renderer::{Surface, count, write_overlay, write_status};
+use crate::stats::RenderStats;
 
 /// Half a character cell is one pixel, so the decoder's rectangle has the
 /// terminal's cell aspect without any extra scaling.
@@ -34,11 +36,18 @@ pub struct HalfBlockRenderer<W: Write> {
     writer: W,
     /// The cells the last picture covered, so `clear` erases exactly those.
     shown: Option<(Grid, Grid)>,
+    bytes: u64,
+    encode: Duration,
 }
 
 impl<W: Write> HalfBlockRenderer<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer, shown: None }
+        Self {
+            writer,
+            shown: None,
+            bytes: 0,
+            encode: Duration::ZERO,
+        }
     }
 }
 
@@ -67,6 +76,7 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         }
 
         let (row, column) = layout.cursor();
+        let started = Instant::now();
         let mut out = String::from("\x1b[0m");
         let mut foreground: Option<[u8; 3]> = None;
         let mut background: Option<[u8; 3]> = None;
@@ -89,9 +99,11 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
             }
         }
         out.push_str("\x1b[0m");
+        self.encode = self.encode.saturating_add(started.elapsed());
 
         self.writer.write_all(out.as_bytes())?;
         self.writer.flush()?;
+        self.bytes = self.bytes.saturating_add(count(out.len()));
         self.shown = Some((layout.origin, cells));
         Ok(())
     }
@@ -115,12 +127,21 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         out.push_str("\x1b[0m");
 
         self.writer.write_all(out.as_bytes())?;
-        self.writer.flush()
+        self.writer.flush()?;
+        self.bytes = self.bytes.saturating_add(count(out.len()));
+        Ok(())
     }
 
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
         self.shown = None;
         write_overlay(&mut self.writer, layout, lines)
+    }
+
+    fn stats(&self) -> RenderStats {
+        RenderStats {
+            bytes: self.bytes,
+            encode: self.encode,
+        }
     }
 }
 
@@ -240,6 +261,20 @@ mod tests {
         assert!(text.contains("tmplay"));
         assert!(text.contains("space pause"));
         assert!(text.contains("\x1b[2K"));
+    }
+
+    #[test]
+    fn the_renderer_counts_frames_and_blanks() {
+        let layout = example();
+        let mut renderer = HalfBlockRenderer::new(Vec::new());
+        assert_eq!(Surface::stats(&renderer).bytes, 0);
+
+        renderer.render(&frame(), &layout).expect("a frame");
+        let after_render = Surface::stats(&renderer).bytes;
+        assert!(after_render > 0, "a frame writes bytes");
+
+        renderer.clear().expect("a clear");
+        assert!(Surface::stats(&renderer).bytes > after_render, "the blank is counted");
     }
 
     #[test]
