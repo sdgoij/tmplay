@@ -77,9 +77,9 @@ probe *args: _ffmpeg
 demo *args: _ffmpeg
     {{cargo}} run -p tmplay -- --demo {{args}}
 
-# Play a file. Needs a kitty-capable terminal.
-play file: _ffmpeg
-    {{cargo}} run -p tmplay -- {{quote(file)}}
+# Play a file. Extra arguments go to tmplay, for example --protocol halfblock.
+play file *args: _ffmpeg
+    {{cargo}} run -p tmplay -- {{quote(file)}} {{args}}
 
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc: _ffmpeg
