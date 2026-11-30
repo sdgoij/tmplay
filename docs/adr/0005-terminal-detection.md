@@ -68,6 +68,11 @@ Negative:
   mitigation, and `--probe` exposes the raw answers.
 - Half-block is much more expensive in bytes per cell than the graphics path;
   it is a fallback, not the default when the protocol works.
+- **Windows ConPTY is not a direct pty.** It is the child's terminal, it
+  consumes the APC probe, and it does not implement the kitty graphics
+  protocol. The probe answers `none` and Windows uses the half-block path; a
+  native Windows terminal that speaks the protocol would need a different host
+  path. The PTY end-to-end probe is therefore a Unix case.
 
 ## Alternatives considered
 

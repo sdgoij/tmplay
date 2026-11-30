@@ -1,0 +1,251 @@
+//! The capability conversation: send the queries, collect the replies with a
+//! bounded wait, and fold them into [`Capabilities`].
+
+use std::fmt;
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+use kitty::{EncodeError, Encoder, ImageId};
+
+use crate::capabilities::{
+    Capabilities, FEATURE_COMPOSE_ID, FEATURE_CONTROL_ID, FEATURE_FRAMES_ID, FEATURE_TRANSMIT_ID,
+};
+use crate::reply::{Reply, ReplyParser};
+use crate::size::TerminalSize;
+
+/// The default wait for the terminal's replies. Long enough for a busy
+/// multiplexer, short enough that startup does not feel stalled.
+pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The bytes to write: the kitty support query, four feature queries, the three
+/// size queries and primary device attributes.
+///
+/// The device-attributes request is last on purpose. Its reply is the full
+/// stop: if the graphics reply never arrives, a device-attributes reply is what
+/// distinguishes "no protocol" from "still waiting".
+pub fn probe_sequence() -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(Encoder::support_query());
+
+    for (id, action, keys) in [
+        (FEATURE_TRANSMIT_ID, 'T', "U=1,C=1"),
+        (FEATURE_FRAMES_ID, 'f', ""),
+        (FEATURE_CONTROL_ID, 'a', ""),
+        (FEATURE_COMPOSE_ID, 'c', ""),
+    ] {
+        out.extend(Encoder::feature_query(ImageId::new(id)?, action, keys));
+    }
+
+    out.extend_from_slice(b"\x1b[14t\x1b[16t\x1b[18t\x1b[c");
+    Ok(out)
+}
+
+/// A completed probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeResult {
+    pub capabilities: Capabilities,
+    pub replies: Vec<Reply>,
+    /// Bytes that arrived during the probe but were not replies, such as a key
+    /// the user pressed. Hand them to the input parser; do not discard them.
+    pub input: Vec<u8>,
+}
+
+/// A probe can fail to encode its own query or to write it.
+#[derive(Debug)]
+pub enum ProbeError {
+    Encode(EncodeError),
+    Io(io::Error),
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(error) => write!(formatter, "probe encoding failed: {error}"),
+            Self::Io(error) => write!(formatter, "probe write failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Encode(error) => Some(error),
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<EncodeError> for ProbeError {
+    fn from(error: EncodeError) -> Self {
+        Self::Encode(error)
+    }
+}
+
+impl From<io::Error> for ProbeError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Writes the probe and reads replies until primary device attributes or the
+/// timeout.
+///
+/// `read` is a closure rather than an [`InputReader`](crate::input::InputReader)
+/// so the probe can be tested without a tty. The caller passes
+/// `|timeout| reader.recv_timeout(timeout)` in production.
+pub fn probe<W, R>(
+    writer: &mut W,
+    mut read: R,
+    fallback: TerminalSize,
+    timeout: Duration,
+) -> Result<ProbeResult, ProbeError>
+where
+    W: Write,
+    R: FnMut(Duration) -> Option<Vec<u8>>,
+{
+    writer.write_all(&probe_sequence()?)?;
+    writer.flush()?;
+
+    let start = Instant::now();
+    let mut parser = ReplyParser::new();
+    let mut replies = Vec::new();
+
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(bytes) = read(remaining) else {
+            break;
+        };
+
+        let parsed = parser.feed(&bytes);
+        let device_attributes = parsed.iter().any(|reply| matches!(reply, Reply::DeviceAttributes(_)));
+        replies.extend(parsed);
+        if device_attributes {
+            break;
+        }
+    }
+
+    parser.flush_incomplete();
+    let input = parser.take_input();
+    let capabilities = Capabilities::from_replies(&replies, fallback);
+
+    Ok(ProbeResult {
+        capabilities,
+        replies,
+        input,
+    })
+}
+
+// A test may `expect` with a message; production code may not.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::capabilities::{Features, Protocol, SizeSource};
+
+    fn sequence_text() -> String {
+        String::from_utf8(probe_sequence().expect("a probe sequence")).expect("ASCII")
+    }
+
+    #[test]
+    fn the_probe_sequence_is_the_documented_conversation() {
+        let sequence = sequence_text();
+
+        assert!(sequence.starts_with("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"));
+        assert!(sequence.contains("\x1b_Ga=q,i=32,e=T,U=1,C=1\x1b\\"));
+        assert!(sequence.contains("\x1b_Ga=q,i=33,e=f\x1b\\"));
+        assert!(sequence.contains("\x1b_Ga=q,i=34,e=a\x1b\\"));
+        assert!(sequence.contains("\x1b_Ga=q,i=35,e=c\x1b\\"));
+        assert!(sequence.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
+    }
+
+    #[test]
+    fn a_terminal_that_answers_every_query_is_kitty_capable() {
+        let replies = VecDeque::from(vec![
+            b"\x1b_Gi=31;OK\x1b\\".to_vec(),
+            b"\x1b_Gi=32,e=T,U=1,C=1;OK\x1b\\".to_vec(),
+            b"\x1b[8;24;80t".to_vec(),
+            b"\x1b[4;480;800t".to_vec(),
+            b"\x1b[?62;c".to_vec(),
+        ]);
+        let mut queue = replies;
+        let mut writer = Vec::new();
+
+        let result = probe(
+            &mut writer,
+            |_| queue.pop_front(),
+            TerminalSize::cells(80, 24),
+            Duration::from_millis(10),
+        )
+        .expect("a probe");
+
+        assert_eq!(writer, probe_sequence().expect("a sequence"));
+        assert_eq!(result.capabilities.protocol, Protocol::Kitty);
+        assert_eq!(
+            result.capabilities.features,
+            Features {
+                transmit_and_display: true,
+                placeholders: true,
+                no_cursor_move: true,
+                ..Features::default()
+            }
+        );
+        assert_eq!(result.capabilities.size.columns, 80);
+        assert_eq!(result.capabilities.size.rows, 24);
+        assert_eq!(result.capabilities.size.pixels, Some(frame::Size::new(800, 480)));
+        assert_eq!(result.capabilities.size_source, SizeSource::CsiTextArea);
+    }
+
+    #[test]
+    fn device_attributes_without_a_graphics_reply_means_no_protocol() {
+        let mut queue = VecDeque::from([b"\x1b[?62;c".to_vec()]);
+        let mut writer = Vec::new();
+
+        let result = probe(
+            &mut writer,
+            |_| queue.pop_front(),
+            TerminalSize::cells(80, 24),
+            Duration::from_millis(10),
+        )
+        .expect("a probe");
+
+        assert_eq!(result.capabilities.protocol, Protocol::None);
+    }
+
+    #[test]
+    fn a_timeout_is_not_consent() {
+        let mut writer = Vec::new();
+        let result = probe(
+            &mut writer,
+            |_| None,
+            TerminalSize::cells(80, 24),
+            Duration::from_millis(1),
+        )
+        .expect("a probe");
+
+        assert_eq!(result.capabilities.protocol, Protocol::None);
+        assert!(result.replies.is_empty());
+        assert!(result.input.is_empty());
+    }
+
+    #[test]
+    fn a_key_pressed_during_the_probe_is_preserved_as_input() {
+        let mut queue = VecDeque::from([b"q\x1b_Gi=31;OK\x1b\\".to_vec()]);
+        let mut writer = Vec::new();
+
+        let result = probe(
+            &mut writer,
+            |_| queue.pop_front(),
+            TerminalSize::cells(80, 24),
+            Duration::from_millis(10),
+        )
+        .expect("a probe");
+
+        assert_eq!(result.capabilities.protocol, Protocol::Kitty);
+        assert_eq!(result.input, b"q");
+    }
+}

@@ -83,7 +83,7 @@ rule, and do not leave a protocol command without a conformance case.
 | Conformance | `crates/<crate>/tests/conformance/` | every APC command against the kitty specification, every reply parser against `CSI`/APC grammar, every container/timebase mapping |
 | Property | `proptest` in the owning crate | chunk reassembly, scaling geometry, fit invariants, terminal reply parsing |
 | Integration | `crates/media/tests/` | a real container through the linked decoder; committed fixtures |
-| End-to-end | `crates/player/tests/pty/` | `tmplay` under a PTY with a responding fake terminal: probe, first frame, quit, cleanup |
+| End-to-end | `crates/<crate>/tests/` under a PTY, later `crates/player/tests/pty/` | the terminal probe today; `tmplay` probe, first frame, quit and cleanup from M2 |
 | Long-running | `#[ignore]` in the owning module | host fonts, audio devices, large fixtures, real terminals |
 | Fuzz | `fuzz/fuzz_targets/` | terminal reply parsing, container metadata and timebase mapping, any byte slice from outside the process |
 
@@ -112,8 +112,10 @@ parsers.
   from a synthetic source, never downloaded, and pinned by hash; the test does
   not run a media binary. Do not commit a fixture whose bytes came from an
   untracked local file.
-- **`testkit` owns fakes.** A fake clock, a fake decoder and a recording
-  terminal sink live there; production crates never depend on it.
+- **A shared `testkit` owns fakes once it exists.** A fake clock, a fake
+  decoder and a recording terminal sink live there; production crates never
+  depend on it. The first PTY harness stays beside its only user until a second
+  crate needs the same fake terminal.
 - **No `TODO` reaches `main`.** No `todo!()`, `unimplemented!()`, or placeholder
   success. A deferred feature is not exposed.
 
@@ -178,10 +180,10 @@ tests pass.
 ### Workspace
 
 - **The dependency ring is the architecture** (ADR 001):
-  `frame` and `kitty` see nothing; `media` sees `frame`; `terminal`, `audio`
-  and `kitty` stay independent; `player` sees all of them; `tmplay` is the
-  binary. An edge that points the wrong way is a design error, not a
-  `Cargo.toml` edit.
+  `frame` and `kitty` see nothing; `media` sees `frame`; `terminal` sees `frame`
+  for its measured geometry and `kitty` for its probe commands; `audio` stays
+  independent; `player` sees all of them; `tmplay` is the binary. An edge that
+  points the wrong way is a design error, not a `Cargo.toml` edit.
 - **One home per type** (ADR 002). `Size`, `Rect`, `Grid`, `CellMetrics` and
   the pixel frame live in `frame`; a second copy is a bug even when both
   compile.
@@ -233,7 +235,7 @@ writing one.
 | `.agents/skills/` | Proven procedures, one area per skill |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |
-| `crates/terminal` | TTY session, capability and size probes, input, reply parsing (M1) |
+| `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
 | `crates/media` | Decoder port, in-process FFmpeg adapter, demux/decode loop, timebase (M3) |
 | `crates/audio` | cpal output, ring buffer, playhead clock (M4) |
 | `crates/player` | Orchestration: clock, scheduler, layout, input policy, cleanup (M2–M5) |

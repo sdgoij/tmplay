@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/frame", "crates/kitty"]
+members = ["crates/frame", "crates/kitty", "crates/terminal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,10 +14,11 @@ publish = false
 #
 # `frame` is geometry and pixels: it sees nothing. `kitty` is the protocol
 # encoder and also sees nothing, because an encoder that could touch a terminal
-# would be untestable. `media` will see `frame`; `terminal`, `audio` and `kitty`
-# stay independent of one another. `player` is the only crate that sees all of
-# them, and `tmplay` is the binary on top. A crate that needs something from a
-# crate to its right is a design error, not a manifest to edit (ADR 001).
+# would be untestable. `media` sees `frame`; `terminal` sees `frame` for its
+# measured geometry and `kitty` for the probe commands it writes. `audio` stays
+# independent. `player` is the only crate that sees all of them, and `tmplay`
+# is the binary on top. A crate that needs something from a crate to its right
+# is a design error, not a manifest to edit (ADR 001).
 #
 # A crate is created when its first real content exists, not when the plan names
 # it. `frame` and `kitty` are here because they are implemented; `terminal`,
@@ -26,10 +27,19 @@ publish = false
 [workspace.dependencies]
 frame = { path = "crates/frame" }
 kitty = { path = "crates/kitty" }
+terminal = { path = "crates/terminal" }
 
 # The protocol requires base64, and zlib is the only compression it defines.
 base64 = "0.22"
 miniz_oxide = "0.9"
+
+# Raw mode, alternate screen, cursor and window size. The probe reads replies
+# from stdin through its own reader thread; crossterm's event scanner is not
+# used because it would consume the escape replies.
+crossterm = "0.29"
+
+# Dev-only: the end-to-end PTY harness.
+portable-pty = "0.9"
 
 # media (M3): in-process decode through the safe FFmpeg wrapper. It is linked,
 # never spawned as a child process (ADR 003). No avdevice or avfilter: the

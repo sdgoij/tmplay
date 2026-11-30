@@ -48,6 +48,11 @@ test-long:
 test-crate crate:
     cargo test -p {{crate}}
 
+# Print the terminal's capability and size answers. Run it in the terminal you
+# want to test; a pipe is refused because there is no terminal to ask.
+probe:
+    cargo run -p terminal --bin probe
+
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:
     cargo test --workspace --doc

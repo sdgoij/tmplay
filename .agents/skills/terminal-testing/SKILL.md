@@ -5,9 +5,10 @@ description: Test tmplay's terminal behaviour under a PTY. Use when adding an en
 
 # End-to-end tests under a PTY
 
-`CONTRIBUTING.md` states the rules; this is the procedure. The harness lives in
-`crates/testkit` (dev only) and uses `portable-pty`. Production crates never
-depend on it.
+`CONTRIBUTING.md` states the rules; this is the procedure. The first harness is
+`crates/terminal/tests/pty_probe.rs`, next to its only user, and uses
+`portable-pty`. A shared `crates/testkit` is created when a second crate needs
+the same fake terminal. Production crates never depend on it.
 
 ## The shape
 
@@ -61,9 +62,15 @@ partial APC across reads.
 - **The APC terminator is `ESC \`.** `BEL`-terminated APC is not this protocol.
 - **The alternate screen is `CSI ? 1049 h` and `CSI ? 1049 l`.** A test that
   only looks for `CSI ? 1049 h` misses a cleanup regression.
-- **Windows ConPTY is not a Unix pty.** It can rewrite input and buffer output
-  differently. Keep the harness's assertions on the byte stream tmplay writes
-  to its stdout, and mark a host-specific case `#[ignore]` with the reason.
+- **Windows ConPTY is not a Unix pty.** It emits `CSI ?9001h`, `CSI ?1004h`
+  and `CSI 6n` on startup; answer the cursor report (`CSI 1;1R`) or it stalls
+  the child's first output. It also consumes APC probes and does not implement
+  the kitty graphics protocol, so the probe answers `none` and the PTY probe
+  case is `#[ignore]`d on Windows. Test the half-block path there instead.
+- **A Unix pty is a direct byte pipe.** The probe test's fake terminal can
+  answer APCs and `CSI` replies in the order the child writes them.
+- **Assert on the child's byte stream**, not on a screen model. The fake
+  terminal is a reply state machine, not an emulator.
 - **A panic still owes cleanup.** Add a case that makes the child panic and
   asserts the hook's delete/show/leave sequences; a normal `Drop` test does not
   cover it.
@@ -74,8 +81,8 @@ partial APC across reads.
 ## Verify
 
 ```sh
-just test-crate testkit
-just test-crate player -- --ignored --nocapture
+just test-crate terminal
+just test-crate terminal --test pty_probe -- --ignored --nocapture
 just test-long
 ```
 

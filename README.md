@@ -13,18 +13,31 @@ restores the screen.
 
 ## Status
 
-Pre-alpha. This tree is the scaffold and the two crates that every later layer
-depends on:
+Pre-alpha. This tree is the scaffold and the crates that the playback layers
+depend on:
 
 | Crate | State | What it owns |
 |---|---|---|
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
+| `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 
-`terminal`, `media`, `audio`, `player` and the `tmplay` binary land in the
-milestones in [`docs/plan.md`](docs/plan.md). A crate is created when its first
-real content exists, not when the plan names it; see
+`media`, `audio`, `player` and the `tmplay` binary land in the milestones in
+[`docs/plan.md`](docs/plan.md). A crate is created when its first real content
+exists, not when the plan names it; see
 [ADR 001](docs/adr/0001-workspace-layering.md).
+
+Run the diagnostic in the terminal you want to test:
+
+```sh
+cargo run -p terminal --bin probe
+```
+
+It prints the detected protocol, the confirmed features, the cell and pixel
+sizes, and which query supplied them. Run it directly in the terminal; a pipe
+is refused because there is no terminal to ask. On Windows, ConPTY is the
+child's terminal and consumes the APC probe, so a native kitty-capable terminal
+is needed for a positive result; the half-block fallback is the portable path.
 
 ## Where it will run
 
@@ -69,6 +82,7 @@ same command CI runs:
 just gate        # fmt, clippy, deny, test, doc
 just fast        # the inner loop
 just test-crate kitty
+just probe       # run the terminal capability probe
 just test-long   # release, --include-ignored (needs a terminal host)
 ```
 

@@ -1,7 +1,8 @@
 # tmplay implementation plan
 
-Status: M0 complete. `crates/frame` and `crates/kitty` are implemented and
-gated; the remaining crates land in the milestones below.
+Status: M0 and M1 complete. `crates/frame`, `crates/kitty` and
+`crates/terminal` are implemented and gated; the remaining crates land in the
+milestones below.
 
 ## Goal
 
@@ -464,8 +465,9 @@ and run by `just test-long`.
 
 ### End-to-end
 
-`crates/player/tests/pty/` spawns `tmplay` under a PTY (`portable-pty`) with a
-fake terminal on the other end:
+The terminal probe's case is in `crates/terminal/tests/pty_probe.rs` today; the
+player's case lands as `crates/player/tests/pty/` in M2. Both spawn the binary
+under a PTY (`portable-pty`) with a fake terminal on the other end:
 
 - answer `CSI 14 t`, `CSI 16 t`, `CSI 18 t`, the kitty query and `CSI c`;
 - capture the byte stream;
@@ -476,8 +478,9 @@ fake terminal on the other end:
 - run once with a 1-second fixture and once with a file whose codec is not
   compiled in (exit 4).
 
-The harness is a test crate (`crates/testkit`), not a dependency of production
-code.
+The harness lives with its first user (`crates/terminal/tests/pty_probe.rs`); a
+shared `crates/testkit` arrives when a second crate needs the same fake
+terminal. It is never a dependency of production code.
 
 ### Long-running
 
@@ -525,17 +528,26 @@ measurement), never asserted in the gate.
 Exit: `just gate` green; a 100×100 frame encodes into spec-shaped chunks that
 reassemble byte-for-byte.
 
-### M1 — terminal session and probes
+### M1 — terminal session and probes (done)
 
-- `crates/terminal`: session guard (raw mode, alternate screen, cursor, title),
-  capability probe, size probe, reply parser, input events, panic hook.
-- A `probe` binary in `crates/terminal` that prints the detected capabilities;
-  the public `tmplay --probe` form arrives with the binary in M2.
-- PTY harness in `crates/testkit`.
+- `crates/terminal`: raw-mode guard, alternate-screen session, capability probe,
+  `CSI 14 t`/`CSI 16 t`/`CSI 18 t` size probe, APC/CSI reply parser, raw input
+  parser, panic hook.
+- A `probe` binary in `crates/terminal` that prints the detected capabilities
+  and sizes; the public `tmplay --probe` form arrives with the binary in M2.
+- A PTY end-to-end case in `crates/terminal/tests/pty_probe.rs` using
+  `portable-pty`. It stays next to its first user; a shared `crates/testkit`
+  arrives when a second crate needs the same fake terminal.
 
-Exit: probe results are correct against a fake terminal; every exit path
-restores the screen; the panic hook is tested by a deliberate panic in a test
-child process.
+Exit: the probe sequence, reply parser, capability fold, session bytes, size
+math and input parser have unit and property tests (44 in `terminal`); the
+panic hook is tested in a child process; the PTY probe runs on Unix. On Windows
+the PTY case is ignored because ConPTY is the child's terminal and consumes the
+APC probe, which is also why the probe reports `none` there (ADR 005).
+
+The probe binary is the manual exit criterion: `cargo run -p terminal --bin
+probe` in kitty, Ghostty or WezTerm prints `protocol: kitty`, the confirmed
+features and the cell size.
 
 ### M2 — still frame and the render loop
 
@@ -601,12 +613,12 @@ Cargo.toml                 workspace, ring, lints, profiles
 crates/
   frame/                   integer geometry, frames, scaling          (M0)
   kitty/                   graphics-protocol encoder                 (M0)
-  terminal/                tty session, probes, input, reply parser  (M1)
+  terminal/                tty session, probes, input, reply parser  (M1, done)
   media/                   decoder port, FFmpeg demux/decode loop    (M3)
   audio/                   cpal output, ring, playhead clock         (M4)
   player/                  clock, scheduler, layout, renderers       (M2–M5)
   tmplay/                  the binary: CLI, exit codes               (M2–M3)
-  testkit/                 fake clock, fake decoder, recording sink  (M1, dev)
+  testkit/                 fakes shared by a second crate           (dev, later)
 docs/
   plan.md                  this file
   adr/                     decisions that constrain future code

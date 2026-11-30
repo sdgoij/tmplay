@@ -24,7 +24,8 @@ The ring, in the order an edge may point:
 ```text
 frame            integer geometry, pixel frames, scaling
 kitty            the graphics-protocol encoder
-terminal         tty session, probes, input, reply parsing
+terminal -> frame, kitty
+                 tty session, probes, input, reply parsing
 audio            cpal output, ring buffer, playhead
 media    -> frame
 player   -> frame, kitty, terminal, audio, media
@@ -33,14 +34,16 @@ testkit          dev-only fakes
 ```
 
 - `frame` and `kitty` see no workspace crate. `media` sees `frame` because a
-  decoded frame is a `frame::Frame`. `terminal`, `audio` and `kitty` do not see
-  each other. `player` is the only crate that sees all of them. `tmplay` sees
-  only `player`. `testkit` is a dev-dependency, never a production one.
+  decoded frame is a `frame::Frame`. `terminal` sees `frame` and `kitty`: a
+  measured cell is `frame::CellMetrics` and the probe commands are the kitty
+  encoder's. `audio` stays independent. `player` is the only crate that sees
+  all of them. `tmplay` sees only `player`. `testkit` is a dev-dependency, never
+  a production one.
 - Every edge is declared once in `[workspace.dependencies]` and inherited by
   the member. Adding an edge is a `Cargo.toml` diff, which is the moment a
   reviewer should think about it.
 - A crate is created when its first real content exists, not when the plan
-  names it. `frame` and `kitty` exist because they are implemented; `terminal`,
+  names it. `frame`, `kitty` and `terminal` exist because they are implemented;
   `media`, `audio`, `player` and `tmplay` join in the milestone that gives them
   a testable surface.
 - There is no `utils` crate until two crates genuinely share a primitive.
@@ -88,3 +91,9 @@ Negative:
 | One crate per source file | Roughly thirty crates for a small player; the ring becomes noise |
 | A `utils` crate first | A home for types with no owner; geometry belongs to `frame` |
 | Create every planned crate now | Empty crates are not boundaries, and their APIs would be guesses rather than tested surfaces |
+
+## Amendment log
+
+- 2026-11-30: M1 landed `terminal` with edges to `frame` (measured cells) and
+  `kitty` (probe commands). Neither edge lets `terminal` touch media, audio or
+  the player, and the crate is the only home of the tty boundary.
