@@ -123,3 +123,14 @@ Negative:
   data's payload length before converting its type, so an unknown type is
   skipped rather than panicked on. M3 decodes on the presentation thread; the
   dedicated demux/decode thread and its bounded queue land with audio in M4.
+- 2026-11-30: M4 moved demux and decode to one thread per playback with a
+  bounded video queue (3 frames) and a bounded audio queue (8 chunks). A full
+  queue blocks the thread, which is the backpressure: audio is never dropped,
+  and video is dropped later by the scheduler, not by the decoder. `Media`
+  exposes non-blocking `Poll` reads and a generation number: a seek discards
+  queued pre-seek items instead of racing a drain. The thread owns every FFmpeg
+  context but the scaler and the resampler, which are not `Send` and are built
+  on the thread where their frames live. `swresample` produces the device's one
+  format, f32 packed stereo 48 kHz, so the device path has no conversion code.
+  The audio stream's absence is not an error; an absent decoder for a declared
+  audio stream is exit 4, like video.

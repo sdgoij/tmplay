@@ -25,6 +25,10 @@ pub enum MediaError {
     Decoder { codec: String, message: String },
     /// The decoder failed while producing a frame.
     Decode { codec: String, message: String },
+    /// A decoder refused a packet and had no frame to drain, which would spin.
+    Stalled { codec: String },
+    /// The decode thread could not be spawned or had already stopped.
+    Worker { message: String },
     /// The requested position could not be reached.
     Seek { message: String },
     /// A frame was requested before a target size was set.
@@ -98,6 +102,10 @@ impl fmt::Display for MediaError {
             }
             Self::Decode { codec, message } => {
                 write!(formatter, "decoding {codec} failed: {message}")
+            }
+            Self::Stalled { codec } => write!(formatter, "the {codec} decoder refused a packet and produced no frame"),
+            Self::Worker { message } => {
+                write!(formatter, "the decode thread failed: {message}")
             }
             Self::Seek { message } => write!(formatter, "cannot seek: {message}"),
             Self::TargetMissing => formatter.write_str("the decoder has no target size; call set_target first"),

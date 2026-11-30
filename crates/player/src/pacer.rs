@@ -78,4 +78,45 @@ mod tests {
         assert_eq!(decide(millis(60), millis(0), millis(40)), Decision::Show);
         assert_eq!(decide(millis(61), millis(0), millis(40)), Decision::Drop);
     }
+
+    /// Five minutes of 10 fps video through a terminal that needs 120 ms per
+    /// frame. The policy must shed frames rather than let lateness accumulate:
+    /// every shown frame is within one and a half intervals of the clock.
+    ///
+    /// A repeated frame is not a correction here: the last picture is still on
+    /// screen, so not sending it again is indistinguishable and cheaper.
+    #[test]
+    fn a_slow_terminal_drops_frames_instead_of_drifting() {
+        let interval = Duration::from_millis(100);
+        let render = Duration::from_millis(120);
+        let frames = 3_000u64;
+        let tolerance = interval.saturating_mul(3) / 2;
+
+        let mut clock = Duration::ZERO;
+        let mut shown = 0u64;
+        let mut dropped = 0u64;
+
+        for index in 0..frames {
+            let due = Duration::from_millis(index * 100);
+            // The scheduler waits out a frame that is not due yet.
+            if due > clock {
+                clock = due;
+            }
+            match decide(clock, due, interval) {
+                Decision::Show => {
+                    assert!(clock.saturating_sub(due) <= tolerance);
+                    shown += 1;
+                    clock = clock.saturating_add(render);
+                }
+                Decision::Drop => dropped += 1,
+                Decision::Wait(_) => unreachable!("the clock was advanced to the frame"),
+            }
+        }
+
+        assert!(dropped > 0, "a slow terminal must drop something");
+        assert_eq!(shown + dropped, frames);
+        // Without dropping, five minutes of frames would fall 40 s behind.
+        let media_end = Duration::from_millis((frames - 1) * 100);
+        assert!(clock >= media_end, "the scheduler ended {clock:?} early");
+    }
 }

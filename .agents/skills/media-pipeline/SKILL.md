@@ -13,15 +13,42 @@ child process, no rawvideo pipe and no external media binary.
 
 ```text
 crates/media
-  input     ffmpeg::format::input(path)
-  streams   video index + decoder, audio index + decoder
-  thread    packets -> decoders -> swscale/swresample -> queues
+  input     ffmpeg::format::input(path), the streams and MediaInfo
+  media     Media: one decode thread, two bounded queues, Poll reads
+  video     VideoTrack (decoder) + VideoFilter (scaler, on the thread)
+  audio     AudioTrack (decoder) + AudioFilter (resampler, on the thread)
   frames    VideoFrame { pts_nanos: u64, image: frame::Frame } -> player
-            interleaved f32 stereo 48 kHz              -> audio ring
+            AudioChunk { pts_nanos, samples: Vec<f32> }     -> audio ring
 ```
 
-The decode thread owns every `ffmpeg` context. It sends plain owned data to the
-player; do not move a borrowed `ffmpeg::Frame` across a thread boundary.
+The decode thread owns every `ffmpeg` context. The scaler
+(`software::scaling::Context`) and the resampler (`software::resampling::Context`
+plus its `ChannelLayout`) are **not** `Send`; keep them inside the thread, in
+`VideoFilter`/`AudioFilter`, and move only the decoders and the demuxer into the
+thread. Send owned data to the player; do not move a borrowed `ffmpeg::Frame`
+across a thread boundary.
+
+`Media::open` probes and builds the decoders on the calling thread, so a
+missing file (5) or missing codec (4) is synchronous; `Media::start(target,
+with_audio)` spawns the thread once the layout knows the pixel target.
+
+## Reads
+
+The player polls rather than blocks:
+
+```rust
+match media.video(Duration::ZERO) {
+    Poll::Ready(frame) => ...,
+    Poll::Empty => ...,        // the thread is alive, nothing queued
+    Poll::Failed(error) => ..., // the thread reported and stopped
+}
+```
+
+`Media::audio` is the same shape. `Media::finished()` means the demuxer reached
+EOF and the tail is queued; the thread then waits for a `Seek` (loop) or `Stop`
+(drop), so `--loop` never restarts a decoder. Every queued item carries a
+seek generation; `Media` discards items from an older generation instead of
+racing a drain after a seek.
 
 ## Probe
 
@@ -39,24 +66,32 @@ used as-is; no autorotate filter.
 
 ## Decode loop
 
+One packet at a time, with the decoders drained after each:
+
 ```rust
-for (stream, packet) in input.packets() {
-    match stream.index() {
-        video_index => video_decoder.send_packet(&packet)?,
-        audio_index => audio_decoder.send_packet(&packet)?,
-        _ => {}
+loop {
+    let packet = input.packets().next();       // None is EOF
+    if let Some((stream, packet)) = packet {
+        let returned = route(&mut state, stream.index(), packet)?;
+        produced += state.video.drain(&mut filters.video, &mut queue.video)?;
+        produced += state.audio.drain(&mut filters.audio, &mut queue.audio)?;
+        if let Some(packet) = returned { ... } // EAGAIN: drain, then resend
     }
-    drain(&mut video_decoder, ...)?;
-    drain(&mut audio_decoder, ...)?;
+    push(queue, &mut player)?;                 // blocks on a full queue
 }
-video_decoder.send_eof()?;
-audio_decoder.send_eof()?;
-drain(...)?;
 ```
 
 `drain` loops `receive_frame` until `EAGAIN`, which means "send another packet",
 not "end of stream". `send_eof` and the final drain are how the tail frames
-leave the decoder. A missing flush loses the last frames and can leak a delay.
+leave the decoder; `AudioTrack` also flushes the resampler's delay. A missing
+flush loses the last frames and can leak a delay. `VideoTrack::send` and
+`AudioTrack::send` return the packet back when the decoder is full: hold it,
+drain, and try again. A packet that is refused while the drain produced nothing
+is `MediaError::Stalled`, so a broken decoder fails instead of spinning.
+
+A full queue is the backpressure. Audio is pushed before video in each batch, so
+a video frame never starves the audio ring; if the player is paused and stops
+draining, both queues fill and the thread sleeps, which is the pause.
 
 ## Video
 
@@ -83,22 +118,44 @@ mismatch is an error, not a resize.
 
 ## Audio
 
-Resample with `software::resampling::Context::get` to f32, stereo, 48 kHz. Do
-not assume packed samples: a decoder hands out planar f32, s16 or s32 in
-different layouts. `swresample` converts layout, format and rate together, and
-its output is the only shape the cpal callback sees.
+Resample with `software::resampling::Context::get` to f32, **packed** stereo,
+48 kHz. Do not assume packed input: a decoder hands out planar f32, s16 or s32
+in different layouts. `swresample` converts layout, format and rate together,
+and its output is the only shape the cpal callback sees (`audio::SAMPLE_RATE`
+and `audio::CHANNELS`; `media` has its own copies, and `tmplay`'s tests keep
+them equal).
+
+`swr_convert_frame` needs an **allocated** output frame; an empty one is
+rejected as `AVERROR_OUTPUT_CHANGED` ("Output changed"). Allocate with
+`frame::Audio::new(Sample::F32(Type::Packed), frames, ChannelLayout::STEREO)`
+and give it room: upsampling 44.1 kHz to 48 kHz yields more samples than the
+input frame had. The flush path needs the same allocation.
+
+An audio chunk's PTS is the timestamp of its first output sample. After a seek,
+drop whole frames before the target and then the leading `frames_between`
+samples of the straddling frame, so the first post-seek chunk starts at or
+after the target rather than up to a chunk early.
 
 ## Seek
 
 ```text
-input.seek(target_in_stream_timebase, AVSEEK_FLAG_BACKWARD)?
-video_decoder.flush()?
-audio_decoder.flush()?
-decode and discard every frame with pts < target
+input.seek(target_microseconds, ..target)?   // stream_index = -1 reads AV_TIME_BASE
+video_decoder.flush(); audio_decoder.flush();
+resampler = None                            // no pre-seek interpolation history
+video: discard frames with pts < target
+audio: skip samples before target to the exact output frame
 ```
 
-The first frame after the target resets the clock base. Seeking is a command to
-the decode thread, not a new thread and not a process restart.
+`avformat_seek_file` with `stream_index = -1` reads its target in `AV_TIME_BASE`
+(microseconds), **not** the stream's timebase. `seek_timestamp` converts
+nanoseconds to microseconds with integer division. The range end keeps the
+demuxer at or before the target; the floor does the rest.
+
+The first frame after the target resets the clock base (the player uses the
+first audio chunk when audio is the clock). Seeking is a command to the decode
+thread, not a new thread and not a process restart; queued items from before
+the seek are discarded by generation, and the player clears the device ring
+with `Output::discard()`.
 
 ## Add a fixture and a test
 
@@ -120,18 +177,25 @@ the decode thread, not a new thread and not a process restart.
 ## Traps
 
 - **`EAGAIN` is not EOF.** Loop `receive_frame` until it returns `EAGAIN`; flush
-  with `send_eof` and a final receive loop.
+  with `send_eof` and a final receive loop. A refused `send_packet` returns the
+  packet; hold it and drain, do not drop it.
+- **`Send` is a type property.** `scaling::Context` and `ChannelLayout` are not
+  `Send`; a struct that contains either is not `Send` even when the field is
+  `None`. Keep them in thread-local filters.
+- **Empty frames are not buffers.** `swr_convert_frame` rejects an unallocated
+  output frame; allocate one (with slack for upsampling) in `run` and `flush`.
+- **A seek target is in microseconds**, not the stream timebase, when the
+  stream index is `-1`.
 - **The timebase is per stream.** `frame.pts()` is in the stream's timebase;
-  rescale to microseconds with that stream's `time_base`, not with a global
-  constant.
+  rescale to nanoseconds with that stream's `time_base`, not a global constant.
 - **A copy after `receive_frame`.** The decoder reuses its frame buffers. Copy
   plane data before the next receive.
 - **Planar versus packed audio.** `swresample` is the conversion; a hand-written
   interleave is where channel order and layout bugs live.
 - **The scaler's source format changes.** Rebuild the scaler when the decoder's
-  pixel format or the target geometry changes.
-- **Seek flushes both decoders.** A flush on video only leaves audio ahead of
-  the new position.
+  pixel format, the source size or the target geometry changes.
+- **Seek flushes both decoders and the resampler.** A flush on video only leaves
+  audio ahead of the new position.
 - **Rotation is metadata.** Read the display matrix or `rotate`; the decoder
   may not have applied it.
 - **A rolling FFmpeg snapshot outruns the wrapper.** A nightly FFmpeg can add a

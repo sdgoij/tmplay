@@ -1,8 +1,9 @@
 //! The `tmplay` binary.
 //!
-//! `tmplay file.mp4` plays a file without audio (M3). `--demo` renders the
-//! test pattern and `--probe` prints the terminal's answers; all three share
-//! the same session, capability query and renderer.
+//! `tmplay file.mp4` plays a file: video through the kitty protocol, audio
+//! through the default output device. `--demo` renders the test pattern and
+//! `--probe` prints the terminal's answers; all three share the same session,
+//! capability query and renderer.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -10,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use audio::{Output, Playhead};
 use clap::{Parser, ValueEnum};
 use frame::CellMetrics;
 use kitty::Compression;
-use media::{FrameRate, MediaError, VideoDecoder};
+use media::{AudioChunk, FrameRate, Media, MediaError, Poll, VideoFrame};
 use player::Clock;
 use player::demo;
 use player::layout::{Layout, LayoutOptions, Scale};
@@ -85,6 +87,10 @@ struct Cli {
     /// Draw on the main screen instead of the alternate screen.
     #[arg(long)]
     no_alt_screen: bool,
+
+    /// Play video without sound; the audio clock still advances.
+    #[arg(long, conflicts_with_all = ["demo", "probe"])]
+    mute: bool,
 
     /// How the picture fills the video area.
     #[arg(long, value_enum, default_value_t = ScaleArg::Fit)]
@@ -339,8 +345,12 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     Ok(())
 }
 
-/// How long an input poll may block before the loop re-checks the clock.
+/// How long an input poll may block when nothing else is imminent.
 const INPUT_POLL: Duration = Duration::from_millis(50);
+/// How often the loop wakes while it waits for the next frame.
+const AUDIO_POLL: Duration = Duration::from_millis(10);
+/// Push audio until this much is queued ahead of the device.
+const AUDIO_HIGH: Duration = Duration::from_millis(150);
 /// One left or right arrow moves the clock by this much.
 const SEEK_STEP: i64 = 5;
 
@@ -348,8 +358,10 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     require_terminal()?;
     let fallback = terminal_size()?;
 
-    let mut decoder = VideoDecoder::open(path)?;
-    let info = decoder.info();
+    // Opening the file and building the decoders happens before raw mode, so
+    // a missing file (5) or a missing codec (4) is reported on a clean screen.
+    let mut media = Media::open(path)?;
+    let info = media.info().clone();
     let source = frame::Size::new(info.width, info.height);
 
     let raw = RawMode::enable()?;
@@ -379,7 +391,27 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
     let layout = Layout::compute(terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
-    decoder.set_target(layout.image_pixels)?;
+
+    // The device is opened before the alternate screen so a missing one is one
+    // line on the normal screen, never a mid-playback surprise (ADR 004). A
+    // video-only file never touches the device at all.
+    let audio = if info.audio.is_some() {
+        match Output::open() {
+            Ok(output) => Some(output),
+            Err(error) => {
+                eprintln!("tmplay: {error}; continuing without sound");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if cli.mute
+        && let Some(output) = &audio
+    {
+        output.set_muted(true);
+    }
+    media.start(layout.image_pixels, audio.is_some())?;
 
     let label = path
         .file_name()
@@ -391,16 +423,41 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         label: sanitise(&label),
     };
 
-    let _session = Session::enter(SessionOptions {
-        alternate_screen: !cli.no_alt_screen,
-    })?;
-    install_panic_hook();
+    let warning = {
+        let _session = Session::enter(SessionOptions {
+            alternate_screen: !cli.no_alt_screen,
+        })?;
+        install_panic_hook();
 
-    let mut renderer = KittyRenderer::new(io::stdout(), cli.compress.compression())?;
-    let played = play(cli, &mut decoder, &presentation, &reader, &mut parser, &mut renderer);
-    let cleared = renderer.clear();
-    played?;
-    cleared?;
+        let mut renderer = KittyRenderer::new(io::stdout(), cli.compress.compression())?;
+        let mut player = Player::new(
+            cli,
+            &mut media,
+            audio,
+            &presentation,
+            &reader,
+            &mut parser,
+            &mut renderer,
+        );
+        let played = player.run();
+        let cleared = renderer.clear();
+        match played {
+            Ok(reported) => {
+                cleared?;
+                reported
+            }
+            Err(failure) => {
+                // The session guard restores the screen on the way out; a
+                // failed clear must not hide the playback failure.
+                let _ = cleared;
+                return Err(failure);
+            }
+        }
+    };
+
+    if let Some(warning) = warning {
+        eprintln!("tmplay: {warning}");
+    }
     Ok(())
 }
 
@@ -411,134 +468,378 @@ struct Presentation {
     label: String,
 }
 
-fn play(
-    cli: &Cli,
-    decoder: &mut VideoDecoder,
-    presentation: &Presentation,
-    reader: &InputReader,
-    parser: &mut InputParser,
-    renderer: &mut KittyRenderer<io::Stdout>,
-) -> Result<(), Failure> {
-    let info = presentation.info;
-    let layout = presentation.layout;
-    let rate = info.frame_rate.unwrap_or(FrameRate::FALLBACK);
-    let interval = rate.interval();
-    let cap = Duration::from_nanos(1_000_000_000 / u64::from(cli.fps));
-    let status_fps = rate.fps().min(cli.fps);
+/// Which clock the scheduler reads (ADR 004).
+enum Master {
+    /// The device's played-frame count, divided by the sample rate.
+    Audio(Playhead),
+    /// Wall time since the last base, for a file without audio.
+    Wall { clock: Clock, origin: Instant },
+}
 
-    let origin = Instant::now();
-    let mut clock = Clock::new();
-    let mut paused = false;
-    let mut first = true;
-    let mut pending: Option<media::VideoFrame> = None;
-    let mut last_shown: Option<Duration> = None;
-    let mut seek_to = cli.start;
-
-    let status_line = |elapsed: Duration, paused: bool| {
-        Status {
-            label: presentation.label.clone(),
-            elapsed,
-            duration: info.duration,
-            fps: status_fps,
-            paused,
-            protocol: "kitty",
-            compression: cli.compress.label(),
-            size: layout.image_pixels,
+impl Master {
+    fn wall(position: Duration) -> Self {
+        let mut clock = Clock::new();
+        clock.set(position, Duration::ZERO);
+        Self::Wall {
+            clock,
+            origin: Instant::now(),
         }
-        .line()
-    };
+    }
 
-    loop {
-        if let Some(target) = seek_to.take() {
-            let target = clamp_position(target, info.duration);
-            decoder.seek(target)?;
-            clock.set(target, origin.elapsed());
-            first = false;
-            pending = None;
-            last_shown = None;
+    fn now(&self) -> Duration {
+        match self {
+            Self::Audio(playhead) => playhead.now(),
+            Self::Wall { clock, origin } => clock.now(origin.elapsed()),
         }
+    }
 
-        if paused {
-            if let Some(bytes) = reader.recv_timeout(INPUT_POLL) {
-                let performed = action(parser, &bytes);
-                let before = paused;
-                if apply(
-                    performed,
-                    &mut paused,
-                    &mut seek_to,
-                    &mut clock,
-                    origin.elapsed(),
-                    info.duration,
-                ) {
-                    break;
-                }
-                if paused != before {
-                    renderer.status(&layout, &status_line(clock.now(origin.elapsed()), paused))?;
-                }
-            }
-            continue;
+    fn set(&mut self, position: Duration) {
+        match self {
+            Self::Audio(playhead) => playhead.set_base(position),
+            Self::Wall { clock, origin } => clock.set(position, origin.elapsed()),
         }
+    }
 
-        if pending.is_none() {
-            match decoder.next_frame()? {
-                Some(frame) => pending = Some(frame),
-                None => {
-                    if cli.r#loop {
-                        seek_to = Some(Duration::ZERO);
-                        continue;
-                    }
-                    break;
-                }
-            }
+    fn pause(&mut self) {
+        if let Self::Wall { clock, origin } = self {
+            clock.pause(origin.elapsed());
         }
+    }
 
-        let Some(frame) = pending.take() else {
-            continue;
+    fn resume(&mut self) {
+        if let Self::Wall { clock, origin } = self {
+            clock.resume(origin.elapsed());
+        }
+    }
+}
+
+/// The audio ring and what has been decoded but not yet queued.
+struct AudioFeed {
+    output: Option<Output>,
+    pending: Option<AudioChunk>,
+    /// Samples of `pending` already accepted by the ring.
+    offset: usize,
+    /// The next chunk's timestamp becomes the clock base.
+    awaiting_base: bool,
+}
+
+impl AudioFeed {
+    fn new(output: Option<Output>, muted: bool) -> Self {
+        if let Some(output) = &output {
+            output.set_muted(muted);
+        }
+        Self {
+            awaiting_base: output.is_some(),
+            output,
+            pending: None,
+            offset: 0,
+        }
+    }
+
+    const fn enabled(&self) -> bool {
+        self.output.is_some()
+    }
+
+    fn take_failure(&self) -> Option<String> {
+        self.output.as_ref().and_then(Output::take_failure)
+    }
+
+    /// Drops queued audio; a seek must not play the old position.
+    fn discard(&mut self) {
+        if let Some(output) = &self.output {
+            let _ = output.discard();
+        }
+        self.pending = None;
+        self.offset = 0;
+    }
+
+    /// Tops the ring up to [`AUDIO_HIGH`], pushing audio before video.
+    fn feed(&mut self, media: &Media, master: &mut Master) -> Result<(), Failure> {
+        let Self {
+            output,
+            pending,
+            offset,
+            awaiting_base,
+        } = self;
+
+        let Some(output) = output.as_mut() else {
+            // The thread only decodes audio while a device exists, but a device
+            // lost mid-playback leaves chunks in the queue: discard them so the
+            // video queue is not starved.
+            while let Poll::Ready(_) = media.audio(Duration::ZERO) {}
+            return Ok(());
         };
-        let due = Duration::from_nanos(frame.pts_nanos);
-        if first {
-            clock.set(due, origin.elapsed());
-            first = false;
-        }
 
-        if let Some(last) = last_shown
-            && due < last.saturating_add(cap)
-        {
-            continue;
-        }
-
-        match decide(clock.now(origin.elapsed()), due, interval) {
-            Decision::Drop => {}
-            Decision::Show => {
-                renderer.render(&frame.image, &layout)?;
-                renderer.status(&layout, &status_line(due, paused))?;
-                last_shown = Some(due);
+        loop {
+            if let Some(chunk) = pending.take() {
+                let accepted = output.push(&chunk.samples[*offset..]);
+                *offset = offset.saturating_add(accepted);
+                if *offset < chunk.samples.len() {
+                    // The ring is full; the rest is retried next iteration.
+                    *pending = Some(chunk);
+                    return Ok(());
+                }
+                *offset = 0;
             }
-            Decision::Wait(wait) => {
-                pending = Some(frame);
-                let timeout = wait.min(INPUT_POLL);
-                if let Some(bytes) = reader.recv_timeout(timeout) {
-                    let performed = action(parser, &bytes);
-                    let before = paused;
-                    if apply(
-                        performed,
-                        &mut paused,
-                        &mut seek_to,
-                        &mut clock,
-                        origin.elapsed(),
-                        info.duration,
-                    ) {
+
+            if output.buffered() >= AUDIO_HIGH {
+                return Ok(());
+            }
+            match media.audio(Duration::ZERO) {
+                Poll::Ready(chunk) => {
+                    if *awaiting_base {
+                        master.set(Duration::from_nanos(chunk.pts_nanos));
+                        *awaiting_base = false;
+                    }
+                    *pending = Some(chunk);
+                }
+                Poll::Failed(error) => return Err(Failure::from(error)),
+                Poll::Empty => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The file playback loop.
+struct Player<'a> {
+    cli: &'a Cli,
+    media: &'a mut Media,
+    audio: AudioFeed,
+    master: Master,
+    presentation: &'a Presentation,
+    reader: &'a InputReader,
+    parser: &'a mut InputParser,
+    renderer: &'a mut KittyRenderer<io::Stdout>,
+    paused: bool,
+    muted: bool,
+    seek_to: Option<Duration>,
+    pending: Option<VideoFrame>,
+    last_shown: Option<Duration>,
+    first_video: bool,
+}
+
+impl<'a> Player<'a> {
+    fn new(
+        cli: &'a Cli,
+        media: &'a mut Media,
+        audio: Option<Output>,
+        presentation: &'a Presentation,
+        reader: &'a InputReader,
+        parser: &'a mut InputParser,
+        renderer: &'a mut KittyRenderer<io::Stdout>,
+    ) -> Self {
+        let master = match &audio {
+            Some(output) => Master::Audio(output.playhead()),
+            None => Master::wall(Duration::ZERO),
+        };
+        Self {
+            cli,
+            media,
+            audio: AudioFeed::new(audio, cli.mute),
+            master,
+            presentation,
+            reader,
+            parser,
+            renderer,
+            paused: false,
+            muted: cli.mute,
+            seek_to: cli.start.filter(|start| !start.is_zero()),
+            pending: None,
+            last_shown: None,
+            first_video: true,
+        }
+    }
+
+    fn run(&mut self) -> Result<Option<String>, Failure> {
+        let rate = self.presentation.info.frame_rate.unwrap_or(FrameRate::FALLBACK);
+        let interval = rate.interval();
+        let cap = Duration::from_nanos(1_000_000_000 / u64::from(self.cli.fps));
+        let mut warning = None;
+        let mut timeout = Duration::ZERO;
+
+        loop {
+            if let Some(target) = self.seek_to.take() {
+                let target = clamp_position(target, self.presentation.info.duration);
+                self.seek(target);
+                timeout = Duration::ZERO;
+            }
+
+            if let Some(failure) = self.audio.take_failure() {
+                warning = Some(format!("the audio device failed ({failure}); continuing without sound"));
+                self.degrade();
+            }
+
+            if !self.paused {
+                self.audio.feed(self.media, &mut self.master)?;
+            }
+
+            if self.handle_input(timeout)? {
+                break;
+            }
+            if self.paused {
+                timeout = INPUT_POLL;
+                continue;
+            }
+
+            if self.pending.is_none() {
+                match self.media.video(Duration::ZERO) {
+                    Poll::Ready(frame) => self.pending = Some(frame),
+                    Poll::Failed(error) => return Err(Failure::from(error)),
+                    Poll::Empty => {}
+                }
+            }
+
+            if self.pending.is_none() {
+                if self.media.finished() {
+                    if self.cli.r#loop {
+                        self.seek_to = Some(Duration::ZERO);
+                    } else {
                         break;
                     }
-                    if paused != before {
-                        renderer.status(&layout, &status_line(clock.now(origin.elapsed()), paused))?;
-                    }
                 }
+                timeout = AUDIO_POLL;
+                continue;
+            }
+
+            let Some(frame) = self.pending.take() else {
+                continue;
+            };
+            let due = Duration::from_nanos(frame.pts_nanos);
+
+            // Without audio the first frame defines zero, so a file whose
+            // first PTS is not zero still starts at once.
+            if self.first_video && !self.audio.enabled() {
+                self.master.set(due);
+                self.first_video = false;
+            }
+
+            if let Some(last) = self.last_shown
+                && due < last.saturating_add(cap)
+            {
+                timeout = Duration::ZERO;
+                continue;
+            }
+
+            match decide(self.master.now(), due, interval) {
+                Decision::Drop => timeout = Duration::ZERO,
+                Decision::Show => {
+                    self.renderer.render(&frame.image, &self.presentation.layout)?;
+                    self.write_status()?;
+                    self.last_shown = Some(due);
+                    timeout = Duration::ZERO;
+                }
+                Decision::Wait(_) => {
+                    self.pending = Some(frame);
+                    timeout = AUDIO_POLL;
+                }
+            }
+        }
+
+        Ok(warning)
+    }
+
+    /// Applies a seek to both decoders, the ring and the clock.
+    fn seek(&mut self, target: Duration) {
+        self.audio.discard();
+        self.audio.awaiting_base = self.audio.enabled();
+        self.media.seek(target);
+        self.master.set(target);
+        self.pending = None;
+        self.last_shown = None;
+        self.first_video = true;
+    }
+
+    /// Loses the device and keeps playing on wall time from here.
+    fn degrade(&mut self) {
+        let position = self.master.now();
+        self.audio.output = None;
+        self.audio.pending = None;
+        self.audio.offset = 0;
+        self.master = Master::wall(position);
+        self.first_video = false;
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.master.pause();
+            if let Some(output) = &self.audio.output {
+                let _ = output.pause();
+            }
+        } else {
+            self.master.resume();
+            if let Some(output) = &self.audio.output {
+                let _ = output.play();
             }
         }
     }
 
-    Ok(())
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if let Some(output) = &self.audio.output {
+            output.set_muted(self.muted);
+        }
+    }
+
+    fn write_status(&mut self) -> Result<(), Failure> {
+        let status = Status {
+            label: self.presentation.label.clone(),
+            elapsed: self.master.now(),
+            duration: self.presentation.info.duration,
+            fps: self
+                .presentation
+                .info
+                .frame_rate
+                .unwrap_or(FrameRate::FALLBACK)
+                .fps()
+                .min(self.cli.fps),
+            paused: self.paused,
+            protocol: "kitty",
+            compression: self.cli.compress.label(),
+            size: self.presentation.layout.image_pixels,
+        };
+        Ok(self.renderer.status(&self.presentation.layout, &status.line())?)
+    }
+
+    fn handle_input(&mut self, timeout: Duration) -> Result<bool, Failure> {
+        let mut quit = false;
+        if let Some(bytes) = self.reader.recv_timeout(timeout) {
+            quit |= self.perform_input(&bytes)?;
+        }
+        while let Some(bytes) = self.reader.try_recv() {
+            quit |= self.perform_input(&bytes)?;
+        }
+        Ok(quit)
+    }
+
+    fn perform_input(&mut self, bytes: &[u8]) -> Result<bool, Failure> {
+        let action = action(self.parser, bytes);
+        self.perform(action)
+    }
+
+    /// Applies one key; returns `true` when the player must quit.
+    fn perform(&mut self, action: Action) -> Result<bool, Failure> {
+        match action {
+            Action::Quit => return Ok(true),
+            Action::TogglePause => {
+                self.toggle_pause();
+                self.write_status()?;
+            }
+            Action::ToggleMute => self.toggle_mute(),
+            Action::Seek(seconds) => {
+                let position = self.master.now();
+                let step = Duration::from_secs(seconds.unsigned_abs());
+                let target = if seconds < 0 {
+                    position.saturating_sub(step)
+                } else {
+                    position.saturating_add(step)
+                };
+                self.seek_to = Some(clamp_position(target, self.presentation.info.duration));
+            }
+            Action::None => {}
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +847,7 @@ enum Action {
     None,
     Quit,
     TogglePause,
+    ToggleMute,
     Seek(i64),
 }
 
@@ -556,46 +858,13 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
         match key {
             Key::Char('q') | Key::Escape | Key::CtrlC => return Action::Quit,
             Key::Char(' ') => result = Action::TogglePause,
+            Key::Char('m') => result = Action::ToggleMute,
             Key::Left => result = Action::Seek(-SEEK_STEP),
             Key::Right => result = Action::Seek(SEEK_STEP),
             _ => {}
         }
     }
     result
-}
-
-/// Applies one key; returns `true` when the player must quit.
-fn apply(
-    performed: Action,
-    paused: &mut bool,
-    seek_to: &mut Option<Duration>,
-    clock: &mut Clock,
-    wall: Duration,
-    duration: Option<Duration>,
-) -> bool {
-    match performed {
-        Action::Quit => return true,
-        Action::TogglePause => {
-            *paused = !*paused;
-            if *paused {
-                clock.pause(wall);
-            } else {
-                clock.resume(wall);
-            }
-        }
-        Action::Seek(seconds) => {
-            let position = clock.now(wall);
-            let step = Duration::from_secs(seconds.unsigned_abs());
-            let target = if seconds < 0 {
-                position.saturating_sub(step)
-            } else {
-                position.saturating_add(step)
-            };
-            *seek_to = Some(clamp_position(target, duration));
-        }
-        Action::None => {}
-    }
-    false
 }
 
 fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
@@ -691,13 +960,17 @@ impl From<MediaError> for Failure {
     fn from(error: MediaError) -> Self {
         let code = match &error {
             MediaError::Open { .. } | MediaError::NoVideoStream { .. } => 5,
-            MediaError::CodecUnavailable { .. } | MediaError::Decoder { .. } | MediaError::Decode { .. } => 4,
+            MediaError::CodecUnavailable { .. }
+            | MediaError::Decoder { .. }
+            | MediaError::Decode { .. }
+            | MediaError::Stalled { .. } => 4,
             MediaError::Init { .. }
             | MediaError::Seek { .. }
             | MediaError::TargetMissing
             | MediaError::EmptyTarget
             | MediaError::Geometry { .. }
             | MediaError::Surface { .. }
+            | MediaError::Worker { .. }
             | MediaError::Image(_) => 1,
         };
         Self::new(code, error.to_string())
@@ -823,8 +1096,23 @@ mod tests {
         let mut parser = InputParser::new();
         assert_eq!(action(&mut parser, b"q"), Action::Quit);
         assert_eq!(action(&mut parser, b" "), Action::TogglePause);
+        assert_eq!(action(&mut parser, b"m"), Action::ToggleMute);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
+    }
+
+    #[test]
+    fn a_file_can_start_muted() {
+        let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--mute"]).expect("a muted cli");
+        assert!(cli.mute);
+        assert!(Cli::try_parse_from(["tmplay", "--demo", "--mute"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--probe", "--mute"]).is_err());
+    }
+
+    #[test]
+    fn the_media_and_audio_crates_agree_on_the_output_format() {
+        assert_eq!(media::SAMPLE_RATE, audio::SAMPLE_RATE);
+        assert_eq!(usize::from(audio::CHANNELS), media::CHANNELS);
     }
 
     #[test]

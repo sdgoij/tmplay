@@ -106,3 +106,11 @@ Negative:
   renderer, clock and pacer tests need no FFmpeg. The diagram above is the
   target ring; the orchestration edges move into `player` when M4 adds audio and
   the bounded decode queue.
+- 2026-11-30: M4 landed `audio` (no workspace edges) and the audio clock.
+  `tmplay` now sees `audio` and `media`; the playback loop, the clock switch
+  and the audio feed live there, not in `player`. `player` stays free of both
+  crates: its `Clock` and `pacer::decide` are the pure, testable half, and the
+  binary is the only place that knows a device or a decoder exists. Moving the
+  loop into `player` would add two edges for no new test surface; it is
+  deferred until a second front end (a future GUI or a library user) needs the
+  loop without the CLI.

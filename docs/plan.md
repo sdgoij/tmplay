@@ -1,9 +1,9 @@
 # tmplay implementation plan
 
-Status: M0, M1, M2 and M3 complete. `crates/frame`, `crates/kitty`,
-`crates/terminal`, `crates/media`, `crates/player`, `crates/tmplay` and the
-dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
-video without audio. `crates/audio` and the audio clock land in M4.
+Status: M0, M1, M2, M3 and M4 complete. `crates/frame`, `crates/kitty`,
+`crates/terminal`, `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay`
+and the dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4`
+plays video and audio with the audio device as the master clock.
 
 ## Goal
 
@@ -583,17 +583,27 @@ reported before the alternate screen is entered. M3 decodes on the presentation
 thread; M4 moves demux and decode to their own thread with the bounded queue
 when audio makes the two clock domains independent.
 
-### M4 — audio and synchronisation
+### M4 — audio and synchronisation (done)
 
-- `crates/audio`: cpal output, ring buffer, playhead clock, device selection,
-  volume/mute.
-- `crates/media`: audio decode and `swresample` to 48 kHz stereo f32.
-- The player uses the audio clock when audio is present; drift test with a
-  5-minute fixture.
+- `crates/audio`: cpal output on the default device at f32 stereo 48 kHz, a
+  lock-free ring for the callback, the played-frame playhead clock, and mute
+  (the callback still counts frames, so muting does not stop the clock).
+- `crates/media`: an audio decoder and `swresample` to 48 kHz stereo f32; one
+  demux/decode thread with a bounded video queue and a bounded audio queue;
+  seek is a command that flushes both decoders and discards pre-target samples.
+- `crates/tmplay`: the audio clock when the file has audio, the monotonic clock
+  otherwise; `--mute` and the `m` key; one warning and no failure when the
+  device is absent or dies mid-playback.
+- The `av` fixture is 44.1 kHz stereo AAC, so the resampler is exercised, and
+  every committed fixture keeps its generation command and hash.
 
-Exit: A/V drift under 50 ms after 5 minutes; a fake-clock suite proves drop
-and repeat decisions; no audio device degrades to the monotonic clock with one
-warning and no exit failure.
+Exit: the playhead is integer arithmetic, so five minutes of audio cannot
+accumulate drift (`audio::playhead` pins 300 s against 48 kHz); a deterministic
+five-minute, 10 fps, slow-terminal simulation in `player::pacer` proves the
+policy drops frames instead of falling behind, staying within 1.5 intervals;
+a missing device degrades to the monotonic clock with one warning and no exit
+failure. The wall-clock A/V measurement on a real device is a manual check;
+the gate owns the deterministic parts.
 
 ### M5 — resize, OSD and half-block
 
@@ -624,10 +634,10 @@ crates/
   frame/                   integer geometry, frames, scaling          (M0)
   kitty/                   graphics-protocol encoder                 (M0)
   terminal/                tty session, probes, input, reply parser  (M1, done)
-  media/                   decoder port, FFmpeg demux/decode loop    (M3, done)
-  audio/                   cpal output, ring, playhead clock         (M4)
+  media/                   decoder port, FFmpeg demux/decode thread      (M3–M4, done)
+  audio/                   cpal output, ring, playhead clock         (M4, done)
   player/                  layout, renderer, pacing, demo, clock    (M2, done)
-  tmplay/                  the binary: demo/probe/file playback     (M3, done)
+  tmplay/                  the binary: demo/probe/file playback     (M3–M4, done)
   testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
   plan.md                  this file

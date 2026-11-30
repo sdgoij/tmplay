@@ -72,3 +72,27 @@ Negative:
 | Monotonic clock only | Drifts against the audio device; long files lose lip sync |
 | Resample audio to match video | Pitch and duration change; a correction becomes an artefact |
 | Let the device pull and block the player | No policy for a slow terminal; the queue grows or the UI stalls |
+
+## Amendment log
+
+- 2026-11-30: M4 implemented the decision above. `audio::Playhead` is integer
+  arithmetic over the callback's played-frame counter; `player::Clock` stays
+  the pure wall clock and `player::pacer::decide` stays the pure video
+  selection, which is the test seam ADR 004 asked for. There is no `Clock`
+  trait object: the binary's `Master` enum switches between two concrete
+  clocks, so the audio crate needs no dependency and the decision table is
+  still tested without a device or a sleep.
+- 2026-11-30: The seek path discards the ring (`Output::discard`) and stops
+  accepting pre-seek chunks by generation, so the device cannot play the old
+  position. Samples decoded before the target are skipped to the exact output
+  frame, not to the whole chunk. The device may still have one buffer in flight;
+  that is the bounded gap this ADR already accepts.
+- 2026-11-30: Pause pauses the device stream and the wall clock, and stops
+  draining the queue, so the bounded decode queues fill and the decode thread
+  blocks; resume drains them and plays on. Mute zeroes the callback's buffer
+  after it pops and counts, so a muted file still advances the audio clock.
+- 2026-11-30: A device that fails after startup degrades to the wall clock,
+  rebased at the current position, with one warning printed after the terminal
+  is restored. It is never an exit failure. A repeated frame is not a
+  correction: the last picture is already on screen, so the scheduler drops
+  late frames and never re-sends one.

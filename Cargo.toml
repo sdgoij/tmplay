@@ -7,6 +7,7 @@ members = [
     "crates/player",
     "crates/tmplay",
     "crates/media",
+    "crates/audio",
     "crates/testkit",
 ]
 
@@ -39,6 +40,7 @@ kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
 media = { path = "crates/media" }
+audio = { path = "crates/audio" }
 testkit = { path = "crates/testkit" }
 
 # The protocol requires base64, and zlib is the only compression it defines.
@@ -72,6 +74,12 @@ ffmpeg-next = { version = "9.1", default-features = false, features = [
     # than panicked on.
     "non-exhaustive-enums",
 ] }
+
+# Audio output (M4): the device layer and a lock-free ring for the callback.
+# cpal is Apache-2.0 and covers WASAPI, CoreAudio and ALSA; ringbuf is
+# MIT/Apache-2.0 and keeps the callback free of locks and allocation.
+cpal = "0.18"
+ringbuf = "0.6"
 
 # Test-only.
 proptest = "1"

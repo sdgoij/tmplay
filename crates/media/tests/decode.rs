@@ -1,7 +1,7 @@
-//! The committed fixture through the linked decoder.
+//! The committed video fixture through the linked decoder.
 //!
-//! The fixture is generated once from a synthetic source by the command in
-//! `fixtures/testsrc/README.md`; no test runs a media binary.
+//! The fixtures are generated once from synthetic sources by the commands in
+//! their `README.md`; no test runs a media binary.
 
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
@@ -11,28 +11,47 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use frame::{PixelFormat, Rotation, Size};
-use media::{FrameRate, MediaError, VideoDecoder};
+use media::{FrameRate, Media, MediaError, Poll, VideoFrame};
 
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/testsrc/testsrc.mp4")
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(name)
 }
 
-fn open(target: Size) -> VideoDecoder {
-    let mut decoder = VideoDecoder::open(fixture()).expect("the fixture opens");
-    decoder.set_target(target).expect("a target size");
-    decoder
+fn open(name: &str, target: Size) -> Media {
+    let mut media = Media::open(fixture(name)).expect("the fixture opens");
+    media.start(target, false).expect("the decode thread starts");
+    media
+}
+
+fn next(media: &Media, index: usize) -> VideoFrame {
+    match media.video(Duration::from_secs(5)) {
+        Poll::Ready(frame) => frame,
+        other => panic!("frame {index} is missing: {other:?}"),
+    }
+}
+
+/// Waits for the demuxer to reach the end and the queue to drain.
+fn settle(media: &Media) {
+    for _ in 0..400 {
+        if media.finished() && matches!(media.video(Duration::ZERO), Poll::Empty) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the decode did not finish");
 }
 
 #[test]
 fn the_fixture_probes_as_a_ten_frame_clip() {
-    let decoder = VideoDecoder::open(fixture()).expect("the fixture opens");
-    let info = decoder.info();
+    let media = Media::open(fixture("testsrc/testsrc.mp4")).expect("the fixture opens");
+    let info = media.info();
 
     assert_eq!(info.width, 160);
     assert_eq!(info.height, 90);
     assert_eq!(info.frame_rate, Some(FrameRate::new(10, 1).expect("a rate")));
     assert_eq!(info.rotation, Rotation::None);
-    assert_eq!(info.codec, "h264");
+    assert_eq!(info.video_codec, "h264");
+    assert_eq!(info.audio, None);
 
     let duration = info.duration.expect("a container duration");
     assert!(
@@ -43,20 +62,17 @@ fn the_fixture_probes_as_a_ten_frame_clip() {
 
 #[test]
 fn every_frame_decodes_at_the_target_size_with_its_timestamp() {
-    let mut decoder = open(Size::new(80, 45));
+    let media = open("testsrc/testsrc.mp4", Size::new(80, 45));
     let mut times = Vec::new();
 
     for index in 0..10 {
-        let frame = decoder
-            .next_frame()
-            .expect("a decode")
-            .unwrap_or_else(|| panic!("frame {index} is missing"));
+        let frame = next(&media, index);
         assert_eq!(frame.image.size(), Size::new(80, 45));
         assert_eq!(frame.image.format(), PixelFormat::Rgb24);
         times.push(Duration::from_nanos(frame.pts_nanos));
     }
-    assert!(decoder.next_frame().expect("the tail").is_none());
-    assert!(decoder.next_frame().expect("a repeated tail").is_none());
+    settle(&media);
+    assert!(matches!(media.video(Duration::ZERO), Poll::Empty));
 
     for (index, time) in times.iter().enumerate() {
         let expected = Duration::from_millis(index as u64 * 100);
@@ -70,8 +86,8 @@ fn every_frame_decodes_at_the_target_size_with_its_timestamp() {
 
 #[test]
 fn the_decoded_picture_has_content() {
-    let mut decoder = open(Size::new(160, 90));
-    let frame = decoder.next_frame().expect("a decode").expect("a frame");
+    let media = open("testsrc/testsrc.mp4", Size::new(160, 90));
+    let frame = next(&media, 0);
 
     let mut colours = BTreeSet::new();
     for y in (0..frame.image.size().height).step_by(4) {
@@ -86,11 +102,11 @@ fn the_decoded_picture_has_content() {
 
 #[test]
 fn a_seek_starts_at_or_after_the_target() {
-    let mut decoder = open(Size::new(80, 45));
-    let _ = decoder.next_frame().expect("a decode");
+    let mut media = open("testsrc/testsrc.mp4", Size::new(80, 45));
+    let _ = next(&media, 0);
 
-    decoder.seek(Duration::from_millis(500)).expect("a seek to a keyframe");
-    let frame = decoder.next_frame().expect("a decode").expect("a frame after the seek");
+    media.seek(Duration::from_millis(500));
+    let frame = next(&media, 0);
     let time = Duration::from_nanos(frame.pts_nanos);
 
     assert!(time >= Duration::from_millis(500), "{time:?}");
@@ -98,22 +114,23 @@ fn a_seek_starts_at_or_after_the_target() {
 }
 
 #[test]
-fn a_new_target_changes_the_decoded_geometry() {
-    let mut decoder = open(Size::new(160, 90));
-    assert_eq!(decoder.target(), Some(Size::new(160, 90)));
-    let wide = decoder.next_frame().expect("a decode").expect("a frame");
-    assert_eq!(wide.image.size(), Size::new(160, 90));
+fn a_finished_playback_restarts_from_a_seek() {
+    let mut media = open("testsrc/testsrc.mp4", Size::new(80, 45));
+    for index in 0..10 {
+        let _ = next(&media, index);
+    }
+    settle(&media);
 
-    decoder.set_target(Size::new(40, 22)).expect("a second target");
-    let small = decoder.next_frame().expect("a decode").expect("a frame");
-    assert_eq!(small.image.size(), Size::new(40, 22));
+    // This is what `--loop` does: the thread stays alive at the end.
+    media.seek(Duration::ZERO);
+    let frame = next(&media, 0);
+    assert_eq!(Duration::from_nanos(frame.pts_nanos), Duration::ZERO);
 }
 
 #[test]
 fn a_display_matrix_swaps_the_display_geometry() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/testsrc/rotated.mp4");
-    let mut decoder = VideoDecoder::open(&path).expect("the rotated fixture opens");
-    let info = decoder.info();
+    let mut media = Media::open(fixture("testsrc/rotated.mp4")).expect("the rotated fixture opens");
+    let info = media.info();
 
     // `-display_rotation 90` writes a counter-clockwise matrix, so the frame is
     // turned 270 degrees clockwise to display upright.
@@ -122,15 +139,18 @@ fn a_display_matrix_swaps_the_display_geometry() {
     assert_eq!(info.height, 160);
 
     let target = Size::new(45, 80);
-    decoder.set_target(target).expect("a target size");
-    let frame = decoder.next_frame().expect("a decode").expect("a frame");
+    media.start(target, false).expect("the decode thread starts");
+    let frame = next(&media, 0);
     assert_eq!(frame.image.size(), target);
 }
 
 #[test]
 fn a_missing_file_is_an_open_error() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/nothing.mp4");
-    let error = VideoDecoder::open(&path).expect_err("a missing file");
+    let path = fixture("nothing.mp4");
+    let error = match Media::open(&path) {
+        Ok(_) => panic!("a missing file must not open"),
+        Err(error) => error,
+    };
     assert!(
         matches!(&error, MediaError::Open { path: reported, .. } if reported == &path),
         "{error:?}"

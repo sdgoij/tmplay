@@ -21,15 +21,18 @@ depend on:
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
-| `crates/media` | implemented | In-process FFmpeg probe and video decode, timebase, rotation, committed fixture |
+| `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures |
+| `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute |
 | `crates/player` | implemented | Layout, kitty renderer, status row, pacing, monotonic clock, animated demo pattern |
-| `crates/tmplay` | implemented (video only) | The binary: file playback, `--demo` and `--probe`; audio arrives with M4 |
+| `crates/tmplay` | implemented | The binary: file playback with audio, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
-`tmplay file.mp4` plays video without audio today. `crates/audio` and the audio
-master clock land in M4; the milestones are in [`docs/plan.md`](docs/plan.md).
-A crate is created when its first real content exists, not when the plan names
-it; see [ADR 001](docs/adr/0001-workspace-layering.md).
+`tmplay file.mp4` plays video and audio. When the file has an audio stream the
+device's playhead is the master clock; a missing device degrades to the
+monotonic clock with one warning and no failure. The milestones are in
+[`docs/plan.md`](docs/plan.md). A crate is created when its first real content
+exists, not when the plan names it; see
+[ADR 001](docs/adr/0001-workspace-layering.md).
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:
@@ -37,12 +40,12 @@ want to test:
 ```sh
 just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
 just demo    # animated colour bars, scan line and progress bar
-just play crates/media/fixtures/testsrc/testsrc.mp4
+just play crates/media/fixtures/av/av.mp4
 ```
 
-During playback, `q` or Escape quits, Space pauses, and the left and right
-arrows seek by five seconds. `--start`, `--loop`, `--fps` and `--scale` are
-`tmplay --help` options.
+During playback, `q` or Escape quits, Space pauses, `m` mutes, and the left
+and right arrows seek by five seconds. `--start`, `--loop`, `--fps`, `--mute`
+and `--scale` are `tmplay --help` options.
 
 The probe prints the detected protocol, the confirmed features, the cell and
 pixel sizes, which query supplied them, and the linked FFmpeg versions. Run it

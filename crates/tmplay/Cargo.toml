@@ -9,6 +9,7 @@ description = "A terminal media player for the kitty graphics protocol"
 
 [dependencies]
 clap.workspace = true
+audio.workspace = true
 frame.workspace = true
 kitty.workspace = true
 media.workspace = true
