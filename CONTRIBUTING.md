@@ -237,9 +237,9 @@ writing one.
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
 | `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures |
 | `crates/audio` | cpal output at f32 stereo 48 kHz, lock-free ring, playhead clock, mute |
-| `crates/player` | Layout, kitty renderer, status row, pacing, monotonic clock, demo pattern |
-| `crates/tmplay` | The `tmplay` binary: file playback with audio, `--demo`, `--probe`, CLI and exit codes |
-| `crates/testkit` | The fake terminal and PTY harness (dev only) |
+| `crates/player` | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern |
+| `crates/tmplay` | The `tmplay` binary: file playback with audio, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
+| `crates/testkit` | The fake terminal (kitty, or sizes only for the fallback) and PTY harness (dev only) |
 
 The plan is not a promise that every crate stays separate: merging two is a
 decision for the milestone that gives them content, and it is recorded in the

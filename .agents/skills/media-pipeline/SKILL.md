@@ -157,6 +157,15 @@ thread, not a new thread and not a process restart; queued items from before
 the seek are discarded by generation, and the player clears the device ring
 with `Output::discard()`.
 
+## Resize
+
+`Media::set_target(Size)` changes the video filter's rectangle and nothing
+else: no demux seek, no decoder flush, no audio change. Frames already queued
+at the old size arrive first; the player drops any frame whose size is not the
+layout's target, so the picture switches over within the queue depth. Do not
+implement a resize as a seek: a seek flushes audio and would audibly restart
+it, and the clock would need a rebase it does not need.
+
 ## Add a fixture and a test
 
 1. Generate the fixture once from a synthetic source and commit it under
@@ -196,6 +205,8 @@ with `Output::discard()`.
   pixel format, the source size or the target geometry changes.
 - **Seek flushes both decoders and the resampler.** A flush on video only leaves
   audio ahead of the new position.
+- **A resize is not a seek.** `set_target` keeps the demuxer and audio where
+  they are; the player drops the queued frames at the old size.
 - **Rotation is metadata.** Read the display matrix or `rotate`; the decoder
   may not have applied it.
 - **A rolling FFmpeg snapshot outruns the wrapper.** A nightly FFmpeg can add a

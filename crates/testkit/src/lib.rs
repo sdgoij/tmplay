@@ -18,21 +18,45 @@ pub use portable_pty::ExitStatus as PtyExitStatus;
 /// A child running under a PTY, with a fake kitty terminal answering it.
 pub struct FakeTerminal {
     // The master keeps the pty open; the reader and writer are clones.
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     chunks: Receiver<Option<Vec<u8>>>,
     status: Receiver<std::io::Result<ExitStatus>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     captured: Vec<u8>,
+    answers_kitty: bool,
     answered_probe: bool,
     reported_cursor: bool,
     finished: bool,
 }
 
 impl FakeTerminal {
-    /// Spawns `binary` under an 80-column pty of `columns`x`rows` with the
-    /// given cell size and answers its kitty probe.
+    /// Spawns `binary` under a `columns`x`rows` pty with the given cell size
+    /// and answers its kitty probe.
     pub fn spawn(binary: impl AsRef<OsStr>, args: &[&str], columns: u16, rows: u16, cell: (u16, u16)) -> Result<Self> {
+        Self::with_graphics(binary, args, columns, rows, cell, true)
+    }
+
+    /// Spawns the same terminal but answers the size queries only, so the
+    /// player sees a terminal without the kitty graphics protocol.
+    pub fn spawn_plain(
+        binary: impl AsRef<OsStr>,
+        args: &[&str],
+        columns: u16,
+        rows: u16,
+        cell: (u16, u16),
+    ) -> Result<Self> {
+        Self::with_graphics(binary, args, columns, rows, cell, false)
+    }
+
+    fn with_graphics(
+        binary: impl AsRef<OsStr>,
+        args: &[&str],
+        columns: u16,
+        rows: u16,
+        cell: (u16, u16),
+        answers_kitty: bool,
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let PtyPair { slave, master } = pty_system
             .openpty(PtySize {
@@ -86,16 +110,29 @@ impl FakeTerminal {
         });
 
         Ok(Self {
-            _master: master,
+            master,
             writer,
             chunks,
             status,
             killer,
             captured: Vec::new(),
+            answers_kitty,
             answered_probe: false,
             reported_cursor: false,
             finished: false,
         })
+    }
+
+    /// Resizes the pty, which updates the child's `TIOCGWINSZ`.
+    pub fn resize(&mut self, columns: u16, rows: u16, cell: (u16, u16)) -> Result<()> {
+        self.master
+            .resize(PtySize {
+                rows,
+                cols: columns,
+                pixel_width: cell.0,
+                pixel_height: cell.1,
+            })
+            .context("resizing the pty")
     }
 
     /// Reads one chunk, answers any pending terminal handshake, and returns
@@ -112,7 +149,7 @@ impl FakeTerminal {
             self.reported_cursor = true;
         }
         if !self.answered_probe && contains(&self.captured, b"\x1b[c") {
-            let _ = self.send(&probe_replies());
+            let _ = self.send(&probe_replies(self.answers_kitty));
             self.answered_probe = true;
         }
 
@@ -189,13 +226,15 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-fn probe_replies() -> Vec<u8> {
+fn probe_replies(kitty: bool) -> Vec<u8> {
     let mut replies = Vec::new();
-    replies.extend_from_slice(b"\x1b_Gi=31;OK\x1b\\");
-    replies.extend_from_slice(b"\x1b_Gi=32,e=T,U=1,C=1;OK\x1b\\");
-    replies.extend_from_slice(b"\x1b_Gi=33,e=f;OK\x1b\\");
-    replies.extend_from_slice(b"\x1b_Gi=34,e=a;OK\x1b\\");
-    replies.extend_from_slice(b"\x1b_Gi=35,e=c;OK\x1b\\");
+    if kitty {
+        replies.extend_from_slice(b"\x1b_Gi=31;OK\x1b\\");
+        replies.extend_from_slice(b"\x1b_Gi=32,e=T,U=1,C=1;OK\x1b\\");
+        replies.extend_from_slice(b"\x1b_Gi=33,e=f;OK\x1b\\");
+        replies.extend_from_slice(b"\x1b_Gi=34,e=a;OK\x1b\\");
+        replies.extend_from_slice(b"\x1b_Gi=35,e=c;OK\x1b\\");
+    }
     replies.extend_from_slice(b"\x1b[4;480;800t");
     replies.extend_from_slice(b"\x1b[6;20;10t");
     replies.extend_from_slice(b"\x1b[8;24;80t");

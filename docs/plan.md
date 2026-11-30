@@ -1,9 +1,10 @@
 # tmplay implementation plan
 
-Status: M0, M1, M2, M3 and M4 complete. `crates/frame`, `crates/kitty`,
+Status: M0, M1, M2, M3, M4 and M5 complete. `crates/frame`, `crates/kitty`,
 `crates/terminal`, `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay`
 and the dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4`
-plays video and audio with the audio device as the master clock.
+plays video and audio with the audio device as the master clock, in a kitty
+terminal or with the truecolor half-block fallback.
 
 ## Goal
 
@@ -410,19 +411,19 @@ The half-block renderer is the portability floor: it needs only truecolor SGR
 and works in Windows Terminal, Alacritty, GNOME Terminal and over any SSH
 connection.
 
-- Downsample the frame with `frame::Frame::scaled(Filter::Area)` to
-  `columns × (rows * 2)` pixels.
+- The decoder scales directly to `columns × (rows * 2)` pixels (one pixel per
+  half cell); there is no second rescale in the client.
 - Each cell prints `▀` (U+2580) with the top pixel as foreground and the bottom
   pixel as background, using `CSI 38;2;r;g;b m` and `CSI 48;2;r;g;b m`.
-- Coalesce a row's SGR changes and write one line per frame; do not emit a
-  cursor move per cell.
+- Emit an SGR only when a colour changes, one cursor move per row, and one
+  write per frame instead of a cursor move per cell.
 - The same status row, key map and cleanup apply.
 
 Sixel is the next fallback when a terminal has it but not kitty; it needs
 palette quantisation and six-pixel band encoding, and is a later milestone.
-`--protocol auto` tries kitty, then sixel when implemented, then half-block,
-and prints one warning to stderr when it degrades. `--protocol kitty` never
-degrades; an unsupported terminal is exit 3.
+`--protocol auto` tries kitty, then sixel when implemented, then half-block;
+the status row names the renderer, so a downgrade is visible without stderr
+noise. `--protocol kitty` never degrades; an unsupported terminal is exit 3.
 
 ## Testing strategy
 
@@ -605,14 +606,22 @@ a missing device degrades to the monotonic clock with one warning and no exit
 failure. The wall-clock A/V measurement on a real device is a manual check;
 the gate owns the deterministic parts.
 
-### M5 — resize, OSD and half-block
+### M5 — resize, OSD and half-block (done)
 
-- Resize restart, status row polish, help overlay, sanitisation.
-- `crates/player` half-block renderer; `--protocol auto|kitty|halfblock`.
+- `crates/player`: a `Surface` trait over the kitty and half-block renderers;
+  the half-block renderer (one cell is two pixels, `▀`, truecolor SGR only on a
+  colour change, a centred help overlay); a mute flag in the status row.
+- `crates/media`: `Media::set_target` changes the decoder's rectangle without a
+  demux seek, so a resize leaves the clock and audio untouched.
+- `crates/tmplay`: `--protocol auto|kitty|halfblock`, resize detection with a
+  relayout and a size-checked drop of frames decoded before it, and `?` for the
+  help panel.
 
-Exit: a resize mid-playback continues at the same media time; half-block plays
-in a non-kitty terminal; an escape sequence in a file name cannot reach the
-terminal unescaped.
+Exit: a resize mid-playback continues at the same media time and lands in the
+new placement (the PTY case asserts `c=40,r=11`); half-block plays in a terminal
+that never answered the kitty query, for files and the demo; an escape sequence
+in a file name reaches the terminal as `?` (PTY case). The status row names the
+renderer and adds ` muted` when muted.
 
 ### M6 — performance, tmux and release
 
@@ -636,8 +645,8 @@ crates/
   terminal/                tty session, probes, input, reply parser  (M1, done)
   media/                   decoder port, FFmpeg demux/decode thread      (M3–M4, done)
   audio/                   cpal output, ring, playhead clock         (M4, done)
-  player/                  layout, renderer, pacing, demo, clock    (M2, done)
-  tmplay/                  the binary: demo/probe/file playback     (M3–M4, done)
+  player/                  layout, renderers, pacing, demo, clock      (M2–M5, done)
+  tmplay/                  the binary: demo/probe/file playback     (M3–M5, done)
   testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
   plan.md                  this file

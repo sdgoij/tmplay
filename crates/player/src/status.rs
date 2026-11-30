@@ -13,26 +13,29 @@ pub struct Status {
     pub duration: Option<Duration>,
     pub fps: u32,
     pub paused: bool,
+    pub muted: bool,
     pub protocol: &'static str,
     pub compression: &'static str,
     pub size: Size,
 }
 
 impl Status {
-    /// `> label mm:ss.t[/mm:ss.t][ paused]  fps  protocol  compression  WxH`.
+    /// `> label mm:ss.t[/mm:ss.t][ paused][ muted]  fps  protocol  compression  WxH`.
     pub fn line(&self) -> String {
         let total = match self.duration {
             Some(duration) => format!("/{}", clock(duration)),
             None => String::new(),
         };
         let state = if self.paused { " paused" } else { "" };
+        let mute = if self.muted { " muted" } else { "" };
 
         format!(
-            "> {} {}{}{}  {} fps  {}  {}  {}x{}",
+            "> {} {}{}{}{}  {} fps  {}  {}  {}x{}",
             self.label,
             clock(self.elapsed),
             total,
             state,
+            mute,
             self.fps,
             self.protocol,
             self.compression,
@@ -69,6 +72,7 @@ mod tests {
             duration: None,
             fps: 30,
             paused: false,
+            muted: false,
             protocol: "kitty",
             compression: "zlib",
             size: Size::new(800, 450),
@@ -81,6 +85,13 @@ mod tests {
             status(Duration::ZERO).line(),
             "> demo 00:00.0  30 fps  kitty  zlib  800x450"
         );
+    }
+
+    #[test]
+    fn a_muted_status_says_so() {
+        let mut value = status(Duration::from_secs(1));
+        value.muted = true;
+        assert!(value.line().contains(" muted "), "{}", value.line());
     }
 
     #[test]

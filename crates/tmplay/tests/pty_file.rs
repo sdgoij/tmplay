@@ -84,6 +84,114 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
     ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
 )]
 #[test]
+fn a_terminal_without_kitty_falls_back_to_half_blocks() {
+    let mut terminal = FakeTerminal::spawn_plain(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
+        .expect("the fake terminal");
+
+    let half = "▀";
+    assert!(
+        terminal.pump_until(half.as_bytes(), Duration::from_secs(5)),
+        "the file never drew a half block: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"halfblock", Duration::from_secs(3)),
+        "no half-block status row: {}",
+        terminal.captured_text()
+    );
+    let output = terminal.captured_text();
+    assert!(!output.contains("a=T"), "a kitty transmission was sent");
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    assert!(status.success(), "playback failed: {}", terminal.captured_text());
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
+fn a_resize_recomputes_the_placement() {
+    let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
+        .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"c=80,r=23", Duration::from_secs(5)),
+        "the first frame never used the wide layout: {}",
+        terminal.captured_text()
+    );
+
+    terminal.resize(40, 12, (10, 20)).expect("a resize");
+    assert!(
+        terminal.pump_until(b"c=40,r=11", Duration::from_secs(5)),
+        "no frame used the resized layout: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    assert!(status.success(), "playback failed after resizing");
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
+fn the_help_panel_opens_and_closes() {
+    let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
+        .expect("the fake terminal");
+
+    assert!(terminal.pump_until(b"a=T", Duration::from_secs(5)), "no frame");
+    terminal.send(b"?").expect("the help key");
+    assert!(
+        terminal.pump_until(b"seek 5 s", Duration::from_secs(3)),
+        "the help panel never appeared: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"?").expect("the close key");
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    assert!(status.success(), "playback failed after the help panel");
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
+fn an_escape_in_a_file_name_cannot_reach_the_terminal() {
+    let path = std::env::temp_dir().join("evil\x1b[31m.mp4");
+    std::fs::copy(FIXTURE, &path).expect("a copy of the fixture");
+
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[path.to_str().expect("a UTF-8 name"), "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(terminal.pump_until(b"a=T", Duration::from_secs(5)), "no frame");
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+    let _ = std::fs::remove_file(&path);
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(output.contains("evil?[31m.mp4"), "the label is missing: {output}");
+    assert!(!output.contains("evil\x1b[31m.mp4"), "the escape escaped: {output}");
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
 fn space_pauses_the_file() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
         .expect("the fake terminal");

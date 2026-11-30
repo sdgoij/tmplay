@@ -18,9 +18,10 @@ use kitty::Compression;
 use media::{AudioChunk, FrameRate, Media, MediaError, Poll, VideoFrame};
 use player::Clock;
 use player::demo;
+use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{Layout, LayoutOptions, Scale};
 use player::pacer::{Decision, decide, frame_time};
-use player::renderer::KittyRenderer;
+use player::renderer::{KittyRenderer, Surface};
 use player::status::{Status, sanitise};
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
@@ -99,6 +100,15 @@ struct Cli {
     /// The kitty payload compression.
     #[arg(long, value_enum, default_value_t = CompressionArg::Fast)]
     compress: CompressionArg,
+
+    /// How the picture reaches the terminal.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ProtocolArg::Auto,
+        conflicts_with = "probe"
+    )]
+    protocol: ProtocolArg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -121,6 +131,17 @@ enum CompressionArg {
     Off,
     Fast,
     Best,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProtocolArg {
+    /// Use kitty when the terminal confirms it, otherwise half blocks.
+    Auto,
+    /// Require the kitty graphics protocol.
+    Kitty,
+    /// Draw with truecolor half blocks, even in a kitty terminal.
+    #[value(name = "halfblock")]
+    HalfBlock,
 }
 
 impl CompressionArg {
@@ -262,9 +283,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     )?;
     drop(raw);
 
-    if probed.capabilities.protocol != Protocol::Kitty {
-        return Err(Failure::unsupported());
-    }
+    let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -278,7 +297,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     let source = frame::Size::new(16, 9);
     let options = LayoutOptions::new(!cli.no_status, cli.scale.into());
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
-    let mut layout = Layout::compute(terminal, cell, source, options)
+    let mut layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
 
     let _session = Session::enter(SessionOptions {
@@ -286,8 +305,11 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let compression = cli.compress.compression();
-    let mut renderer = KittyRenderer::new(io::stdout(), compression)?;
+    let mut renderer = open_surface(kind, cli.compress)?;
+    let (protocol, compression) = match kind {
+        Kind::Kitty => ("kitty", cli.compress.label()),
+        Kind::HalfBlock => ("halfblock", "sgr"),
+    };
 
     let start = Instant::now();
     let mut index = 0u64;
@@ -314,7 +336,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             && (current.columns != layout.terminal.columns || current.rows != layout.terminal.rows)
         {
             let resized = TerminalSize::cells(current.columns, current.rows);
-            if let Some(new_layout) = Layout::compute(resized, cell, source, options) {
+            if let Some(new_layout) = compute_layout(kind, resized, cell, source, options) {
                 renderer.clear()?;
                 layout = new_layout;
             }
@@ -329,8 +351,9 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             duration: None,
             fps: cli.fps,
             paused: false,
-            protocol: "kitty",
-            compression: cli.compress.label(),
+            muted: false,
+            protocol,
+            compression,
             size: layout.image_pixels,
         };
         renderer.status(&layout, &status.line())?;
@@ -374,9 +397,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     )?;
     drop(raw);
 
-    if probed.capabilities.protocol != Protocol::Kitty {
-        return Err(Failure::unsupported());
-    }
+    let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -389,7 +410,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         .unwrap_or(CellMetrics::FALLBACK);
     let options = LayoutOptions::new(!cli.no_status, cli.scale.into());
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
-    let layout = Layout::compute(terminal, cell, source, options)
+    let layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
 
     // The device is opened before the alternate screen so a missing one is one
@@ -419,8 +440,12 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         .unwrap_or_else(|| path.to_string_lossy());
     let presentation = Presentation {
         info,
-        layout,
         label: sanitise(&label),
+        kind,
+        cell,
+        source,
+        options,
+        layout,
     };
 
     let warning = {
@@ -429,15 +454,15 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         })?;
         install_panic_hook();
 
-        let mut renderer = KittyRenderer::new(io::stdout(), cli.compress.compression())?;
+        let mut renderer = open_surface(kind, cli.compress)?;
         let mut player = Player::new(
             cli,
             &mut media,
             audio,
-            &presentation,
+            presentation,
             &reader,
             &mut parser,
-            &mut renderer,
+            &mut *renderer,
         );
         let played = player.run();
         let cleared = renderer.clear();
@@ -461,11 +486,78 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The parts of a file playback that do not change while it runs.
+/// The renderer a playback uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Kitty,
+    HalfBlock,
+}
+
+/// Resolves `--protocol` against what the terminal actually confirmed.
+fn choose_protocol(requested: ProtocolArg, confirmed: Protocol) -> Result<Kind, Failure> {
+    match requested {
+        ProtocolArg::Auto => Ok(if confirmed == Protocol::Kitty {
+            Kind::Kitty
+        } else {
+            Kind::HalfBlock
+        }),
+        ProtocolArg::Kitty => {
+            if confirmed == Protocol::Kitty {
+                Ok(Kind::Kitty)
+            } else {
+                Err(Failure::unsupported())
+            }
+        }
+        ProtocolArg::HalfBlock => Ok(Kind::HalfBlock),
+    }
+}
+
+fn compute_layout(
+    kind: Kind,
+    terminal: TerminalSize,
+    cell: CellMetrics,
+    source: frame::Size,
+    options: LayoutOptions,
+) -> Option<Layout> {
+    match kind {
+        Kind::Kitty => Layout::compute(terminal, cell, source, options),
+        Kind::HalfBlock => halfblock::layout(terminal, source, options),
+    }
+}
+
+fn open_surface(kind: Kind, compression: CompressionArg) -> Result<Box<dyn Surface>, Failure> {
+    Ok(match kind {
+        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression.compression())?),
+        Kind::HalfBlock => Box::new(HalfBlockRenderer::new(io::stdout())),
+    })
+}
+
+/// The help panel, centred by the renderer's overlay.
+const HELP: &[&str] = &[
+    "tmplay",
+    "",
+    "q / Esc     quit",
+    "space       pause",
+    "m           mute",
+    "left/right  seek 5 s",
+    "?           close help",
+];
+
+/// What a file playback shows, and the geometry it currently draws at.
 struct Presentation {
     info: media::MediaInfo,
-    layout: Layout,
     label: String,
+    kind: Kind,
+    cell: CellMetrics,
+    source: frame::Size,
+    options: LayoutOptions,
+    layout: Layout,
+}
+
+impl Presentation {
+    fn relayout(&self, terminal: TerminalSize) -> Option<Layout> {
+        compute_layout(self.kind, terminal, self.cell, self.source, self.options)
+    }
 }
 
 /// Which clock the scheduler reads (ADR 004).
@@ -606,12 +698,14 @@ struct Player<'a> {
     media: &'a mut Media,
     audio: AudioFeed,
     master: Master,
-    presentation: &'a Presentation,
+    presentation: Presentation,
     reader: &'a InputReader,
     parser: &'a mut InputParser,
-    renderer: &'a mut KittyRenderer<io::Stdout>,
+    renderer: &'a mut dyn Surface,
     paused: bool,
     muted: bool,
+    help: bool,
+    resume_after_help: bool,
     seek_to: Option<Duration>,
     pending: Option<VideoFrame>,
     last_shown: Option<Duration>,
@@ -623,10 +717,10 @@ impl<'a> Player<'a> {
         cli: &'a Cli,
         media: &'a mut Media,
         audio: Option<Output>,
-        presentation: &'a Presentation,
+        presentation: Presentation,
         reader: &'a InputReader,
         parser: &'a mut InputParser,
-        renderer: &'a mut KittyRenderer<io::Stdout>,
+        renderer: &'a mut dyn Surface,
     ) -> Self {
         let master = match &audio {
             Some(output) => Master::Audio(output.playhead()),
@@ -643,6 +737,8 @@ impl<'a> Player<'a> {
             renderer,
             paused: false,
             muted: cli.mute,
+            help: false,
+            resume_after_help: false,
             seek_to: cli.start.filter(|start| !start.is_zero()),
             pending: None,
             last_shown: None,
@@ -658,6 +754,8 @@ impl<'a> Player<'a> {
         let mut timeout = Duration::ZERO;
 
         loop {
+            self.resize()?;
+
             if let Some(target) = self.seek_to.take() {
                 let target = clamp_position(target, self.presentation.info.duration);
                 self.seek(target);
@@ -682,11 +780,7 @@ impl<'a> Player<'a> {
             }
 
             if self.pending.is_none() {
-                match self.media.video(Duration::ZERO) {
-                    Poll::Ready(frame) => self.pending = Some(frame),
-                    Poll::Failed(error) => return Err(Failure::from(error)),
-                    Poll::Empty => {}
-                }
+                self.poll_frame()?;
             }
 
             if self.pending.is_none() {
@@ -738,6 +832,54 @@ impl<'a> Player<'a> {
         Ok(warning)
     }
 
+    /// Recomputes the layout when the terminal changed, and restarts the
+    /// picture at the new target without touching the clock or the demuxer.
+    fn resize(&mut self) -> Result<(), Failure> {
+        let Ok(current) = terminal_size() else {
+            return Ok(());
+        };
+        let terminal = TerminalSize::cells(current.columns, current.rows);
+        if terminal.columns == self.presentation.layout.terminal.columns
+            && terminal.rows == self.presentation.layout.terminal.rows
+        {
+            return Ok(());
+        }
+
+        // A terminal with no room keeps the last usable picture; the next
+        // resize will fit again.
+        let Some(layout) = self.presentation.relayout(terminal) else {
+            return Ok(());
+        };
+
+        self.renderer.clear()?;
+        self.media.set_target(layout.image_pixels);
+        self.presentation.layout = layout;
+        self.pending = None;
+        self.last_shown = None;
+        self.write_status()?;
+        if self.help {
+            self.renderer.overlay(&self.presentation.layout, HELP)?;
+        }
+        Ok(())
+    }
+
+    /// Fetches the next frame at the current target, dropping queued frames
+    /// that were decoded before a resize.
+    fn poll_frame(&mut self) -> Result<(), Failure> {
+        loop {
+            match self.media.video(Duration::ZERO) {
+                Poll::Ready(frame) => {
+                    if frame.image.size() == self.presentation.layout.image_pixels {
+                        self.pending = Some(frame);
+                        return Ok(());
+                    }
+                }
+                Poll::Failed(error) => return Err(Failure::from(error)),
+                Poll::Empty => return Ok(()),
+            }
+        }
+    }
+
     /// Applies a seek to both decoders, the ring and the clock.
     fn seek(&mut self, target: Duration) {
         self.audio.discard();
@@ -781,7 +923,33 @@ impl<'a> Player<'a> {
         }
     }
 
+    fn open_help(&mut self) -> Result<(), Failure> {
+        self.help = true;
+        self.resume_after_help = !self.paused;
+        if !self.paused {
+            self.toggle_pause();
+        }
+        self.write_status()?;
+        Ok(self.renderer.overlay(&self.presentation.layout, HELP)?)
+    }
+
+    fn close_help(&mut self) -> Result<(), Failure> {
+        self.help = false;
+        self.renderer.overlay(&self.presentation.layout, &[])?;
+        if self.resume_after_help && self.paused {
+            self.toggle_pause();
+        }
+        self.pending = None;
+        self.last_shown = None;
+        self.write_status()?;
+        Ok(())
+    }
+
     fn write_status(&mut self) -> Result<(), Failure> {
+        let (protocol, compression) = match self.presentation.kind {
+            Kind::Kitty => ("kitty", self.cli.compress.label()),
+            Kind::HalfBlock => ("halfblock", "sgr"),
+        };
         let status = Status {
             label: self.presentation.label.clone(),
             elapsed: self.master.now(),
@@ -794,8 +962,9 @@ impl<'a> Player<'a> {
                 .fps()
                 .min(self.cli.fps),
             paused: self.paused,
-            protocol: "kitty",
-            compression: self.cli.compress.label(),
+            muted: self.muted,
+            protocol,
+            compression,
             size: self.presentation.layout.image_pixels,
         };
         Ok(self.renderer.status(&self.presentation.layout, &status.line())?)
@@ -819,13 +988,31 @@ impl<'a> Player<'a> {
 
     /// Applies one key; returns `true` when the player must quit.
     fn perform(&mut self, action: Action) -> Result<bool, Failure> {
+        if self.help {
+            match action {
+                Action::Quit => return Ok(true),
+                Action::Help => self.close_help()?,
+                Action::ToggleMute => {
+                    self.toggle_mute();
+                    self.write_status()?;
+                }
+                // Everything else stays out of the way of the panel.
+                _ => {}
+            }
+            return Ok(false);
+        }
+
         match action {
             Action::Quit => return Ok(true),
             Action::TogglePause => {
                 self.toggle_pause();
                 self.write_status()?;
             }
-            Action::ToggleMute => self.toggle_mute(),
+            Action::ToggleMute => {
+                self.toggle_mute();
+                self.write_status()?;
+            }
+            Action::Help => self.open_help()?,
             Action::Seek(seconds) => {
                 let position = self.master.now();
                 let step = Duration::from_secs(seconds.unsigned_abs());
@@ -848,6 +1035,7 @@ enum Action {
     Quit,
     TogglePause,
     ToggleMute,
+    Help,
     Seek(i64),
 }
 
@@ -859,6 +1047,7 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
             Key::Char('q') | Key::Escape | Key::CtrlC => return Action::Quit,
             Key::Char(' ') => result = Action::TogglePause,
             Key::Char('m') => result = Action::ToggleMute,
+            Key::Char('?') => result = Action::Help,
             Key::Left => result = Action::Seek(-SEEK_STEP),
             Key::Right => result = Action::Seek(SEEK_STEP),
             _ => {}
@@ -1024,6 +1213,33 @@ mod tests {
         let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--start", "1:30", "--loop"]).expect("a file cli");
         assert_eq!(cli.start, Some(Duration::from_secs(90)));
         assert!(cli.r#loop);
+        assert_eq!(cli.protocol, ProtocolArg::Auto);
+    }
+
+    #[test]
+    fn the_protocol_can_be_forced() {
+        let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "halfblock"]).expect("a forced protocol");
+        assert_eq!(cli.protocol, ProtocolArg::HalfBlock);
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "kitty"]).is_ok());
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "none"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--probe", "--protocol", "auto"]).is_err());
+    }
+
+    #[test]
+    fn a_forced_kitty_needs_a_confirmed_terminal() {
+        assert_eq!(
+            choose_protocol(ProtocolArg::Auto, Protocol::None).expect("a fallback"),
+            Kind::HalfBlock
+        );
+        assert_eq!(
+            choose_protocol(ProtocolArg::Auto, Protocol::Kitty).expect("a confirmed terminal"),
+            Kind::Kitty
+        );
+        assert_eq!(
+            choose_protocol(ProtocolArg::HalfBlock, Protocol::Kitty).expect("a forced fallback"),
+            Kind::HalfBlock
+        );
+        assert!(choose_protocol(ProtocolArg::Kitty, Protocol::None).is_err());
     }
 
     #[test]
@@ -1097,6 +1313,7 @@ mod tests {
         assert_eq!(action(&mut parser, b"q"), Action::Quit);
         assert_eq!(action(&mut parser, b" "), Action::TogglePause);
         assert_eq!(action(&mut parser, b"m"), Action::ToggleMute);
+        assert_eq!(action(&mut parser, b"?"), Action::Help);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
     }

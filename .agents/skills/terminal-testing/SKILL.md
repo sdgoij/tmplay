@@ -19,9 +19,11 @@ test thread                         child: tmplay
       read bytes
       classify input events and replies
       answer CSI 14 t / 16 t / 18 t
-      answer the kitty query with ESC_Gi=31;OK ESC\
+      answer the kitty query with ESC_Gi=31;OK ESC\     (spawn)
+      or answer only the sizes and CSI c                      (spawn_plain)
       answer CSI c with CSI ?62;c
       capture every APC
+      optionally resize the pty
     send "q"
     wait with a timeout
     assert the captured stream and the child's exit status
@@ -39,7 +41,10 @@ partial APC across reads.
    (for example 80×24 cells, 10×20 px).
 3. Answer the probe in the order tmplay sends it. Record the raw bytes before
    parsing; a failing case should print them.
-4. Drive one behaviour: first frame, pause, seek, resize, quit, decoder missing.
+4. Drive one behaviour: first frame, pause, seek, resize, help, quit, decoder
+   missing. `FakeTerminal::spawn_plain` answers the size queries but not the
+   graphics ones, which is the half-block case; `FakeTerminal::resize` updates
+   the pty's `TIOCGWINSZ` for the resize case.
 5. Assert the sequence and the exit code. For a frame, parse the APC and check
    `a`, `f`, `s`, `v`, `c`, `r`, `i`, and the payload length; do not assert the
    whole payload.
@@ -66,7 +71,8 @@ partial APC across reads.
   and `CSI 6n` on startup; answer the cursor report (`CSI 1;1R`) or it stalls
   the child's first output. It also consumes APC probes and does not implement
   the kitty graphics protocol, so the probe answers `none` and the PTY probe
-  case is `#[ignore]`d on Windows. Test the half-block path there instead.
+  case is `#[ignore]`d on Windows. The half-block path is the Unix case driven
+  by `FakeTerminal::spawn_plain`, which is ConPTY-shaped.
 - **A Unix pty is a direct byte pipe.** The probe test's fake terminal can
   answer APCs and `CSI` replies in the order the child writes them.
 - **Assert on the child's byte stream**, not on a screen model. The fake
@@ -87,6 +93,7 @@ partial APC across reads.
 just test-crate terminal
 just test-crate terminal --test pty_probe -- --nocapture
 just test-crate tmplay --test pty_demo -- --nocapture
+just test-crate tmplay --test pty_file -- --nocapture
 just test-long
 ```
 

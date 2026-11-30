@@ -23,15 +23,16 @@ depend on:
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures |
 | `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute |
-| `crates/player` | implemented | Layout, kitty renderer, status row, pacing, monotonic clock, animated demo pattern |
-| `crates/tmplay` | implemented | The binary: file playback with audio, `--demo`, `--probe`, CLI and exit codes |
+| `crates/player` | implemented | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern |
+| `crates/tmplay` | implemented | The binary: file playback with audio, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
 `tmplay file.mp4` plays video and audio. When the file has an audio stream the
 device's playhead is the master clock; a missing device degrades to the
-monotonic clock with one warning and no failure. The milestones are in
-[`docs/plan.md`](docs/plan.md). A crate is created when its first real content
-exists, not when the plan names it; see
+monotonic clock with one warning and no failure. A kitty terminal gets the
+protocol; anything else gets the truecolor half-block renderer. The milestones
+are in [`docs/plan.md`](docs/plan.md). A crate is created when its first real
+content exists, not when the plan names it; see
 [ADR 001](docs/adr/0001-workspace-layering.md).
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
@@ -43,9 +44,10 @@ just demo    # animated colour bars, scan line and progress bar
 just play crates/media/fixtures/av/av.mp4
 ```
 
-During playback, `q` or Escape quits, Space pauses, `m` mutes, and the left
-and right arrows seek by five seconds. `--start`, `--loop`, `--fps`, `--mute`
-and `--scale` are `tmplay --help` options.
+During playback, `q` or Escape quits, Space pauses, `m` mutes, the left and
+right arrows seek by five seconds, and `?` shows the key help. `--start`,
+`--loop`, `--fps`, `--mute`, `--scale` and `--protocol auto|kitty|halfblock`
+are `tmplay --help` options.
 
 The probe prints the detected protocol, the confirmed features, the cell and
 pixel sizes, which query supplied them, and the linked FFmpeg versions. Run it
@@ -59,8 +61,8 @@ fallback is the portable path.
 The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,
 Warp, wayst, iTerm2, xterm.js, and a patched `st`. Inside tmux it needs
 `allow-passthrough on` (tmux 3.3+). Windows Terminal, Alacritty and GNOME
-Terminal do not implement it; those get the half-block fallback, which needs
-only truecolor SGR.
+Terminal do not implement it; `--protocol auto` draws there with truecolor half
+blocks, and `--protocol halfblock` forces that renderer anywhere.
 
 Capability detection is a query, not a terminal-name guess: the player sends
 the specification's `a=q` query, feature queries, `CSI 14 t`/`CSI 16 t`/

@@ -171,6 +171,16 @@ impl Media {
         });
     }
 
+    /// Changes the decoder's target rectangle without moving the demuxer.
+    ///
+    /// A resize is a new picture size, not a new position: audio keeps
+    /// playing, and the frames already queued at the old size are dropped by
+    /// the player's size check. The scaler is rebuilt for the new rectangle on
+    /// the next decoded frame.
+    pub fn set_target(&mut self, target: Size) {
+        let _ = self.commands.send(Command::Target(target));
+    }
+
     /// Polls the video queue, waiting at most `timeout` for an item.
     pub fn video(&self, timeout: Duration) -> Poll<VideoFrame> {
         if timeout.is_zero() {
@@ -292,6 +302,7 @@ impl ReadError {
 
 enum Command {
     Start { target: Size, with_audio: bool },
+    Target(Size),
     Seek { generation: u64, position_nanos: u64 },
     Stop,
 }
@@ -417,6 +428,8 @@ fn drive(
                 // it only needs the demuxer and the decoders.
                 apply_seek(&mut state, &mut filters, generation, position_nanos)?;
             }
+            // A target before the start is superseded by `Start`'s target.
+            Ok(Command::Target(_)) => {}
         }
     };
     filters.video.set_target(target);
@@ -513,6 +526,9 @@ fn drive(
                 }
                 Ok(Command::Stop) | Err(_) => return Ok(()),
                 Ok(Command::Start { .. }) => {}
+                // A resize at the end has no picture to redraw, but the next
+                // loop's frames must use the new target.
+                Ok(Command::Target(target)) => filters.video.set_target(target),
             }
         }
     }
@@ -559,6 +575,10 @@ fn apply_pending(
 fn handle(state: &mut State, filters: &mut Filters, queue: &mut Queues, command: Command) -> Result<Step, MediaError> {
     match command {
         Command::Stop => Ok(Step::Stop),
+        Command::Target(target) => {
+            filters.video.set_target(target);
+            Ok(Step::Continue)
+        }
         Command::Seek {
             generation,
             position_nanos,

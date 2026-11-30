@@ -114,3 +114,8 @@ Negative:
   loop into `player` would add two edges for no new test surface; it is
   deferred until a second front end (a future GUI or a library user) needs the
   loop without the CLI.
+- 2026-11-30: M5 added the half-block renderer and the help panel inside
+  `player`, and `--protocol`/resize wiring inside `tmplay`. No crate edge
+  changed: the half-block renderer writes ANSI text through the same
+  `terminal`-independent writer, and the resize uses `media`'s existing
+  `set_target` command. `player` still sees no media or audio type.

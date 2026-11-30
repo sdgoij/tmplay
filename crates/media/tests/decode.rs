@@ -101,6 +101,26 @@ fn the_decoded_picture_has_content() {
 }
 
 #[test]
+fn a_new_target_changes_the_next_frames() {
+    let mut media = open("testsrc/testsrc.mp4", Size::new(80, 45));
+    let first = next(&media, 0);
+    assert_eq!(first.image.size(), Size::new(80, 45));
+
+    media.set_target(Size::new(40, 22));
+
+    // Frames already queued at the old size may arrive first; the decoder
+    // rebuilds the scaler for the next one.
+    let mut changed = false;
+    for index in 0..10 {
+        if next(&media, index).image.size() == Size::new(40, 22) {
+            changed = true;
+            break;
+        }
+    }
+    assert!(changed, "no frame arrived at the new target");
+}
+
+#[test]
 fn a_seek_starts_at_or_after_the_target() {
     let mut media = open("testsrc/testsrc.mp4", Size::new(80, 45));
     let _ = next(&media, 0);

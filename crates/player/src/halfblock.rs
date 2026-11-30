@@ -1,0 +1,265 @@
+//! The half-block fallback renderer.
+//!
+//! A terminal without the kitty graphics protocol can still show a picture: one
+//! cell holds two vertical pixels, the upper one as the foreground of `▀` and
+//! the lower one as its background. The layout therefore asks the decoder for
+//! `columns` by `2 * rows` pixels, one square pixel per half cell, and the
+//! renderer emits truecolor SGR only when a colour changes.
+
+use std::fmt::Write as _;
+use std::io::{self, Write};
+
+use frame::{Frame as PixelFrame, Grid, PixelFormat, Size};
+use terminal::TerminalSize;
+
+use crate::layout::{Layout, LayoutOptions};
+use crate::renderer::{Surface, write_overlay, write_status};
+
+/// Half a character cell is one pixel, so the decoder's rectangle has the
+/// terminal's cell aspect without any extra scaling.
+const HALF_CELL: frame::CellMetrics = frame::CellMetrics::new(1, 2);
+
+/// The layout the half-block renderer needs.
+///
+/// It is the ordinary layout computed against a virtual 1x2 cell, with the
+/// pixel rectangle then fixed to exactly two pixels per image cell: the
+/// renderer cannot rescale what the decoder produced.
+pub fn layout(terminal: TerminalSize, source: Size, options: LayoutOptions) -> Option<Layout> {
+    let mut layout = Layout::compute(terminal, HALF_CELL, source, options)?;
+    layout.image_pixels = Size::new(layout.image_cells.columns, layout.image_cells.rows.saturating_mul(2));
+    Some(layout)
+}
+
+pub struct HalfBlockRenderer<W: Write> {
+    writer: W,
+    /// The cells the last picture covered, so `clear` erases exactly those.
+    shown: Option<(Grid, Grid)>,
+}
+
+impl<W: Write> HalfBlockRenderer<W> {
+    pub fn new(writer: W) -> Self {
+        Self { writer, shown: None }
+    }
+}
+
+impl<W: Write> Surface for HalfBlockRenderer<W> {
+    fn render(&mut self, frame: &PixelFrame, layout: &Layout) -> io::Result<()> {
+        if frame.format() != PixelFormat::Rgb24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the half-block renderer needs an RGB24 frame",
+            ));
+        }
+
+        let cells = layout.image_cells;
+        let expected = Size::new(cells.columns, cells.rows.saturating_mul(2));
+        if frame.size() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "frame is {}x{}, the half-block layout expects {}x{}",
+                    frame.size().width,
+                    frame.size().height,
+                    expected.width,
+                    expected.height
+                ),
+            ));
+        }
+
+        let (row, column) = layout.cursor();
+        let mut out = String::from("\x1b[0m");
+        let mut foreground: Option<[u8; 3]> = None;
+        let mut background: Option<[u8; 3]> = None;
+
+        for line in 0..cells.rows {
+            let _ = write!(out, "\x1b[{};{}H", row + line, column);
+            for x in 0..cells.columns {
+                let top = pixel(frame, x, line * 2)?;
+                let bottom = pixel(frame, x, line * 2 + 1)?;
+
+                if foreground != Some(top) {
+                    let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
+                    foreground = Some(top);
+                }
+                if background != Some(bottom) {
+                    let _ = write!(out, "\x1b[48;2;{};{};{}m", bottom[0], bottom[1], bottom[2]);
+                    background = Some(bottom);
+                }
+                out.push('▀');
+            }
+        }
+        out.push_str("\x1b[0m");
+
+        self.writer.write_all(out.as_bytes())?;
+        self.writer.flush()?;
+        self.shown = Some((layout.origin, cells));
+        Ok(())
+    }
+
+    fn status(&mut self, layout: &Layout, text: &str) -> io::Result<()> {
+        write_status(&mut self.writer, layout, text)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        let Some((origin, cells)) = self.shown.take() else {
+            return Ok(());
+        };
+
+        let mut out = String::from("\x1b[0m");
+        for line in 0..cells.rows {
+            let _ = write!(out, "\x1b[{};{}H", origin.rows + 1 + line, origin.columns + 1);
+            for _ in 0..cells.columns {
+                out.push(' ');
+            }
+        }
+        out.push_str("\x1b[0m");
+
+        self.writer.write_all(out.as_bytes())?;
+        self.writer.flush()
+    }
+
+    fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        self.shown = None;
+        write_overlay(&mut self.writer, layout, lines)
+    }
+}
+
+fn pixel(frame: &PixelFrame, x: u32, y: u32) -> io::Result<[u8; 3]> {
+    frame
+        .pixel(x, y)
+        .map(|rgba| [rgba[0], rgba[1], rgba[2]])
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the frame has no pixel at {x},{y}"),
+            )
+        })
+}
+
+impl<W: Write> Drop for HalfBlockRenderer<W> {
+    fn drop(&mut self) {
+        // A panic path has no other chance to erase the picture.
+        let _ = Surface::clear(self);
+    }
+}
+
+#[cfg(test)]
+// A test may `expect` with a message; production code may not.
+#[allow(clippy::expect_used)]
+mod tests {
+    use terminal::TerminalSize;
+
+    use super::*;
+    use crate::layout::Scale;
+
+    fn example() -> Layout {
+        layout(
+            TerminalSize::cells(2, 2),
+            Size::new(16, 9),
+            LayoutOptions::new(false, Scale::Stretch),
+        )
+        .expect("a half-block layout")
+    }
+
+    fn frame() -> PixelFrame {
+        // 2x4: two cells stacked, one column each.
+        let data = vec![
+            255, 0, 0, 0, 0, 255, // row 0: the top halves of line 0
+            0, 255, 0, 255, 255, 0, // row 1: the bottom halves
+            10, 20, 30, 40, 50, 60, // row 2: the top halves of line 1
+            70, 80, 90, 100, 110, 120, // row 3: the bottom halves
+        ];
+        PixelFrame::new(Size::new(2, 4), PixelFormat::Rgb24, data).expect("a frame")
+    }
+
+    #[test]
+    fn the_layout_asks_for_two_pixels_per_cell() {
+        let layout = example();
+        assert_eq!(layout.image_cells, Grid::new(2, 2));
+        assert_eq!(layout.image_pixels, Size::new(2, 4));
+        assert_eq!(layout.origin, Grid::new(0, 0));
+    }
+
+    #[test]
+    fn a_frame_is_drawn_as_two_half_blocks_per_cell() {
+        let layout = example();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            renderer.render(&frame(), &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        // Foreground is the upper pixel, background the lower one.
+        assert!(text.contains("\x1b[38;2;255;0;0m\x1b[48;2;0;255;0m▀"));
+        assert!(text.contains("\x1b[38;2;0;0;255m\x1b[48;2;255;255;0m▀"));
+        assert!(text.contains("\x1b[38;2;10;20;30m\x1b[48;2;70;80;90m▀"));
+        assert_eq!(text.matches('▀').count(), 4);
+        assert!(text.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn a_frame_of_the_wrong_size_is_refused() {
+        let layout = example();
+        let mut renderer = HalfBlockRenderer::new(Vec::new());
+        let wrong = PixelFrame::filled(Size::new(2, 2), PixelFormat::Rgb24, [0, 0, 0, 255]).expect("a frame");
+        let error = renderer.render(&wrong, &layout).expect_err("a size error");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn clearing_blanks_only_the_drawn_cells() {
+        let layout = example();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            renderer.render(&frame(), &layout).expect("a frame");
+            renderer.clear().expect("a clear");
+        }
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.ends_with("\x1b[0m"));
+        assert_eq!(text.matches(' ').count(), 4);
+    }
+
+    #[test]
+    fn an_overlay_erases_the_video_area_and_names_the_keys() {
+        let layout = layout(
+            TerminalSize::cells(80, 24),
+            Size::new(1920, 1080),
+            LayoutOptions::new(true, Scale::Fit),
+        )
+        .expect("a layout");
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            renderer
+                .overlay(&layout, &["tmplay", "space pause"])
+                .expect("an overlay");
+        }
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("tmplay"));
+        assert!(text.contains("space pause"));
+        assert!(text.contains("\x1b[2K"));
+    }
+
+    #[test]
+    fn the_half_block_layout_is_fitted_like_the_kitty_one() {
+        let layout = layout(
+            TerminalSize::cells(80, 24),
+            Size::new(1920, 1080),
+            LayoutOptions::new(true, Scale::Fit),
+        )
+        .expect("a layout");
+        assert_eq!(layout.image_cells, Grid::new(80, 23));
+        assert_eq!(layout.image_pixels, Size::new(80, 46));
+        assert_eq!(layout.status_row, Some(23));
+    }
+
+    #[test]
+    fn a_zero_terminal_cannot_have_a_layout() {
+        assert_eq!(
+            layout(TerminalSize::cells(0, 0), Size::new(16, 9), LayoutOptions::default()),
+            None
+        );
+    }
+}

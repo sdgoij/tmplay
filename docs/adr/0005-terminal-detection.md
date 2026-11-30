@@ -82,3 +82,14 @@ Negative:
 | Assume kitty and fail otherwise | A user in Windows Terminal gets escape noise instead of video |
 | Always use half-block | Discards the protocol the project exists to use |
 | Probe only once and cache globally | A terminal can change between tabs and multiplexers; the cost is small |
+
+## Amendment log
+
+- 2026-11-30: M5 implemented the half-block renderer and
+  `--protocol auto|kitty|halfblock`. `auto` chooses kitty only when the probe
+  confirmed it, otherwise half blocks; `kitty` is exit 3 when it was not
+  confirmed (never a silent downgrade); `halfblock` forces the fallback
+  anywhere. The fallback's target is `columns × (rows * 2)` pixels, decoded
+  directly by `swscale`, so there is no second rescale in the client. The PTY
+  suite drives the decision with `FakeTerminal::spawn_plain`, which answers the
+  size queries and DA1 but no graphics query — the ConPTY-shaped case on Unix.

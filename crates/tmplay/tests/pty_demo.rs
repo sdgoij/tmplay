@@ -53,6 +53,36 @@ fn the_demo_places_a_frame_and_deletes_it() {
     ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
 )]
 #[test]
+fn the_demo_can_draw_half_blocks_without_kitty() {
+    let mut terminal = FakeTerminal::spawn_plain(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &["--demo", "--frames", "2", "--protocol", "halfblock"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    let half = "▀";
+    assert!(
+        terminal.pump_until(half.as_bytes(), Duration::from_secs(3)),
+        "the demo never drew a half block: {}",
+        terminal.captured_text()
+    );
+
+    let status = terminal.wait(Duration::from_secs(3)).expect("the demo child");
+    let output = terminal.captured_text();
+    assert!(status.success(), "demo failed: {output}");
+    assert!(!output.contains("a=T"), "a kitty transmission was sent");
+    assert!(output.contains("halfblock"), "no half-block label: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
 fn q_quits_and_deletes_the_image() {
     let mut terminal =
         FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &["--demo"], 80, 24, (10, 20)).expect("the fake terminal");

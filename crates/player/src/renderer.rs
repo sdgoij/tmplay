@@ -5,12 +5,26 @@
 //! resize) may have moved it; `C=1` then keeps the cursor anchored while the
 //! image is placed.
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use frame::{Frame as PixelFrame, PixelFormat};
 use kitty::{Compression, Encoder, Format, Frame, ImageId, Placement, PlacementId, Quiet};
 
 use crate::layout::Layout;
+
+/// What the playback loop asks a renderer to do.
+pub trait Surface {
+    /// Places one RGB24 frame at the layout's geometry.
+    fn render(&mut self, frame: &PixelFrame, layout: &Layout) -> io::Result<()>;
+    /// Writes the status row, if the layout has one.
+    fn status(&mut self, layout: &Layout, text: &str) -> io::Result<()>;
+    /// Erases the picture. Safe to call when nothing is shown.
+    fn clear(&mut self) -> io::Result<()>;
+    /// Erases the video area and writes `lines` centred in it. An empty slice
+    /// just erases, which is how the help panel closes.
+    fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
+}
 
 pub struct KittyRenderer<W: Write> {
     writer: W,
@@ -80,13 +94,7 @@ impl<W: Write> KittyRenderer<W> {
 
     /// Writes the status row, truncated to the terminal width.
     pub fn status(&mut self, layout: &Layout, text: &str) -> io::Result<()> {
-        let Some((row, column)) = layout.status_cursor() else {
-            return Ok(());
-        };
-        write!(self.writer, "\x1b[{row};{column}H\x1b[2K")?;
-        let text = truncate(text, layout.terminal.columns);
-        self.writer.write_all(text.as_bytes())?;
-        self.writer.flush()
+        write_status(&mut self.writer, layout, text)
     }
 
     /// Deletes the image and frees its data. Safe to call more than once.
@@ -100,6 +108,56 @@ impl<W: Write> KittyRenderer<W> {
         self.shown = false;
         Ok(())
     }
+}
+
+impl<W: Write> Surface for KittyRenderer<W> {
+    fn render(&mut self, frame: &PixelFrame, layout: &Layout) -> io::Result<()> {
+        KittyRenderer::render(self, frame, layout)
+    }
+
+    fn status(&mut self, layout: &Layout, text: &str) -> io::Result<()> {
+        KittyRenderer::status(self, layout, text)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        KittyRenderer::clear(self)
+    }
+
+    fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        self.clear()?;
+        write_overlay(&mut self.writer, layout, lines)
+    }
+}
+
+/// Writes the status row, truncated to the terminal width.
+pub(crate) fn write_status<W: Write>(writer: &mut W, layout: &Layout, text: &str) -> io::Result<()> {
+    let Some((row, column)) = layout.status_cursor() else {
+        return Ok(());
+    };
+    write!(writer, "\x1b[{row};{column}H\x1b[2K")?;
+    let text = truncate(text, layout.terminal.columns);
+    writer.write_all(text.as_bytes())?;
+    writer.flush()
+}
+
+/// Erases the video area and writes `lines` centred in it.
+pub(crate) fn write_overlay<W: Write>(writer: &mut W, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+    let mut out = String::from("\x1b[0m");
+    for row in 1..=layout.video_area.rows {
+        let _ = write!(out, "\x1b[{row};1H\x1b[2K");
+    }
+
+    let width = layout.terminal.columns as usize;
+    let top = (layout.video_area.rows as usize).saturating_sub(lines.len()) / 2;
+    for (index, line) in lines.iter().enumerate() {
+        let text = truncate(line, layout.terminal.columns);
+        let column = 1 + width.saturating_sub(text.chars().count()) / 2;
+        let _ = write!(out, "\x1b[{};{}H{text}", top + index + 1, column);
+    }
+    out.push_str("\x1b[0m");
+
+    writer.write_all(out.as_bytes())?;
+    writer.flush()
 }
 
 impl<W: Write> Drop for KittyRenderer<W> {

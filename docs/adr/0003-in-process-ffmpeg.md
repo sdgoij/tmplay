@@ -159,3 +159,9 @@ Negative:
   checkout opened in WSL would read it and point the Linux build at the MSVC
   tree. Bare `cargo` therefore uses `just ffmpeg` to print the directory and
   exports `FFMPEG_DIR` itself.
+- 2026-11-30: M5 added `Media::set_target(Size)`. A resize sends the new
+  rectangle to the decode thread, which rebuilds the scaler and leaves the
+  demuxer, both decoders and the audio track alone. The player drops queued
+  frames whose size is not the layout's target, so the picture switches within
+  the queue depth. A resize is deliberately not implemented as a seek: a seek
+  would flush audio and force a clock rebase the resize does not need.
