@@ -33,15 +33,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     let raw = RawMode::enable()?;
     let reader = InputReader::spawn()?;
     let mut stdout = io::stdout();
+    let tmux = std::env::var_os("TMUX").is_some();
 
     let result = probe(
         &mut stdout,
         |timeout| reader.recv_timeout(timeout),
         fallback,
         MAX_PROBE_TIMEOUT,
+        tmux,
     )?;
 
     drop(raw);
     print!("{}", result.summary());
+    if tmux {
+        println!("tmux: yes; the graphics queries are wrapped for passthrough");
+    }
     Ok(())
 }

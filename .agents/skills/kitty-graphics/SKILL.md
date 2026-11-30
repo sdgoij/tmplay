@@ -28,6 +28,16 @@ write a byte, or wait, it belongs to `terminal`, not here.
    arbitrary frames and asserts the chunk limits.
 6. Run `just test-crate kitty` and then `just gate`.
 
+## tmux passthrough
+
+Inside a tmux pane (`$TMUX` set) an APC must be wrapped in tmux's DCS, or tmux
+consumes it: `ESC P tmux;` + the APC with every `ESC` doubled + `ESC \`.
+`kitty::passthrough` is that byte transform; it wraps one APC or a batch and
+never parses the run. The terminal crate wraps its graphics queries; the
+player's renderer wraps each transmitted/delete run. tmux 3.3+ with
+`set -g allow-passthrough on` is required. The reply decides whether kitty is
+usable (ADR 007); do not add a `tmux -V` subprocess.
+
 ## The invariants
 
 - Payload chunks are at most 4096 base64 bytes and a multiple of 4 except the

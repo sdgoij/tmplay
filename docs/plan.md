@@ -202,6 +202,13 @@ When `$TMUX` is set, each APC is wrapped for tmux's passthrough:
 The wrapper is a byte transform with a unit test; it never parses the APC. A
 tmux older than 3.3 gets the half-block fallback with a named warning.
 
+Implemented in M6 (ADR 007): `kitty::passthrough` doubles the ESCs and wraps
+the run; the probe wraps its graphics queries so the outer terminal can answer;
+the renderer wraps every transmitted and delete run. A confirmed kitty reply
+wraps and plays; a missing reply falls back with one warning, and
+`--protocol kitty` still exits 3. The PTY suite sets `$TMUX` in the fake and
+asserts the APCs are inside a DCS.
+
 ## Media pipeline
 
 Decoding is in-process through `ffmpeg-next`, the safe wrapper over

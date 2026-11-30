@@ -285,3 +285,38 @@ proptest! {
         prop_assert_eq!(decoded, data);
     }
 }
+
+// tmux's passthrough is a byte transform, not part of the graphics grammar:
+// <https://github.com/tmux/tmux/wiki/FAQ> (DCS `ESC P tmux;` ... `ESC \`, ESCs
+// doubled). The expectation is written out byte for byte.
+#[test]
+fn tmux_passthrough_doubles_every_escape_and_wraps_the_run_in_a_dcs() {
+    let apc = b"\x1b_Ga=T,i=1;AAAA\x1b\\";
+    let wrapped = kitty::passthrough(apc);
+
+    assert_eq!(wrapped, b"\x1bPtmux;\x1b\x1b_Ga=T,i=1;AAAA\x1b\x1b\\\x1b\\".to_vec());
+}
+
+#[test]
+fn a_passthrough_never_leaves_an_escaped_terminator() {
+    // Every ESC inside the payload is doubled, so the only ESC + `\` is the
+    // DCS terminator at the very end.
+    let wrapped = kitty::passthrough(b"\x1b_Gx\x1b\x1b\\x1b\\");
+    assert!(wrapped.starts_with(b"\x1bPtmux;"));
+    assert!(wrapped.ends_with(b"\x1b\\"));
+    let body = &wrapped[b"\x1bPtmux;".len()..wrapped.len() - 2];
+    let mut index = 0;
+    while index < body.len() {
+        if body[index] == 0x1b {
+            assert_eq!(body.get(index + 1), Some(&0x1b), "an ESC in the body was not doubled");
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+}
+
+#[test]
+fn an_empty_passthrough_is_an_empty_dcs() {
+    assert_eq!(kitty::passthrough(b""), b"\x1bPtmux;\x1b\\".to_vec());
+}

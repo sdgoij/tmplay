@@ -255,16 +255,21 @@ fn run_probe() -> Result<(), Failure> {
     let fallback = terminal_size()?;
     let raw = RawMode::enable()?;
     let reader = InputReader::spawn()?;
+    let tmux = in_tmux();
     let result = probe(
         &mut io::stdout(),
         |timeout| reader.recv_timeout(timeout),
         fallback,
         MAX_PROBE_TIMEOUT,
+        tmux,
     )?;
     drop(raw);
 
     print!("{}", result.summary());
     println!("ffmpeg: {}", media::version());
+    if tmux {
+        println!("tmux: yes; the graphics queries are wrapped for passthrough");
+    }
     io::stdout().flush()?;
     Ok(())
 }
@@ -272,6 +277,7 @@ fn run_probe() -> Result<(), Failure> {
 fn run_demo(cli: &Cli) -> Result<(), Failure> {
     require_terminal()?;
     let fallback = terminal_size()?;
+    let tmux = in_tmux();
 
     let raw = RawMode::enable()?;
     let reader = InputReader::spawn()?;
@@ -280,10 +286,12 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
         |timeout| reader.recv_timeout(timeout),
         fallback,
         MAX_PROBE_TIMEOUT,
+        tmux,
     )?;
     drop(raw);
 
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
+    tmux_note(tmux, cli.protocol, kind);
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -305,7 +313,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let mut renderer = open_surface(kind, cli.compress)?;
+    let mut renderer = open_surface(kind, cli.compress, tmux)?;
     let (protocol, compression) = match kind {
         Kind::Kitty => ("kitty", cli.compress.label()),
         Kind::HalfBlock => ("halfblock", "sgr"),
@@ -380,6 +388,7 @@ const SEEK_STEP: i64 = 5;
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     require_terminal()?;
     let fallback = terminal_size()?;
+    let tmux = in_tmux();
 
     // Opening the file and building the decoders happens before raw mode, so
     // a missing file (5) or a missing codec (4) is reported on a clean screen.
@@ -394,10 +403,12 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         |timeout| reader.recv_timeout(timeout),
         fallback,
         MAX_PROBE_TIMEOUT,
+        tmux,
     )?;
     drop(raw);
 
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
+    tmux_note(tmux, cli.protocol, kind);
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -454,7 +465,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         })?;
         install_panic_hook();
 
-        let mut renderer = open_surface(kind, cli.compress)?;
+        let mut renderer = open_surface(kind, cli.compress, tmux)?;
         let mut player = Player::new(
             cli,
             &mut media,
@@ -525,11 +536,25 @@ fn compute_layout(
     }
 }
 
-fn open_surface(kind: Kind, compression: CompressionArg) -> Result<Box<dyn Surface>, Failure> {
+fn open_surface(kind: Kind, compression: CompressionArg, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
     Ok(match kind {
-        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression.compression())?),
+        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression.compression(), tmux)?),
         Kind::HalfBlock => Box::new(HalfBlockRenderer::new(io::stdout())),
     })
+}
+
+/// Whether this process is a pane inside tmux.
+fn in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some()
+}
+
+/// Names the tmux requirement when an automatic choice had to fall back.
+fn tmux_note(tmux: bool, requested: ProtocolArg, kind: Kind) {
+    if tmux && requested == ProtocolArg::Auto && kind == Kind::HalfBlock {
+        eprintln!(
+            "tmplay: inside tmux the kitty protocol was not confirmed; tmux 3.3+ with `set -g allow-passthrough on` is required. Using half blocks."
+        );
+    }
 }
 
 /// The help panel, centred by the renderer's overlay.

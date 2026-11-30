@@ -23,9 +23,12 @@ pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// The device-attributes request is last on purpose. Its reply is the full
 /// stop: if the graphics reply never arrives, a device-attributes reply is what
 /// distinguishes "no protocol" from "still waiting".
-pub fn probe_sequence() -> Result<Vec<u8>, EncodeError> {
+///
+/// When `tmux` is true the graphics queries are wrapped for tmux's passthrough;
+/// the size queries and `CSI c` go through tmux normally (ADR 007).
+pub fn probe_sequence(tmux: bool) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(Encoder::support_query());
+    push_apc(&mut out, Encoder::support_query(), tmux);
 
     for (id, action, keys) in [
         (FEATURE_TRANSMIT_ID, 'T', "U=1,C=1"),
@@ -33,11 +36,20 @@ pub fn probe_sequence() -> Result<Vec<u8>, EncodeError> {
         (FEATURE_CONTROL_ID, 'a', ""),
         (FEATURE_COMPOSE_ID, 'c', ""),
     ] {
-        out.extend(Encoder::feature_query(ImageId::new(id)?, action, keys));
+        push_apc(&mut out, &Encoder::feature_query(ImageId::new(id)?, action, keys), tmux);
     }
 
     out.extend_from_slice(b"\x1b[14t\x1b[16t\x1b[18t\x1b[c");
     Ok(out)
+}
+
+/// Appends one APC, wrapped when the caller is inside tmux.
+fn push_apc(out: &mut Vec<u8>, apc: &[u8], tmux: bool) {
+    if tmux {
+        out.extend_from_slice(&kitty::passthrough(apc));
+    } else {
+        out.extend_from_slice(apc);
+    }
 }
 
 /// A completed probe.
@@ -140,12 +152,13 @@ pub fn probe<W, R>(
     mut read: R,
     fallback: TerminalSize,
     timeout: Duration,
+    tmux: bool,
 ) -> Result<ProbeResult, ProbeError>
 where
     W: Write,
     R: FnMut(Duration) -> Option<Vec<u8>>,
 {
-    writer.write_all(&probe_sequence()?)?;
+    writer.write_all(&probe_sequence(tmux)?)?;
     writer.flush()?;
 
     let start = Instant::now();
@@ -190,7 +203,7 @@ mod tests {
     use crate::capabilities::{Features, Protocol, SizeSource};
 
     fn sequence_text() -> String {
-        String::from_utf8(probe_sequence().expect("a probe sequence")).expect("ASCII")
+        String::from_utf8(probe_sequence(false).expect("a probe sequence")).expect("ASCII")
     }
 
     #[test]
@@ -203,6 +216,16 @@ mod tests {
         assert!(sequence.contains("\x1b_Ga=q,i=34,e=a\x1b\\"));
         assert!(sequence.contains("\x1b_Ga=q,i=35,e=c\x1b\\"));
         assert!(sequence.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
+    }
+
+    #[test]
+    fn a_tmux_probe_wraps_the_graphics_queries_but_not_the_size_queries() {
+        let text = String::from_utf8(probe_sequence(true).expect("a sequence")).expect("ASCII");
+
+        assert!(text.starts_with("\x1bPtmux;\x1b\x1b_Gi=31,"));
+        assert!(text.contains("\x1bPtmux;\x1b\x1b_Ga=q,i=32,"));
+        assert!(text.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
+        assert_eq!(text.matches("\x1bPtmux;").count(), 5);
     }
 
     #[test]
@@ -222,10 +245,11 @@ mod tests {
             |_| queue.pop_front(),
             TerminalSize::cells(80, 24),
             Duration::from_millis(10),
+            false,
         )
         .expect("a probe");
 
-        assert_eq!(writer, probe_sequence().expect("a sequence"));
+        assert_eq!(writer, probe_sequence(false).expect("a sequence"));
         assert_eq!(result.capabilities.protocol, Protocol::Kitty);
         assert_eq!(
             result.capabilities.features,
@@ -252,6 +276,7 @@ mod tests {
             |_| queue.pop_front(),
             TerminalSize::cells(80, 24),
             Duration::from_millis(10),
+            false,
         )
         .expect("a probe");
 
@@ -266,6 +291,7 @@ mod tests {
             |_| None,
             TerminalSize::cells(80, 24),
             Duration::from_millis(1),
+            false,
         )
         .expect("a probe");
 
@@ -301,6 +327,7 @@ mod tests {
             |_| queue.pop_front(),
             TerminalSize::cells(80, 24),
             Duration::from_millis(10),
+            false,
         )
         .expect("a probe");
 

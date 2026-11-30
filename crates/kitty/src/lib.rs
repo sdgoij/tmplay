@@ -513,6 +513,27 @@ fn chunk(control: &str, encoded: &str, quiet: Quiet) -> Vec<u8> {
     out
 }
 
+/// Wraps a byte run for tmux's `allow-passthrough` (tmux 3.3+).
+///
+/// The transform doubles every `ESC` and sends the result in a DCS:
+/// `ESC P tmux ; <doubled> ESC \`. It never parses the run, so it accepts one
+/// APC or a batch of them; a doubled `ESC` cannot end the DCS early.
+///
+/// tmux must have `set -g allow-passthrough on`; older versions consume the
+/// DCS and the caller sees no graphics reply (ADR 007).
+pub fn passthrough(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.extend_from_slice(b"\x1bPtmux;");
+    for &byte in bytes {
+        if byte == 0x1b {
+            out.push(0x1b);
+        }
+        out.push(byte);
+    }
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
 /// An encoder refuses input it cannot describe faithfully.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeError {

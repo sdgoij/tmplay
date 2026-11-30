@@ -50,7 +50,8 @@ right arrows seek by five seconds, and `?` shows the key help. `--start`,
 are `tmplay --help` options.
 
 The probe prints the detected protocol, the confirmed features, the cell and
-pixel sizes, which query supplied them, and the linked FFmpeg versions. Run it
+pixel sizes, which query supplied them, the linked FFmpeg versions, and whether
+tmux was detected. Run it
 directly in the terminal; a pipe is refused because there is no terminal to
 ask. On Windows, ConPTY is the child's terminal and consumes the APC probe, so a
 native kitty-capable terminal is needed for a positive result; the half-block
@@ -60,7 +61,9 @@ fallback is the portable path.
 
 The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,
 Warp, wayst, iTerm2, xterm.js, and a patched `st`. Inside tmux it needs
-`allow-passthrough on` (tmux 3.3+). Windows Terminal, Alacritty and GNOME
+`allow-passthrough on` (tmux 3.3+): the player wraps every graphics command for
+passthrough, and falls back to half blocks with a warning if the terminal's
+reply cannot get back through tmux. Windows Terminal, Alacritty and GNOME
 Terminal do not implement it; `--protocol auto` draws there with truecolor half
 blocks, and `--protocol halfblock` forces that renderer anywhere.
 

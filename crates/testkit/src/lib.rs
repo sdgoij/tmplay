@@ -34,7 +34,7 @@ impl FakeTerminal {
     /// Spawns `binary` under a `columns`x`rows` pty with the given cell size
     /// and answers its kitty probe.
     pub fn spawn(binary: impl AsRef<OsStr>, args: &[&str], columns: u16, rows: u16, cell: (u16, u16)) -> Result<Self> {
-        Self::with_graphics(binary, args, columns, rows, cell, true)
+        Self::with_graphics(binary, args, columns, rows, cell, true, false)
     }
 
     /// Spawns the same terminal but answers the size queries only, so the
@@ -46,7 +46,19 @@ impl FakeTerminal {
         rows: u16,
         cell: (u16, u16),
     ) -> Result<Self> {
-        Self::with_graphics(binary, args, columns, rows, cell, false)
+        Self::with_graphics(binary, args, columns, rows, cell, false, false)
+    }
+
+    /// Spawns a kitty terminal with `TMUX` set in the child, as a pane does;
+    /// the fake answers the wrapped query the way the outer terminal would.
+    pub fn spawn_tmux(
+        binary: impl AsRef<OsStr>,
+        args: &[&str],
+        columns: u16,
+        rows: u16,
+        cell: (u16, u16),
+    ) -> Result<Self> {
+        Self::with_graphics(binary, args, columns, rows, cell, true, true)
     }
 
     fn with_graphics(
@@ -56,6 +68,7 @@ impl FakeTerminal {
         rows: u16,
         cell: (u16, u16),
         answers_kitty: bool,
+        tmux: bool,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
         let PtyPair { slave, master } = pty_system
@@ -72,6 +85,9 @@ impl FakeTerminal {
             command.arg(*arg);
         }
         command.env("TERM", "xterm-kitty");
+        if tmux {
+            command.env("TMUX", "/tmp/tmux-1000/default,1,0");
+        }
 
         let mut child = slave.spawn_command(command).context("spawning the child")?;
         drop(slave);

@@ -139,6 +139,35 @@ fn a_resize_recomputes_the_placement() {
     ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
 )]
 #[test]
+fn a_tmux_pane_gets_every_apc_wrapped() {
+    let mut terminal = FakeTerminal::spawn_tmux(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
+        .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"a=T", Duration::from_secs(5)),
+        "the pane never placed a frame: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    // The probe's queries and every frame run are wrapped; the first APC must
+    // not precede the first passthrough.
+    let first_wrap = output.find("\x1bPtmux;").expect("a passthrough");
+    let first_apc = output.find("\x1b_G").expect("an APC");
+    assert!(first_wrap < first_apc, "an APC was sent outside a passthrough");
+    assert!(output.contains("\x1bPtmux;\x1b\x1b_G"));
+    assert!(output.contains("\x1bPtmux;\x1b\x1b_Ga=d"), "no wrapped delete");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit");
+}
+
+#[cfg_attr(
+    windows,
+    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
+)]
+#[test]
 fn the_help_panel_opens_and_closes() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
         .expect("the fake terminal");

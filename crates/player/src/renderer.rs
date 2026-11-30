@@ -32,11 +32,14 @@ pub struct KittyRenderer<W: Write> {
     image: ImageId,
     placement: PlacementId,
     compression: Compression,
+    tmux: bool,
     shown: bool,
 }
 
 impl<W: Write> KittyRenderer<W> {
-    pub fn new(writer: W, compression: Compression) -> Result<Self, kitty::EncodeError> {
+    /// `tmux` wraps every APC in tmux's passthrough (ADR 007); the cursor and
+    /// status writes are plain text and go through unchanged.
+    pub fn new(writer: W, compression: Compression, tmux: bool) -> Result<Self, kitty::EncodeError> {
         let mut encoder = Encoder::new();
         let image = encoder.allocate();
         let placement = PlacementId::new(1)?;
@@ -46,6 +49,7 @@ impl<W: Write> KittyRenderer<W> {
             image,
             placement,
             compression,
+            tmux,
             shown: false,
         })
     }
@@ -85,6 +89,7 @@ impl<W: Write> KittyRenderer<W> {
             .encoder
             .transmit_and_display(self.image, image, placement, self.compression, Quiet::SuppressAll)
             .map_err(io::Error::other)?;
+        let bytes = self.wrap(&bytes);
 
         self.writer.write_all(&bytes)?;
         self.writer.flush()?;
@@ -103,10 +108,20 @@ impl<W: Write> KittyRenderer<W> {
             return Ok(());
         }
         let bytes = self.encoder.delete(self.image, true, Quiet::SuppressAll);
+        let bytes = self.wrap(&bytes);
         self.writer.write_all(&bytes)?;
         self.writer.flush()?;
         self.shown = false;
         Ok(())
+    }
+
+    /// Wraps an APC run for tmux when the renderer was built inside one.
+    fn wrap(&self, bytes: &[u8]) -> Vec<u8> {
+        if self.tmux {
+            kitty::passthrough(bytes)
+        } else {
+            bytes.to_vec()
+        }
     }
 }
 
@@ -207,7 +222,7 @@ mod tests {
         let layout = layout();
         let mut writer = Vec::new();
         {
-            let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
             renderer.render(&frame(&layout), &layout).expect("a rendered frame");
         }
 
@@ -223,7 +238,7 @@ mod tests {
         let layout = layout();
         let mut writer = Vec::new();
         {
-            let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
             renderer.render(&frame(&layout), &layout).expect("a frame");
             renderer.render(&frame(&layout), &layout).expect("a frame");
         }
@@ -238,7 +253,7 @@ mod tests {
         let layout = layout();
         let mut writer = Vec::new();
         {
-            let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
             renderer.status(&layout, "hello").expect("a status");
         }
 
@@ -251,7 +266,7 @@ mod tests {
         let mut writer = Vec::new();
         let text = "x".repeat(100);
         {
-            let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
             renderer.status(&layout, &text).expect("a status");
         }
 
@@ -265,7 +280,7 @@ mod tests {
         let layout = layout();
         let mut writer = Vec::new();
         {
-            let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
             renderer.render(&frame(&layout), &layout).expect("a frame");
             renderer.clear().expect("a clear");
         }
@@ -274,10 +289,29 @@ mod tests {
     }
 
     #[test]
+    fn inside_tmux_every_apc_is_wrapped() {
+        let layout = layout();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, true).expect("a renderer");
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+            renderer.clear().expect("a clear");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        // The cursor move is plain text, not inside a passthrough.
+        assert!(text.starts_with("\x1b[1;1H\x1bPtmux;"));
+        // One wrapped run for the transmission, one for the delete. A run can
+        // contain several APCs, so this counts runs, not APCs.
+        assert_eq!(text.matches("\x1bPtmux;").count(), 2);
+        assert!(text.contains("\x1bPtmux;\x1b\x1b_Ga=d"));
+    }
+
+    #[test]
     fn a_frame_of_the_wrong_size_is_refused() {
         let layout = layout();
         let mut writer = Vec::new();
-        let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+        let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
         let wrong = PixelFrame::filled(Size::new(10, 10), PixelFormat::Rgb24, [0, 0, 0, 255]).expect("a frame");
 
         let error = renderer.render(&wrong, &layout).expect_err("a size error");
@@ -288,7 +322,7 @@ mod tests {
     fn a_frame_that_is_not_rgb24_is_refused() {
         let layout = layout();
         let mut writer = Vec::new();
-        let mut renderer = KittyRenderer::new(&mut writer, Compression::None).expect("a renderer");
+        let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
         let wrong = PixelFrame::filled(layout.image_pixels, PixelFormat::Rgba32, [0, 0, 0, 255]).expect("a frame");
 
         let error = renderer.render(&wrong, &layout).expect_err("a format error");

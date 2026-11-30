@@ -12,6 +12,7 @@ and what was rejected.
 | [004](0004-audio-master-clock.md) | Audio is the master clock; video follows |
 | [005](0005-terminal-detection.md) | Detect the graphics protocol by query; fall back in a fixed order |
 | [006](0006-kitty-encoding.md) | The encoder's protocol subset and per-frame strategy |
+| [007](0007-tmux-passthrough.md) | Wrap each APC in tmux's DCS passthrough; never guess a pane's terminal |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link
