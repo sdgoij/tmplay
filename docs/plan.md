@@ -522,8 +522,8 @@ Measured on a 4-core laptop, release build, 80×24 terminal at 10×20 px/cell
 
 The player prints `--stats` with frame counts, drops, bytes written and encode
 time. A benchmark is a wall-clock loop in an `#[ignore]`d test; the result is
-recorded in the commit body (and in `docs/perf.md` once there is more than one
-measurement), never asserted in the gate.
+recorded in the commit body and in [`docs/perf.md`](perf.md), never asserted in
+the gate.
 
 ## Milestones
 
@@ -657,6 +657,7 @@ crates/
   testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
   plan.md                  this file
+  perf.md                  measured encoder results
   adr/                     decisions that constrain future code
 .agents/skills/            proven procedures
 ```
