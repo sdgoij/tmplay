@@ -10,6 +10,10 @@ members = [
     "crates/audio",
     "crates/testkit",
 ]
+# `cargo run` and `cargo build` at the root mean the player, not the diagnostic
+# `probe` binary in `terminal`. Commands that must cover everything (clippy,
+# test, doc) pass `--workspace` explicitly, as the Justfile does.
+default-members = ["crates/tmplay"]
 
 [workspace.package]
 version = "0.1.0"

@@ -111,12 +111,16 @@ libraries load. On Linux and macOS nothing is injected and `pkg-config` finds
 the system packages.
 
 A bare `cargo` command does not go through that wrapper, so it needs the
-variable itself (or a per-machine `.cargo/config.toml`):
+variable itself (or a per-machine `.cargo/config.toml`). `default-members`
+makes the root's `cargo run` mean the player:
 
 ```powershell
 $env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the pinned tree
-cargo run -r -p tmplay -- video.mp4
+cargo run -r -- video.mp4
 ```
+
+If you point `FFMPEG_DIR` at the pinned tree instead, add its `bin` to `PATH`
+too; the Windows install's `bin` is usually already there.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
 the development packages; a self-contained `vendored` release build is a later
