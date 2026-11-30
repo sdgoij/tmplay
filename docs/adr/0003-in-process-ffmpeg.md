@@ -134,3 +134,14 @@ Negative:
   format, f32 packed stereo 48 kHz, so the device path has no conversion code.
   The audio stream's absence is not an error; an absent decoder for a declared
   audio stream is exit 4, like video.
+- 2026-11-30: The local build discovers FFmpeg itself. `scripts/ffmpeg-dir.sh`
+  chooses an explicit `FFMPEG_DIR`, then the pinned tree under
+  `target/ffmpeg-ci/`, then `C:\Program Files\ffmpeg`, and only on Windows; a
+  Linux or macOS host sees an empty answer and keeps using `pkg-config`.
+  `scripts/cargo.sh` sources it for every `just` recipe, and the pre-commit hook
+  sources the same file. The tree's `bin/` is added to `PATH` (in POSIX form, so
+  a drive-letter colon is not misread) for the shared libraries at run time.
+  A bare `cargo` command is not wrapped and still needs `FFMPEG_DIR`; a
+  `[env]` in `.cargo/config.toml` cannot be scoped to one host
+  (`[target.<triple>.env]` is ignored), and a global one would break the
+  `pkg-config` platforms.

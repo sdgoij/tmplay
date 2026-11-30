@@ -103,10 +103,24 @@ just test-long   # release, --include-ignored (needs a terminal host)
 ```
 
 Building now links FFmpeg: a C toolchain and the FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libswscale`, `libswresample`) are required. On
-Windows set `FFMPEG_DIR` to the directory holding `include/` and `lib/`. CI
-installs the development packages; a self-contained `vendored` release build is
-a later milestone (ADR 003).
+(`libavformat`, `libavcodec`, `libswscale`, `libswresample`) are required. The
+`just` recipes find FFmpeg themselves (`scripts/ffmpeg-dir.sh`): an explicit
+`FFMPEG_DIR` wins, then the pinned tree under `target/ffmpeg-ci/`, then
+`C:\Program Files\ffmpeg`, and the tree's `bin/` joins `PATH` so the shared
+libraries load. On Linux and macOS nothing is injected and `pkg-config` finds
+the system packages.
+
+A bare `cargo` command does not go through that wrapper, so it needs the
+variable itself (or a per-machine `.cargo/config.toml`):
+
+```powershell
+$env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the pinned tree
+cargo run -r -p tmplay -- video.mp4
+```
+
+`just play video.mp4` is the same run with the discovery applied. CI installs
+the development packages; a self-contained `vendored` release build is a later
+milestone (ADR 003).
 
 Enable the hook once per clone:
 

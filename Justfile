@@ -13,57 +13,66 @@
 set minimum-version := "1.56.0"
 set shell := ["sh", "-cu"]
 
+# --- Linked FFmpeg -----------------------------------------------------------
+#
+# `ffmpeg-sys-next` needs FFMPEG_DIR, and the binary needs the same tree's
+# bin/ on PATH for its shared libraries. scripts/cargo.sh discovers the pinned
+# CI tree under target/ffmpeg-ci/, so `just` needs no exported environment on
+# Windows; an explicit FFMPEG_DIR wins. On Linux and macOS it sets nothing and
+# the system pkg-config is used. A bare `cargo` still needs FFMPEG_DIR.
+cargo := "sh scripts/cargo.sh"
+
 # List the recipes.
 default:
     @just --list
 
 # Check formatting and whitespace. This is the whole gate for docs-only changes.
 fmt:
-    cargo fmt --all --check
+    {{cargo}} fmt --all --check
     @if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git --no-pager diff --check; fi
 
 # Rewrite formatting in place.
 fmt-fix:
-    cargo fmt --all
+    {{cargo}} fmt --all
 
 # Lints, with warnings treated as errors.
 clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    {{cargo}} clippy --workspace --all-targets -- -D warnings
 
 # Licences, advisories, yanked crates and sources (needs `cargo-deny`).
 deny:
-    cargo deny check
+    {{cargo}} deny check
 
 # The workspace suite.
 test:
-    cargo test --workspace
+    {{cargo}} test --workspace
 
 # Release-mode suite with the ignored cases. Not part of `gate`: the decoder and
 # PTY cases need ffmpeg and a terminal host, and CI runs them in a job of their
 # own. A missing tool fails by name; it is never a silent pass.
 test-long:
-    cargo test --workspace --release -- --include-ignored
+    {{cargo}} test --workspace --release -- --include-ignored
 
 # One crate: `just test-crate kitty`.
 test-crate crate:
-    cargo test -p {{crate}}
+    {{cargo}} test -p {{crate}}
 
 # Print the terminal's capability and size answers. Run it in the terminal you
 # want to test; a pipe is refused because there is no terminal to ask.
 probe *args:
-    cargo run -p tmplay -- --probe {{args}}
+    {{cargo}} run -p tmplay -- --probe {{args}}
 
 # Render the animated test pattern. Needs a kitty-capable terminal.
 demo *args:
-    cargo run -p tmplay -- --demo {{args}}
+    {{cargo}} run -p tmplay -- --demo {{args}}
 
 # Play a file. Needs a kitty-capable terminal.
 play file:
-    cargo run -p tmplay -- {{file}}
+    {{cargo}} run -p tmplay -- {{file}}
 
 # Doc tests. There are none yet; the recipe exists so a broken example fails.
 doc:
-    cargo test --workspace --doc
+    {{cargo}} test --workspace --doc
 
 # Every gate, in the order CI runs them.
 gate: fmt clippy deny test doc
@@ -73,7 +82,7 @@ fast: fmt clippy test
 
 # Build the workspace without optimisation.
 build:
-    cargo build --workspace
+    {{cargo}} build --workspace
 
 # Enable the pre-commit hook for this clone and silence the Windows CRLF warning.
 hooks:
@@ -88,4 +97,4 @@ lf:
 
 # Remove build artefacts.
 clean:
-    cargo clean
+    {{cargo}} clean
