@@ -19,5 +19,9 @@ terminal.workspace = true
 [dev-dependencies]
 testkit.workspace = true
 
+[features]
+# A self-contained static LGPL FFmpeg; forwarded to `media` (ADR 003).
+vendored = ["media/vendored"]
+
 [lints]
 workspace = true

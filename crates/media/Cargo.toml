@@ -11,5 +11,11 @@ description = "In-process FFmpeg probe and video decoder for tmplay"
 ffmpeg-next.workspace = true
 frame.workspace = true
 
+[features]
+# A static, LGPL-only FFmpeg for a self-contained binary (ADR 003).
+# `ffmpeg-next/build` compiles it from source; the `build-license-gpl` and
+# `build-license-nonfree` features are never enabled.
+vendored = ["ffmpeg-next/build"]
+
 [lints]
 workspace = true

@@ -107,6 +107,7 @@ just test-crate kitty
 just probe       # run the terminal capability probe
 just demo        # run the animated test pattern
 just test-long   # release, --include-ignored (needs a terminal host)
+scripts/release.sh v0.1.0   # build, check --version, write dist/
 ```
 
 Building now links FFmpeg: a C toolchain and the FFmpeg development libraries
@@ -132,8 +133,10 @@ checkout opened in WSL would read it too and try to link the MSVC tree. Use a
 per-machine config if you want the variable without exporting it.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
-the development packages; a self-contained `vendored` release build is a later
-milestone (ADR 003).
+the development packages. `just vendored` builds a self-contained static,
+LGPL-only FFmpeg instead (`--features vendored`, `ffmpeg-next/build`); it is
+slow and network-dependent, so `.github/workflows/release.yml` runs it in a job
+of its own rather than in the gate.
 
 Enable the hook once per clone:
 
@@ -151,9 +154,22 @@ decisions in `docs/adr/`.
 
 ## License
 
-MIT OR Apache-2.0. See [`LICENSE.md`](LICENSE.md).
+tmplay is MIT OR Apache-2.0. See [`LICENSE.md`](LICENSE.md).
 
-A distributed binary links FFmpeg, which is LGPL-2.1-or-later when built
-without `--enable-gpl`. The release ships FFmpeg's licence and notices, and the
-`vendored` build leaves GPL components disabled; see
-[ADR 003](docs/adr/0003-in-process-ffmpeg.md).
+tmplay links FFmpeg in-process (ADR 003). FFmpeg is LGPL-2.1-or-later when
+built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
+release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
+terms differ by platform:
+
+- **Windows.** The archive ships the pinned `lgpl-shared` FFmpeg DLLs and
+  their licence text. They are replaceable shared libraries, which is the
+  LGPL's relinking condition for a dynamic link.
+- **Linux and macOS.** The archive does not redistribute FFmpeg; it links the
+  system's shared libraries, whose licence text and replacement come from the
+  distribution or Homebrew.
+- **`vendored`.** `cargo build -p tmplay --features vendored` builds a static,
+  LGPL-only FFmpeg instead. The GPL licence feature stays off.
+
+`scripts/release.sh` packages the binary, `LICENSE.md`, `README.md` and the
+notices, and refuses to write an archive unless `tmplay --version` matches the
+release tag.

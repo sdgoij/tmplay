@@ -165,3 +165,17 @@ Negative:
   frames whose size is not the layout's target, so the picture switches within
   the queue depth. A resize is deliberately not implemented as a seek: a seek
   would flush audio and force a clock rebase the resize does not need.
+- 2026-12-01: M6 defined the release. `scripts/release.sh` builds the host's
+  binary, refuses to write an archive unless `tmplay --version` matches the
+  tag, and stages `LICENSE.md`, `README.md` and `packaging/NOTICE.md`. The
+  Windows archive also carries the five pinned `lgpl-shared` DLLs the process
+  loads; they are replaceable shared libraries, which is the LGPL relinking
+  condition for a dynamic link. Linux and macOS archives ship no FFmpeg and
+  link the system libraries, so the distribution stays the licensor and the
+  replaceable copy. `NOTICE.md` names the FFmpeg-Builds release, the exact
+  FFmpeg revision, the source locations, and that no GPL or nonfree component
+  is enabled. A `vendored` feature on `media` forwards to `ffmpeg-next/build`
+  for a static LGPL-only build; the release workflow compiles it in a job of
+  its own, and the gate does not. `cargo-deny` keeps covering the Cargo graph;
+  FFmpeg's licence is a distribution concern recorded here, not a crate
+  licence.

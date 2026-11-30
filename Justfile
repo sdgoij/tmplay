@@ -85,6 +85,16 @@ play file *args: _ffmpeg
 doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
+# Build an archive for this host. The tag must match `tmplay --version`, and
+# the Windows archive carries the pinned FFmpeg DLLs (ADR 003).
+release tag="":
+    sh scripts/release.sh {{quote(tag)}}
+
+# Build with a static, LGPL-only FFmpeg instead of the discovered shared one.
+# Slow and network-dependent; CI runs it as its own job and the gate does not.
+vendored:
+    {{cargo}} build --release -p tmplay --features vendored
+
 # Every gate, in the order CI runs them.
 gate: fmt clippy deny test doc
 

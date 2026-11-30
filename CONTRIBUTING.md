@@ -231,7 +231,8 @@ writing one.
 | `docs/plan.md` | The implementation plan, milestones and acceptance criteria |
 | `docs/adr/` | Decisions that constrain future code |
 | `.agents/skills/` | Proven procedures, one area per skill |
-| `scripts/` | FFmpeg pin, fetch and discovery for the linked build, used by the Justfile and the pre-commit hook |
+| `scripts/` | FFmpeg pin, fetch and discovery for the linked build, used by the Justfile and the pre-commit hook; `release.sh` builds an archive |
+| `packaging/` | Release notices, including the FFmpeg licence terms and relinking statement |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |

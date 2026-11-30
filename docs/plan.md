@@ -642,6 +642,10 @@ Exit: the budgets in the table are met on the reference laptop; tmux 3.3+
 passthrough is tested; a tagged release produces archives whose `tmplay
 --version` matches the tag.
 
+M6 is in progress. Tmux passthrough, `--stats`, the encoder benchmark and the
+release script are in; the reference-laptop budget run and a tagged CI release
+remain.
+
 ## Repository layout (target)
 
 ```text
@@ -659,6 +663,8 @@ docs/
   plan.md                  this file
   perf.md                  measured encoder results
   adr/                     decisions that constrain future code
+packaging/
+  NOTICE.md                release notices and FFmpeg terms
 .agents/skills/            proven procedures
 ```
 
