@@ -129,6 +129,11 @@ $env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the directory `just ffmpeg` p
 cargo run -r -- video.mp4
 ```
 
+Measurements are recorded in [`docs/perf.md`](docs/perf.md). The two
+`#[ignore]`d harnesses are rerun with `cargo test -p kitty --release --test
+benchmark -- --ignored --nocapture` and `cargo test -p tmplay --release --test
+measure -- --ignored --nocapture`.
+
 The repository does not ship a `.cargo/config.toml` for this: a Windows
 checkout opened in WSL would read it too and try to link the MSVC tree. Use a
 per-machine config if you want the variable without exporting it.

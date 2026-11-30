@@ -643,8 +643,10 @@ passthrough is tested; a tagged release produces archives whose `tmplay
 --version` matches the tag.
 
 M6 is in progress. Tmux passthrough, `--stats`, the encoder benchmark, the
-probe's codec/audio/area lines and the release script are in; the
-reference-laptop budget run and a tagged CI release remain.
+pipeline measurement, the probe's codec/audio/area lines and the release script
+are in. The measurements run on the development host (a 16-core machine, not
+the reference laptop) and are recorded in [`perf.md`](perf.md); the
+reference-laptop run and a tagged CI release remain.
 
 ## Repository layout (target)
 
