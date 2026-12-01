@@ -24,8 +24,6 @@ case $(uname -s 2>/dev/null || true) in
 esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-cache=${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}
-prefix=${TMPLAY_FFMPEG_STATIC:-$cache/prefix}
 
 if [ "$host" = windows ]; then
     lib_name=avcodec.lib
@@ -40,6 +38,20 @@ native() {
         printf '%s\n' "$1"
     fi
 }
+
+# `runner.temp` is a Windows path (`D:\a\_temp`); the prefix has to be POSIX
+# before `mkdir`, a test or `tar` sees it, and GNU tar reads the colon as a
+# remote host. `ffmpeg-stage1.sh` has the same helper for the same reason.
+posix() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -u "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+cache=$(posix "${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}")
+prefix=$(posix "${TMPLAY_FFMPEG_STATIC:-$cache/prefix}")
 
 ready() {
     [ -f "$prefix/lib/$lib_name" ] && [ -f "$prefix/include/libavutil/avutil.h" ]

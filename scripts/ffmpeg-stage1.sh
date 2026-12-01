@@ -2,6 +2,7 @@
 # The static FFmpeg prefix: build it once, publish it, install it (ADR 003).
 #
 #   resolve  print `tag=` and `asset=` for the pinned commit and this host
+#   prefix   print the directory the built or fetched prefix lives in
 #   build    build the prefix for this host from scripts/ffmpeg-source.pin
 #   pack     write target/ffmpeg-stage1/<asset> and SHA256SUMS from a built prefix
 #   publish  create or update the release that carries them
@@ -28,9 +29,6 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-cache=${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}
-src=$cache/src
-prefix=${TMPLAY_FFMPEG_STATIC:-$cache/prefix}
 pin=$root/scripts/ffmpeg-source.pin
 
 # Part of the release name. Bump it when the configure flags or the staged
@@ -59,6 +57,22 @@ native() {
         printf '%s\n' "$1"
     fi
 }
+
+# The reverse of `native`: a Windows path from the environment (`runner.temp` is
+# `D:\a\_temp`) has to be POSIX before `mkdir`, a test or `tar` sees it. GNU tar
+# reads the colon in `D:\...` as a remote host, so `-C D:\a\_temp/x` tries to
+# connect to a machine called `D`.
+posix() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -u "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+cache=$(posix "${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}")
+src=$cache/src
+prefix=$(posix "${TMPLAY_FFMPEG_STATIC:-$cache/prefix}")
 
 ready() {
     [ -f "$prefix/lib/$lib_name" ] && [ -f "$prefix/include/libavutil/avutil.h" ]
@@ -104,6 +118,14 @@ cmd_resolve() {
     identity "${1:-}"
     echo "tag=$tag"
     echo "asset=$asset"
+}
+
+# The directory everything else must agree on. `release.sh` asks rather than
+# spelling it out, because a second idea of where the prefix lives is how the
+# licence copy looked under `target/` while the fetch had installed it under the
+# runner's temp directory.
+cmd_prefix() {
+    printf '%s\n' "$prefix"
 }
 
 clone_source() {
@@ -289,9 +311,9 @@ cmd_fetch() {
 
 command=${1:-}
 case $command in
-    resolve | build | pack | publish | fetch) ;;
+    resolve | prefix | build | pack | publish | fetch) ;;
     *)
-        echo "usage: scripts/ffmpeg-stage1.sh resolve [host]|build|pack|publish|fetch" >&2
+        echo "usage: scripts/ffmpeg-stage1.sh resolve [host]|prefix|build|pack|publish|fetch" >&2
         exit 2
         ;;
 esac

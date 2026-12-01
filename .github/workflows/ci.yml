@@ -217,9 +217,13 @@ jobs:
   archive:
     name: Archive (${{ matrix.os }})
     needs: [preflight, pin, stage1, gate, long]
-    # `stage1` is *skipped* whenever the pin already has its prefixes, and a
-    # skipped dependency skips this job, so the results are named explicitly.
+    # `stage1` is *skipped* whenever the pin already has its prefixes. A skipped
+    # dependency skips everything that needs it, whatever the condition says,
+    # unless the condition uses a status function -- `!cancelled()` lifts that
+    # rule without running after a cancellation. The results are then named one
+    # by one, since the function also disables the implicit `success()`.
     if: >-
+      !cancelled() &&
       (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
       needs.preflight.result == 'success' &&
       needs.gate.result == 'success' &&

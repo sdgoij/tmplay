@@ -120,7 +120,7 @@ cp "$exe" "$stage/"
 cp LICENSE.md README.md packaging/NOTICE.md "$stage/"
 
 if [ "$static" = 1 ]; then
-    prefix=${TMPLAY_FFMPEG_STATIC:-target/ffmpeg-static/prefix}
+    prefix=$(sh "$root/scripts/ffmpeg-stage1.sh" prefix)
     for licence in COPYING.LGPLv2.1 COPYING.LGPLv3; do
         if [ ! -f "$prefix/$licence" ]; then
             echo "release: $prefix/$licence is missing from the static build" >&2

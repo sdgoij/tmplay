@@ -27,6 +27,28 @@ fn a_file_places_frames_and_deletes_the_image() {
         "the file never placed a frame: {}",
         terminal.captured_text()
     );
+    // The status row is written after the frame it belongs to. Waiting for it
+    // is what the case is about; asserting it after the quit would race the
+    // render, and its elapsed field is a tenth of a second that depends on when
+    // the runner got to the first frame.
+    assert!(
+        terminal.pump_until(b"> testsrc.mp4 ", Duration::from_secs(10)),
+        "no status row: {}",
+        terminal.captured_text()
+    );
+    // Quit from a paused player. On macOS a pty hands the reader less than what
+    // the child wrote once the child exits, and a playing file keeps a frame
+    // backlog in that buffer -- the captures of this case failing there ended
+    // in the middle of a frame and held neither the delete nor the restore,
+    // while the child exited 0. Pausing drains the buffer first, so the exit
+    // sequence is what the reader gets next. `space_pauses_the_file` quits the
+    // same way and has never lost it.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
 
     terminal.send(b"q").expect("the quit key");
     let status = terminal.wait(Duration::from_secs(5)).expect("the player");
@@ -38,7 +60,6 @@ fn a_file_places_frames_and_deletes_the_image() {
         output.contains("a=T,f=24,s=800,v=450"),
         "wrong frame geometry: {output}"
     );
-    assert!(output.contains("> testsrc.mp4 00:00.0"), "no status row: {output}");
     assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
@@ -62,13 +83,25 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
         "the A/V file never placed a frame: {}",
         terminal.captured_text()
     );
+    assert!(
+        terminal.pump_until(b"> av.mp4 ", Duration::from_secs(10)),
+        "no status row: {}",
+        terminal.captured_text()
+    );
+    // Paused before the quit for the reason the first case gives: the pty loses
+    // the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
 
     terminal.send(b"q").expect("the quit key");
     let status = terminal.wait(Duration::from_secs(5)).expect("the player");
     let output = terminal.captured_text();
 
     assert!(status.success(), "playback failed: {output}");
-    assert!(output.contains("> av.mp4 00:00.0"), "no status row: {output}");
     assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
@@ -85,7 +118,7 @@ fn a_terminal_without_kitty_falls_back_to_half_blocks() {
         terminal.captured_text()
     );
     assert!(
-        terminal.pump_until(b"halfblock", Duration::from_secs(3)),
+        terminal.pump_until(b"halfblock", Duration::from_secs(10)),
         "no half-block status row: {}",
         terminal.captured_text()
     );
@@ -152,8 +185,10 @@ fn the_help_panel_opens_and_closes() {
 
     assert!(terminal.pump_until(b"a=T", Duration::from_secs(5)), "no frame");
     terminal.send(b"?").expect("the help key");
+    // A loaded runner can take seconds to reach the render after the key, and
+    // the window is a failure bound rather than a wait.
     assert!(
-        terminal.pump_until(b"seek 5 s", Duration::from_secs(3)),
+        terminal.pump_until(b"seek 5 s", Duration::from_secs(10)),
         "the help panel never appeared: {}",
         terminal.captured_text()
     );
@@ -202,7 +237,7 @@ fn space_pauses_the_file() {
 
     terminal.send(b" ").expect("the pause key");
     assert!(
-        terminal.pump_until(b" paused ", Duration::from_secs(3)),
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
         "the pause never reached the status row: {}",
         terminal.captured_text()
     );
