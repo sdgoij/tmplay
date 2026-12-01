@@ -97,8 +97,10 @@ doc: _ffmpeg
 release tag="":
     sh scripts/release.sh {{quote(tag)}}
 
-# Build with a static, LGPL-only FFmpeg instead of the discovered shared one.
-# Slow and network-dependent; CI runs it as its own job and the gate does not.
+# Build with a static, LGPL-only FFmpeg on the baseline CPU instead of the
+# discovered shared one. Slow and network-dependent; CI runs it as its own job
+# and the gate does not. Linux/macOS: the MSVC path currently fails in FFmpeg's
+# install rule, so Windows releases use the pinned shared build.
 vendored:
     {{cargo}} build --release -p tmplay --features vendored
 

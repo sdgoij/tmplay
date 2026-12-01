@@ -9,13 +9,15 @@ description = "In-process FFmpeg probe and video decoder for tmplay"
 
 [dependencies]
 ffmpeg-next.workspace = true
+ffmpeg-sys-next = { workspace = true, optional = true }
 frame.workspace = true
 
 [features]
 # A static, LGPL-only FFmpeg for a self-contained binary (ADR 003).
-# `ffmpeg-next/build` compiles it from source; the `build-license-gpl` and
-# `build-license-nonfree` features are never enabled.
-vendored = ["ffmpeg-next/build"]
+# `ffmpeg-next/build` compiles it from source; the GPL and nonfree licence
+# features are never enabled. `build-portable` keeps the baseline CPU target,
+# which MSVC requires and which a distributed binary should have anyway.
+vendored = ["ffmpeg-next/build", "ffmpeg-sys-next/build-portable"]
 
 [lints]
 workspace = true

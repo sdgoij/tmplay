@@ -78,6 +78,12 @@ ffmpeg-next = { version = "9.1", default-features = false, features = [
     # than panicked on.
     "non-exhaustive-enums",
 ] }
+# Named directly only for the `vendored` build. `ffmpeg-next` 9.1 has no
+# `build-portable` feature, and without it the sys crate passes
+# `-march=native -mtune=native`, which MSVC rejects and which would make the
+# release binary host-tuned rather than portable. The direct edge is optional
+# and default-features-off, so the normal build is unchanged.
+ffmpeg-sys-next = { version = "9.1", default-features = false }
 
 # Audio output (M4): the device layer and a lock-free ring for the callback.
 # cpal is Apache-2.0 and covers WASAPI, CoreAudio and ALSA; ringbuf is

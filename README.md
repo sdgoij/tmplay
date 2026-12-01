@@ -140,9 +140,11 @@ per-machine config if you want the variable without exporting it.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
 the development packages. `just vendored` builds a self-contained static,
-LGPL-only FFmpeg instead (`--features vendored`, `ffmpeg-next/build`); it is
-slow and network-dependent, so `.github/workflows/release.yml` runs it in a job
-of its own rather than in the gate.
+LGPL-only FFmpeg instead (`--features vendored`; `ffmpeg-next/build` plus
+`build-portable`, so the binary targets the baseline CPU). It is slow and
+network-dependent, so `.github/workflows/release.yml` runs it in a job of its
+own rather than in the gate; it is verified on Linux, while Windows uses the
+pinned shared build.
 
 Enable the hook once per clone:
 
@@ -174,7 +176,9 @@ terms differ by platform:
   system's shared libraries, whose licence text and replacement come from the
   distribution or Homebrew.
 - **`vendored`.** `cargo build -p tmplay --features vendored` builds a static,
-  LGPL-only FFmpeg instead. The GPL licence feature stays off.
+  LGPL-only FFmpeg instead. The GPL licence feature stays off. It is verified
+  on Linux; the MSVC path currently stops in FFmpeg's own install rule, so
+  Windows archives use the pinned shared build.
 
 `scripts/release.sh` packages the binary, `LICENSE.md`, `README.md` and the
 notices, and refuses to write an archive unless `tmplay --version` matches the

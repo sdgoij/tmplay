@@ -174,8 +174,17 @@ Negative:
   link the system libraries, so the distribution stays the licensor and the
   replaceable copy. `NOTICE.md` names the FFmpeg-Builds release, the exact
   FFmpeg revision, the source locations, and that no GPL or nonfree component
-  is enabled. A `vendored` feature on `media` forwards to `ffmpeg-next/build`
-  for a static LGPL-only build; the release workflow compiles it in a job of
-  its own, and the gate does not. `cargo-deny` keeps covering the Cargo graph;
-  FFmpeg's licence is a distribution concern recorded here, not a crate
-  licence.
+  is enabled. `cargo-deny` keeps covering the Cargo graph; FFmpeg's licence is
+  a distribution concern recorded here, not a crate licence.
+- 2026-12-01: The `vendored` feature enables `ffmpeg-next/build` and
+  `ffmpeg-sys-next/build-portable`. `ffmpeg-next` 9.1 does not forward
+  `build-portable`, so `media` names the sys crate as an optional dependency
+  to set it; without it the sys build passes `-march=native -mtune=native`,
+  which MSVC rejects and which would tie a release binary to the build host's
+  CPU. Verified on Linux (WSL): the result is static (`ldd` lists only libc,
+  libm, libgcc_s and ALSA), `CONFIG_GPL`, `CONFIG_NONFREE` and
+  `CONFIG_VERSION3` are all unset, the binary is 28.8 MB, and it decoded and
+  encoded the 1080p30 fixture at 4.6 ms/frame (218 fps) in the measurement.
+  The MSVC path builds FFmpeg but fails in FFmpeg's own `make install` rule
+  under GNU make and Git's `sh`, so Windows releases keep using the pinned
+  shared build and its bundled DLLs; the `vendored` CI job is Linux-only.
