@@ -186,18 +186,18 @@ Negative:
   `CONFIG_VERSION3` are all unset, the binary is 28.8 MB, and it decoded and
   encoded the 1080p30 fixture at 4.6 ms/frame (218 fps) in the measurement.
   The MSVC path builds FFmpeg but fails in FFmpeg's own `make install` rule
-  under GNU make and Git's `sh`, so Windows releases keep using the pinned
-  shared build and its bundled DLLs; the `vendored` CI job is Linux-only.
+  under GNU make and Git's `sh`, so the release uses the prefix script below
+  instead of the bindings' build path; `vendored` remains a user route.
 - 2026-12-01: The Windows archive links FFmpeg statically and ships no DLLs;
   the DLL bundle was rejected as the distribution shape. The sys crate's MSVC
   build path cannot be used for this: it checks for `lib/libavutil.a` while
   FFmpeg's MSVC build emits `avutil.lib`, and its `make install` header rule
-  produces a command line Git's `sh` truncates. `scripts/static-windows.sh`
+  produces a command line Git's `sh` truncates. `scripts/static-ffmpeg.sh`
   therefore clones FFmpeg at the revision in `scripts/ffmpeg-source.pin`,
   configures it LGPL-only (`--toolchain=msvc --enable-static --disable-shared
-  --disable-programs --disable-doc --disable-avdevice --disable-avfilter
-  --disable-network --disable-autodetect --disable-gpl --disable-nonfree
-  --disable-version3`), runs `make`, and stages
+  --enable-pic --disable-programs --disable-doc --disable-avdevice
+  --disable-avfilter --disable-network --disable-autodetect --disable-gpl
+  --disable-nonfree --disable-version3`), runs `make`, and stages
   the `.lib` files and headers itself. Rust is built with `+crt-static` so both
   sides use the static CRT, and the system import libraries FFmpeg needs are
   named explicitly. Verified: the executable imports only OS DLLs (`objdump
@@ -208,3 +208,16 @@ Negative:
   relinking obligation: `packaging/NOTICE.md` names the source revision, the
   configure line and the build script, and offers the object files and static
   libraries on request.
+- 2026-12-01: The Linux release archive also links FFmpeg statically, so
+  Windows and Linux each ship one self-contained executable; macOS keeps the
+  Homebrew shared libraries. Static is the default in `scripts/release.sh` for
+  Windows and Linux, and `--dynamic` preserves the shared/DLL builds for anyone
+  who prefers them. `scripts/static-ffmpeg.sh` covers both hosts: Linux
+  configures without `--toolchain=msvc` and stages `libav*.a`; the prefix is
+  `target/ffmpeg-static/prefix`, keyed by the pin. Rebuilding FFmpeg on every
+  CI run is wasteful, so the release workflow caches that prefix with
+  `actions/cache` under `hashFiles('scripts/ffmpeg-source.pin',
+  'scripts/static-ffmpeg.sh')` — the `stage1` idea in minixrs (an artifact
+  keyed by its pinned inputs): a pin or recipe change builds, anything else
+  restores. The separate `vendored` CI job is gone; the archive job exercises
+  the static build, and `just vendored` remains for the bindings' own path.

@@ -18,6 +18,10 @@ frame.workspace = true
 # features are never enabled. `build-portable` keeps the baseline CPU target,
 # which MSVC requires and which a distributed binary should have anyway.
 vendored = ["ffmpeg-next/build", "ffmpeg-sys-next/build-portable"]
+# Link the libraries in FFMPEG_DIR statically. Without this the crate asks for
+# `-lavcodec` as a dylib, and a system directory searched first wins over the
+# prefix's `.a`.
+static-link = ["ffmpeg-sys-next/static"]
 
 [lints]
 workspace = true

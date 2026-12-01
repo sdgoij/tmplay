@@ -22,6 +22,8 @@ testkit.workspace = true
 [features]
 # A self-contained static LGPL FFmpeg; forwarded to `media` (ADR 003).
 vendored = ["media/vendored"]
+# Link the FFMPEG_DIR prefix statically instead of a system .so.
+static-link = ["media/static-link"]
 
 [lints]
 workspace = true

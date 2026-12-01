@@ -1,9 +1,9 @@
-# FFmpeg source for the static Windows build (ADR 003).
+# FFmpeg source for the static release builds (ADR 003).
 #
-# The prebuilt shared pin (`ffmpeg.pin`) and the static Windows build are
-# different artifacts: one is downloaded, this one is compiled by
-# `scripts/static-windows.sh`. The revision matches the `lgpl-shared` build the
-# Linux/macOS archives document.
+# The prebuilt shared pin (`ffmpeg.pin`) is for the dynamic Windows build and
+# the macOS/Linux gate packages; this one is compiled by
+# `scripts/static-ffmpeg.sh` for the standalone Linux and Windows archives. The
+# revision matches the `lgpl-shared` build the notices document.
 url=https://github.com/FFmpeg/FFmpeg
 branch=release/9.1
 commit=b19b76de55

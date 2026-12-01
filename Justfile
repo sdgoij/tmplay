@@ -98,16 +98,17 @@ doc: _ffmpeg
 release *args:
     sh scripts/release.sh {{args}}
 
-# Build the Windows executable with FFmpeg linked statically (ADR 003). Run
-# from an x64 Native Tools Command Prompt: FFmpeg's build needs the MSVC and
-# Windows SDK environment. Linux/macOS use `just vendored` instead.
-static-windows:
-    sh scripts/static-windows.sh
+# Build with FFmpeg linked statically: a standalone executable on Linux and
+# Windows (no DLLs, no distro libav at runtime). Windows needs an x64 Native
+# Tools Command Prompt. The prefix lives under target/ffmpeg-static and is
+# reused until the pin or scripts/static-ffmpeg.sh changes.
+static:
+    sh scripts/static-ffmpeg.sh
 
-# Build with a static, LGPL-only FFmpeg on the baseline CPU instead of the
-# discovered shared one. Slow and network-dependent; CI runs it as its own job
-# and the gate does not. Linux/macOS only: Windows uses `just static-windows`,
-# because ffmpeg-sys-next's MSVC install rule fails in FFmpeg's make install.
+alias static-windows := static
+
+# The cargo-feature route (Linux/macOS). It does not share the pin cache and is
+# slower to iterate; it remains the way to exercise ffmpeg-next's own `build`.
 vendored:
     {{cargo}} build --release -p tmplay --features vendored
 

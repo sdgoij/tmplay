@@ -650,10 +650,11 @@ pipeline measurement, the probe's codec/audio/area lines and the release script
 are in. Both harnesses meet the budgets on the development host, and with the
 process limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite
 is host-gated: the PTY files are Unix-only and the device test is behind a
-feature, so `--include-ignored` runs everywhere. The Linux `vendored` build is
-verified static and LGPL-only, and the Windows archive is a single executable
-with FFmpeg linked statically and no DLLs. The run on the physical reference
-laptop and a tagged CI release remain.
+feature, so `--include-ignored` runs everywhere. The Windows and Linux archives
+are single executables with FFmpeg linked statically (no DLLs, no libav
+packages); macOS uses Homebrew's shared FFmpeg. The static prefix is cached by
+pin, so CI rebuilds FFmpeg only when the pin or the build script changes. The
+run on the physical reference laptop and a tagged CI release remain.
 
 ## Repository layout (target)
 
