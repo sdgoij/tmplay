@@ -1,8 +1,11 @@
 name: CI
 
-# One pipeline, one file. The gate runs on every push, pull request and tag.
-# The same `just gate` a contributor runs locally is the gate CI runs, on every
-# platform the player claims to support. If the two disagree, CI wins.
+# One pipeline, one file. The gate runs on every push, pull request and tag; a
+# tag with a `v` prefix additionally packages a binary per platform and
+# publishes them. Keeping the release jobs here means the gate a tag runs is
+# literally the gate a pull request runs, so the two cannot drift. The same
+# `just gate` a contributor runs locally is the gate CI runs. If the two
+# disagree, CI wins.
 
 on:
   push:
@@ -103,3 +106,126 @@ jobs:
           just-version: "1.59.0"
       - name: Run the release suite, ignored cases included
         run: just test-long
+
+  # Everything below is a release, and a release is a tag. `if` on every job
+  # keeps a push to `main` from spending three more runners; a manual run builds
+  # the archives without publishing them.
+  #
+  # `scripts/release.sh` already refuses a tag that is not the workspace version
+  # or a pre-release of it, but only after three runners have built FFmpeg. This
+  # repeats the rule in seconds so a mistyped tag fails before the expensive
+  # jobs start; the script stays authoritative for a local run.
+  preflight:
+    name: Check the tag
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag names the version in Cargo.toml
+        run: |
+          set -eu
+          if [ "$GITHUB_REF_TYPE" != tag ]; then
+            # A manual run has no tag: the archives are named after the
+            # workspace version and the publish job does not run.
+            echo "not a tag; nothing to check"
+            exit 0
+          fi
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::no version under [workspace.package] in Cargo.toml"
+            exit 1
+          fi
+          # A pre-release tag is the version plus a suffix -- `v0.1.0-preview.1`
+          # packages a `tmplay 0.1.0` -- so only the base has to match. Any
+          # other tag would ship binaries labelled with another version.
+          case "$GITHUB_REF_NAME" in
+            "v$version" | "v$version"-*) ;;
+            *)
+              echo "::error::tag $GITHUB_REF_NAME does not name Cargo.toml's version v$version"
+              exit 1
+              ;;
+          esac
+
+  archive:
+    name: Archive (${{ matrix.os }})
+    needs: [preflight, gate, long]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15-intel: the arm64 runner pool is usually saturated; this
+        # makes the macOS archive x86_64 (Rosetta on Apple Silicon).
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      # Linux and Windows link FFmpeg statically; only macOS uses the Homebrew
+      # libraries. The Linux static build needs the assembler, and `cpal` links
+      # ALSA, so its headers are required too.
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm yasm libasound2-dev
+      - name: Install FFmpeg development libraries
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      # Windows links FFmpeg statically: there is nothing to download, but the
+      # build needs the MSVC/SDK environment, GNU make and nasm. The archive
+      # then has no DLLs at all.
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Windows'
+        run: choco install nasm make -y --no-progress
+      - uses: Swatinem/rust-cache@v2
+      # The `stage1` idea from minixrs: the expensive artifact is keyed by its
+      # pinned inputs, so FFmpeg is built when the pin or the build recipe
+      # changes, not on every run. A miss falls through to the script below,
+      # which builds the prefix and the cache saves it for the next run.
+      - name: Restore the static FFmpeg for this pin
+        if: runner.os != 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: target/ffmpeg-static/prefix
+          key: ffmpeg-static-${{ runner.os }}-${{ hashFiles('scripts/ffmpeg-source.pin', 'scripts/static-ffmpeg.sh') }}
+      - name: Build and archive
+        shell: bash
+        env:
+          # An empty value tells the script to expect the workspace version.
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: bash scripts/release.sh "$TAG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the archives
+    needs: archive
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job that needs to write, and the only one that gets to.
+    permissions:
+      contents: write
+      # Reading this run's archives back before uploading them to the release.
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          # A pre-release tag publishes as a pre-release, the same reading of
+          # the tag `scripts/release.sh` uses to accept it.
+          prerelease: ${{ contains(github.ref_name, '-') }}
