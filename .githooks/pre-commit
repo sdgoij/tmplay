@@ -41,4 +41,14 @@ if [ "${TMPLAY_PRECOMMIT_TESTS:-0}" = "1" ]; then
     cargo test --workspace
 fi
 
+# A workflow file GitHub cannot parse produces a run with no jobs at all, so CI
+# reports nothing and the mistake costs a push. Optional, like `cargo-deny`.
+status=0
+sh scripts/actionlint.sh || status=$?
+case $status in
+    0) ;;
+    127) echo "pre-commit: skipping the workflow check" >&2 ;;
+    *) echo "pre-commit: actionlint failed" >&2 && exit $status ;;
+esac
+
 echo "pre-commit: ok"

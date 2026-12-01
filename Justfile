@@ -54,6 +54,12 @@ clippy: _ffmpeg
 deny:
     {{cargo}} deny check
 
+# Lint the workflow files (needs `actionlint`). A file GitHub cannot parse fails
+# a run with no jobs, so CI never reports the mistake; `scripts/actionlint.sh`
+# finds the tool wherever `go install` put it.
+workflows:
+    sh scripts/actionlint.sh
+
 # The workspace suite.
 test: _ffmpeg
     {{cargo}} test --workspace

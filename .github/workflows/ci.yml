@@ -66,9 +66,13 @@ jobs:
           just-version: "1.59.0"
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny@0.20.2
+          tool: cargo-deny@0.20.2, actionlint
       - name: Run the gate
         run: just gate
+      # A workflow file GitHub cannot parse fails a run with no jobs at all, so
+      # nothing here would report it. Cheap enough to check every run.
+      - name: Lint the workflow files
+        run: just workflows
 
   # The gate leaves out the slow `#[ignore]`d cases: the benchmarks, the
   # measurements and the larger fixtures. Host-specific cases are compiled out
@@ -208,10 +212,6 @@ jobs:
       (needs.stage1.result == 'success' || needs.stage1.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    env:
-      # Outside `target/`, where a rust cache would carry the FFmpeg source
-      # between runs. The fetch and the build below must agree on it.
-      TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
     strategy:
       fail-fast: false
       matrix:
@@ -246,17 +246,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The prefix is published once per pin and host: fetching it is seconds
       # where building it is minutes (`scripts/ffmpeg-stage1.sh`).
+      # `TMPLAY_FFMPEG_CACHE` keeps it out of `target/`, where the rust cache
+      # would carry it between runs; the archive step below names the same path.
       - name: Install the static FFmpeg for this pin
         if: runner.os != 'macOS'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
         run: sh scripts/ffmpeg-stage1.sh fetch
       - name: Build and archive
         shell: bash
         env:
           # An empty value tells the script to expect the workspace version.
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          # The same cache the fetch above installed into.
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
         run: bash scripts/release.sh "$TAG"
       - uses: actions/upload-artifact@v7
         with:

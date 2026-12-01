@@ -45,6 +45,7 @@ tests, and the documentation that describes them are one commit.
 ```sh
 just gate       # fmt, clippy, deny, test, doc — the whole contract
 just fast       # fmt, clippy, test — the inner loop, not the gate
+just workflows  # actionlint over .github/workflows (needs actionlint)
 just test-crate kitty
 just test-long  # release mode, the ignored cases included
 ```
@@ -58,6 +59,10 @@ just test-long  # release mode, the ignored cases included
 - `just test` — the workspace suite.
 - `just doc` — doc tests. There are none yet; the recipe exists so the first
   example that stops compiling fails the gate.
+- `just workflows` — `actionlint` over `.github/workflows`. A file GitHub cannot
+  parse fails a run with no jobs at all, so CI never reports the mistake; the
+  hook runs this too when the tool is installed. Needs
+  `go install github.com/rhysd/actionlint/cmd/actionlint@latest`.
 - `just test-long` — the slow `#[ignore]`d cases in release mode. Not in
   `gate`: the benchmarks, the measurements and the larger fixtures belong to a
   job of their own, which CI runs as `Full tests`.
