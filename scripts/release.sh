@@ -8,11 +8,12 @@
 # (`v0.1.0-preview.1` packages a `tmplay 0.1.0`); anything else writes nothing.
 # Without an argument the workspace version is expected.
 #
-# Static is the default on Windows and Linux: FFmpeg is linked into the
-# executable by scripts/static-ffmpeg.sh, so the archive ships no DLLs and
-# needs no libav packages. Linux can still build the dynamic archive with
-# `--dynamic`; Windows bundles the pinned DLLs then. macOS uses Homebrew's
-# shared FFmpeg and has no static path (packaging/NOTICE.md).
+# Static is the default on every host: FFmpeg is linked into the executable by
+# scripts/static-ffmpeg.sh, so the archive ships no libraries and needs no libav
+# packages. A macOS executable still loads Apple's system frameworks, which
+# cannot be linked statically, but it no longer needs Homebrew's FFmpeg.
+# `--dynamic` builds against the host's shared libraries instead (Homebrew on
+# macOS, the distribution packages on Linux, the pinned DLLs on Windows).
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -40,14 +41,7 @@ case $(uname -s 2>/dev/null || true) in
     Darwin*) host=macos ;;
 esac
 if [ -z "$static" ]; then
-    case $host in
-        macos) static=0 ;;
-        *) static=1 ;;
-    esac
-fi
-if [ "$static" = 1 ] && [ "$host" = macos ]; then
-    echo "release: macOS builds against Homebrew FFmpeg; use --dynamic" >&2
-    exit 1
+    static=1
 fi
 
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)

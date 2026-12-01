@@ -8,8 +8,8 @@
 #   publish  create or update the release that carries them
 #   fetch    install the published prefix for this pin and host
 #
-# FFmpeg is linked statically on Windows and Linux, and the prefix that makes
-# that work is the expensive part of a release: a clone, a configure and a
+# FFmpeg is linked statically on Linux, Windows and macOS, and the prefix that
+# makes that work is the expensive part of a release: a clone, a configure and a
 # multi-minute build. Publishing it once per pin and host turns every later run
 # into a download -- the `stage1` idea in minixrs, where an artifact keyed by
 # its pinned inputs is built once and consumed everywhere else.
@@ -39,8 +39,9 @@ recipe=1
 case $(uname -s 2>/dev/null || true) in
     MINGW* | MSYS* | CYGWIN*) host=windows ;;
     Linux*) host=linux ;;
+    Darwin*) host=macos ;;
     *)
-        echo "ffmpeg-stage1: a Linux or Windows host is supported" >&2
+        echo "ffmpeg-stage1: a Linux, Windows or macOS host is supported" >&2
         exit 1
         ;;
 esac
@@ -73,6 +74,14 @@ posix() {
 cache=$(posix "${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}")
 src=$cache/src
 prefix=$(posix "${TMPLAY_FFMPEG_STATIC:-$cache/prefix}")
+
+# Pin what the archive will run on. Without this the minimum macOS follows the
+# runner's SDK, so a release would quietly stop running on older systems when
+# GitHub moves its Xcode. 11.0 is Apple silicon's floor, and x86_64 matches it.
+if [ "$host" = macos ] && [ -z "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+    MACOSX_DEPLOYMENT_TARGET=11.0
+    export MACOSX_DEPLOYMENT_TARGET
+fi
 
 ready() {
     [ -f "$prefix/lib/$lib_name" ] && [ -f "$prefix/include/libavutil/avutil.h" ]
@@ -175,6 +184,19 @@ cmd_build() {
         fi
         . "$root/scripts/msvc-env.sh"
     fi
+    # x86 FFmpeg's assembly needs an assembler. Configure falls back to
+    # `--disable-x86asm` without one, which is a crippled build a release
+    # should not ship.
+    if [ "$host" = macos ]; then
+        case $host_triple in
+            x86_64-*)
+                if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
+                    echo "ffmpeg-stage1: nasm or yasm is required for $host_triple (brew install nasm)" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    fi
 
     mkdir -p "$cache"
     clone_source
@@ -184,6 +206,11 @@ cmd_build() {
     }
 
     configure_flags="--enable-static --disable-shared --enable-pic --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-network --disable-autodetect --disable-gpl --disable-nonfree --disable-version3"
+    if [ "$host" = macos ]; then
+        # The same floor for FFmpeg's objects, so the final link does not warn
+        # about a library built for a newer macOS than the executable.
+        configure_flags="$configure_flags --extra-cflags=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET --extra-ldflags=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    fi
     (
         cd "$src"
         make distclean >/dev/null 2>&1 || true
@@ -220,6 +247,24 @@ cmd_build() {
     echo "ffmpeg-stage1: $prefix is ready for $tag" >&2
 }
 
+# `sha256sum` is GNU coreutils; macOS ships Perl's `shasum`, which writes and
+# checks the same `<hex>  <name>` lines.
+write_sums() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" >SHA256SUMS
+    else
+        shasum -a 256 "$1" >SHA256SUMS
+    fi
+}
+
+check_sums() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c --quiet SHA256SUMS
+    else
+        shasum -a 256 -c SHA256SUMS >/dev/null
+    fi
+}
+
 cmd_pack() {
     identity
     if ! ready; then
@@ -233,7 +278,7 @@ cmd_pack() {
     mkdir -p "$out"
     # The archive holds `prefix/`, so `fetch` extracts it into the cache parent.
     tar -czf "$out/$asset" -C "$(dirname -- "$prefix")" "$(basename -- "$prefix")"
-    (cd "$out" && sha256sum "$asset" >SHA256SUMS)
+    (cd "$out" && write_sums "$asset")
     echo "ffmpeg-stage1: target/ffmpeg-stage1/$asset" >&2
 }
 
@@ -293,7 +338,7 @@ cmd_fetch() {
         echo "ffmpeg-stage1: $base has no SHA256SUMS" >&2
         exit 1
     fi
-    (cd "$tmp" && sha256sum -c --quiet SHA256SUMS)
+    (cd "$tmp" && check_sums)
 
     rm -rf "$prefix"
     mkdir -p "$cache"

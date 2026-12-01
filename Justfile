@@ -99,17 +99,18 @@ doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
 # Build an archive for this host. The tag must be `tmplay --version` or a
-# pre-release of it, such as `v0.1.0-preview.1`.
-# Windows: `just release --static v0.1.0` links FFmpeg statically (no DLLs);
-# without `--static` the archive bundles the pinned DLLs.
+# pre-release of it, such as `v0.1.0-preview.1`. The archive links FFmpeg
+# statically; `--dynamic` links the host's shared build instead.
 release *args:
     sh scripts/release.sh {{args}}
 
-# Build with FFmpeg linked statically: a standalone executable on Linux and
-# Windows (no DLLs, no distro libav at runtime). Windows needs an x64 Native
-# Tools Command Prompt. The prefix lives under target/ffmpeg-static and is
-# reused until the pin or the build changes; `static-fetch` installs the
-# published one instead of building it.
+# Build with FFmpeg linked statically: a standalone executable on Linux,
+# Windows and macOS (no DLLs, no distro libav, no Homebrew FFmpeg at runtime).
+# Windows needs an x64 Native Tools Command Prompt; x86_64 macOS needs nasm.
+# A macOS executable still loads Apple's system frameworks, since macOS has no
+# static libSystem. The prefix lives under target/ffmpeg-static and is reused
+# until the pin or the build changes; `static-fetch` installs the published one
+# instead of building it.
 static:
     sh scripts/static-ffmpeg.sh
 

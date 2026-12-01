@@ -141,13 +141,14 @@ per-machine config if you want the variable without exporting it.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
 the development packages for the gate. For a standalone binary, `just static`
-builds FFmpeg from the pinned source and links it into the executable on Linux
-and Windows (Windows needs an x64 Native Tools Command Prompt). The prefix in
+builds FFmpeg from the pinned source and links it into the executable on Linux,
+Windows and macOS (Windows needs an x64 Native Tools Command Prompt; x86_64
+macOS needs `nasm`, which the FFmpeg stage1 workflow installs). The prefix in
 `target/ffmpeg-static` is reused until the pin or `scripts/static-ffmpeg.sh`
 changes, and CI caches it under that same key. `just vendored` remains the
 cargo-feature route (`--features vendored`; `ffmpeg-next/build` plus
-`build-portable`) on Linux and macOS. macOS releases use Homebrew's shared
-FFmpeg.
+`build-portable`). A macOS executable still loads Apple's system frameworks --
+macOS has no static libSystem -- but it needs no Homebrew FFmpeg.
 
 Enable the hook once per clone:
 
@@ -172,14 +173,13 @@ built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
 release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
 terms differ by platform:
 
-- **Windows and Linux.** FFmpeg is linked statically into the executable; the
-  archive ships no DLLs and Linux needs no libav packages. It carries FFmpeg's
-  licence texts and names the source revision and the build script
-  (`scripts/static-ffmpeg.sh`), and the project provides the object files and
-  static libraries used for the build on request, so a modified FFmpeg can be
-  relinked.
-- **macOS.** The archive links Homebrew's shared FFmpeg; the archive does not
-  redistribute it, and the replacement comes from Homebrew.
+- **Windows, Linux and macOS.** FFmpeg is linked statically into the
+  executable; the archive ships no DLLs, Linux needs no libav packages and
+  macOS needs no Homebrew. It carries FFmpeg's licence texts and names the
+  source revision and the build script (`scripts/static-ffmpeg.sh`), and the
+  project provides the object files and static libraries used for the build on
+  request, so a modified FFmpeg can be relinked. Apple's system frameworks are
+  still loaded dynamically; macOS provides no static libSystem.
 - **`vendored`.** `cargo build -p tmplay --features vendored` builds a static,
   LGPL-only FFmpeg through `ffmpeg-next/build` on Linux and macOS. The GPL
   licence feature stays off. Releases use `scripts/static-ffmpeg.sh` so the
@@ -188,5 +188,6 @@ terms differ by platform:
 `scripts/release.sh [--static|--dynamic]` packages the binary, `LICENSE.md`,
 `README.md` and the notices, and refuses to write an archive unless the tag is
 `tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a `tmplay
-0.1.0`). Static is the default on Windows and Linux; macOS defaults to
-`--dynamic`.
+0.1.0`). Static is the default on every host; `--dynamic` links the system's
+shared FFmpeg instead (Homebrew on macOS, the distribution packages on Linux,
+the pinned DLLs on Windows).

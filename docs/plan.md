@@ -651,12 +651,13 @@ pipeline measurement, the probe's codec/audio/area lines and the release script
 are in. Both harnesses meet the budgets on the development host, and with the
 process limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite
 is host-gated: the PTY files are Unix-only and the device test is behind a
-feature, so `--include-ignored` runs everywhere. The Windows and Linux archives
-are single executables with FFmpeg linked statically (no DLLs, no libav
-packages); macOS uses Homebrew's shared FFmpeg. The static prefix is built once
-per pin and host, published as a prerelease, and fetched by the archive jobs, so
-CI rebuilds FFmpeg only when the pin moves. The run on the physical reference
-laptop and a tagged CI release remain.
+feature, so `--include-ignored` runs everywhere. Every archive is a single
+executable with FFmpeg linked statically: no DLLs, no libav packages, no
+Homebrew FFmpeg. On macOS the Apple system frameworks are still loaded
+dynamically, since macOS has no static libSystem. The static prefix is built
+once per pin and host, published as a prerelease, and fetched by the archive
+jobs, so CI rebuilds FFmpeg only when the pin moves. The run on the physical
+reference laptop and a tagged CI release remain.
 
 ## Repository layout (target)
 

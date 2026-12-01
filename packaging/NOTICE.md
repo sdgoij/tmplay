@@ -8,8 +8,11 @@ tmplay decodes through FFmpeg, linked in-process (ADR 003). FFmpeg is
 LGPL-2.1-or-later when built without `--enable-gpl`; the builds named here
 enable neither GPL nor nonfree components.
 
-- **Windows and Linux.** FFmpeg is linked statically into the executable; the
-  archive ships no libraries at all. The libraries were built from FFmpeg
+- **Windows, Linux and macOS.** FFmpeg is linked statically into the
+  executable; the archive ships no libraries at all. On macOS the executable
+  still loads Apple's system frameworks (`AudioToolbox`, `CoreFoundation`, ...),
+  which Apple does not provide as static libraries; what it does not need is a
+  Homebrew FFmpeg. The libraries were built from FFmpeg
   revision `b19b76de5528db185d0887a931957afbb16d3194` (`release/9.1`) by
   `scripts/ffmpeg-stage1.sh`,
   configured with `--enable-static --disable-shared --enable-pic
@@ -24,9 +27,6 @@ enable neither GPL nor nonfree components.
   revision, the exact configure line and the build script are named above, and
   the project will provide the object files and static libraries used for this
   build on request, so a recipient can rebuild with a modified FFmpeg.
-- **macOS.** The archive does not ship FFmpeg. tmplay links Homebrew's shared
-  libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`,
-  `libswresample`), whose licence text and replacement come from Homebrew.
 
 Corresponding source is at <https://github.com/FFmpeg/FFmpeg>; the static build
 script is `scripts/ffmpeg-stage1.sh` in the tmplay source tree, which

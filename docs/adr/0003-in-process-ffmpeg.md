@@ -239,3 +239,17 @@ Negative:
   visible on the releases page, and usable locally with `just static-fetch`.
   The pin holds the full commit id: a blobless clone can only fetch an object
   by its full id, and that id names the release.
+- 2026-12-01: The macOS archive links FFmpeg statically too, so every release
+  is one executable that needs no third-party libraries; only Apple's system
+  frameworks stay dynamic, because macOS ships no static libSystem. The prefix
+  recipe is the same: `scripts/ffmpeg-stage1.sh` gained a Darwin host and
+  `static-ffmpeg.sh` builds with `--features static-link`. x86_64 needs nasm
+  (the stage1 workflow installs it, since configure would otherwise fall back
+  to a crippled build), and `pack`/`fetch` use Perl's `shasum` where GNU's
+  `sha256sum` does not exist. The minimum macOS is pinned to 11.0 for both
+  Rust and FFmpeg's objects, so a runner's Xcode update cannot quietly raise
+  it. Static is now the default in `scripts/release.sh` on every host.
+  Verified on macOS 26.2 (arm64): `otool -L` lists only
+  `/System/Library/Frameworks/*`, `/usr/lib/libSystem.B.dylib` and
+  `/usr/lib/libiconv.2.dylib`, `minos 11.0`, 19 MB, and the binary played both
+  fixtures at 10 fps, deleted the image and left the alternate screen.

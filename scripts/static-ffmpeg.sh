@@ -4,6 +4,9 @@
 # Linux: a native gcc build; the executable needs no libav packages at runtime.
 # Windows: an MSVC build; run from an x64 Native Tools Command Prompt, or a
 # shell where vcvars64.bat has been called.
+# macOS: a native clang build. Apple ships no static libSystem, so the binary
+# still loads the system frameworks; what it does not need is Homebrew's
+# libav*.dylib set.
 #
 # The prefix itself comes from `scripts/ffmpeg-stage1.sh build`, which is reused
 # when it is already in place. CI publishes that prefix once per pin as a
@@ -17,13 +20,21 @@ set -eu
 case $(uname -s 2>/dev/null || true) in
     MINGW* | MSYS* | CYGWIN*) host=windows ;;
     Linux*) host=linux ;;
+    Darwin*) host=macos ;;
     *)
-        echo "static-ffmpeg: a Linux or Windows host is supported" >&2
+        echo "static-ffmpeg: a Linux, Windows or macOS host is supported" >&2
         exit 1
         ;;
 esac
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+# The same floor `scripts/ffmpeg-stage1.sh` builds the prefix with, so Rust's
+# objects and FFmpeg's match; see the comment there.
+if [ "$host" = macos ] && [ -z "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
+    MACOSX_DEPLOYMENT_TARGET=11.0
+    export MACOSX_DEPLOYMENT_TARGET
+fi
 
 if [ "$host" = windows ]; then
     lib_name=avcodec.lib

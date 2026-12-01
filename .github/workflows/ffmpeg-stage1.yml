@@ -36,9 +36,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The two hosts that link FFmpeg statically. A prefix is host-specific,
-        # so each names its own release.
-        os: [ubuntu-24.04, windows-latest]
+        # Every host that links FFmpeg statically. A prefix is host-specific, so
+        # each names its own release.
+        os: [ubuntu-24.04, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
@@ -46,6 +46,11 @@ jobs:
       - name: Install the FFmpeg build tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y nasm yasm
+      # x86_64's assembly needs an assembler; configure would otherwise build a
+      # crippled library. Apple silicon has its assembly built in.
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'macOS'
+        run: brew install nasm
       # v1 is the newest major; its Node 20 runtime is upstream's to update.
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
