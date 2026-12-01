@@ -38,13 +38,13 @@ jobs:
       # the toolchain CI uses; there is no second version to keep in sync.
       - name: Install the pinned toolchain
         run: rustup show
-      # `media` links FFmpeg; there is no sidecar binary to install. These are
-      # the development packages the wrapper's build script finds. Windows has
-      # no MSVC-compatible package, so the same script a local build uses
+      # `media` links FFmpeg and `audio` links ALSA through cpal; these are the
+      # development packages both build scripts find. Windows has no
+      # MSVC-compatible FFmpeg package, so the same script a local build uses
       # fetches scripts/ffmpeg.pin and exports FFMPEG_DIR and PATH.
-      - name: Install FFmpeg development libraries
+      - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev
       - name: Install FFmpeg development libraries
         if: runner.os == 'macOS'
         run: brew install ffmpeg
@@ -83,9 +83,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show
-      - name: Install FFmpeg development libraries
+      - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev
       - name: Install FFmpeg development libraries
         if: runner.os == 'macOS'
         run: brew install ffmpeg
