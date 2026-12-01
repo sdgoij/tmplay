@@ -108,6 +108,7 @@ just test-crate kitty
 just probe       # run the terminal capability probe
 just demo        # run the animated test pattern
 just test-long   # release, --include-ignored (needs a terminal host)
+just static-fetch           # install the published static FFmpeg prefix
 scripts/release.sh v0.1.0   # build, check --version, write dist/
 ```
 

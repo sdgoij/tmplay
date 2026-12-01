@@ -1,0 +1,92 @@
+name: FFmpeg stage1
+
+# Builds the static FFmpeg prefix once per pin and host, and publishes it as a
+# prerelease in this repository. A tagged release, and every run after it, then
+# fetches that prefix instead of rebuilding FFmpeg on each runner -- the
+# `stage1` idea in minixrs, where an artifact keyed by its pinned inputs is
+# built once and consumed everywhere else (ADR 003).
+#
+# The tag is the pin commit, the host triple and the build recipe,
+# `ffmpeg-stage1-<commit>-<host>-r<recipe>`, so a moved pin or a changed
+# configure line publishes a new release and a host that already has one skips
+# the build. Consumed by `scripts/ffmpeg-stage1.sh fetch` from `ci.yml` and from
+# `just static-fetch`.
+
+on:
+  workflow_dispatch:
+  # Called by `ci.yml` before the archive jobs. The caller has to grant
+  # `contents: write`, since a called workflow cannot widen its own permissions.
+  workflow_call:
+
+concurrency:
+  group: ffmpeg-stage1
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Stage1 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # Only this job needs to write, and only for its own release.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # The two hosts that link FFmpeg statically. A prefix is host-specific,
+        # so each names its own release.
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nasm yasm
+      # v1 is the newest major; its Node 20 runtime is upstream's to update.
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Windows'
+        run: choco install nasm make -y --no-progress
+      - name: Resolve the release and asset
+        id: identity
+        shell: bash
+        run: sh scripts/ffmpeg-stage1.sh resolve >> "$GITHUB_OUTPUT"
+      - name: Check the pin is already published
+        id: published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if gh release view "${{ steps.identity.outputs.tag }}" > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "already published: ${{ steps.identity.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the prefix
+        if: steps.published.outputs.published != 'true'
+        shell: bash
+        env:
+          # Keep the FFmpeg source out of `target/`, where a rust cache would
+          # carry it between runs.
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
+        run: sh scripts/ffmpeg-stage1.sh build
+      - name: Publish the prefix
+        if: steps.published.outputs.published != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
+        run: |
+          set -eu
+          sh scripts/ffmpeg-stage1.sh pack
+          sh scripts/ffmpeg-stage1.sh publish

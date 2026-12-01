@@ -214,16 +214,28 @@ Negative:
   Windows and Linux, and `--dynamic` preserves the shared/DLL builds for anyone
   who prefers them. `scripts/static-ffmpeg.sh` covers both hosts: Linux
   configures without `--toolchain=msvc` and stages `libav*.a`; the prefix is
-  `target/ffmpeg-static/prefix`, keyed by the pin. Rebuilding FFmpeg on every
-  CI run is wasteful, so the release workflow caches that prefix with
-  `actions/cache` under `hashFiles('scripts/ffmpeg-source.pin',
-  'scripts/static-ffmpeg.sh')` — the `stage1` idea in minixrs (an artifact
-  keyed by its pinned inputs): a pin or recipe change builds, anything else
-  restores. The separate `vendored` CI job is gone; the archive job exercises
-  the static build, and `just vendored` remains for the bindings' own path.
+  `target/ffmpeg-static/prefix`. The separate `vendored` CI job is gone; the
+  archive job exercises the static build, and `just vendored` remains for the
+  bindings' own path. The caching this paragraph described was replaced; see
+  the entry below.
 - 2026-12-01: A release tag may be a pre-release of the workspace version.
   `scripts/release.sh` compares the tag's base (`0.1.0` from
   `v0.1.0-preview.1`) with `tmplay --version`, so a preview tag packages the
   unmodified crate version instead of forcing a `[workspace.package]` bump for
   every tag. A tag on a commit that names another version still refuses to
   write an archive, and the archive name keeps the full tag version.
+- 2026-12-01: The static prefix is published once per pin and host instead of
+  being rebuilt in every archive job. `scripts/ffmpeg-stage1.sh` builds it,
+  packs `prefix/` with a `SHA256SUMS`, and publishes a prerelease tagged
+  `ffmpeg-stage1-<commit>-<host>-r<recipe>`, where the recipe segment is bumped
+  when the configure flags change so a stale prefix is never fetched;
+  `.github/workflows/ffmpeg-stage1.yml` owns
+  that build, `ci.yml` calls it only while the pin is unpublished, and the
+  archive jobs `fetch` the asset and verify the hash. `actions/cache` could not
+  do this: a cache is scoped to the branch that saved it, is not written when
+  the job that populated it fails, and it carried the FFmpeg *source* tree out
+  of `target/` and back into a later run as a half-clone whose checkout then
+  failed. Publishing the artifact — the `stage1` idea in minixrs — is durable,
+  visible on the releases page, and usable locally with `just static-fetch`.
+  The pin holds the full commit id: a blobless clone can only fetch an object
+  by its full id, and that id names the release.

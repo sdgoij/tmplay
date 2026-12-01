@@ -10,7 +10,8 @@ enable neither GPL nor nonfree components.
 
 - **Windows and Linux.** FFmpeg is linked statically into the executable; the
   archive ships no libraries at all. The libraries were built from FFmpeg
-  revision `b19b76de55` (`release/9.1`) by `scripts/static-ffmpeg.sh`,
+  revision `b19b76de5528db185d0887a931957afbb16d3194` (`release/9.1`) by
+  `scripts/ffmpeg-stage1.sh`,
   configured with `--enable-static --disable-shared --enable-pic
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter
   --disable-network --disable-autodetect --disable-gpl --disable-nonfree
@@ -28,12 +29,13 @@ enable neither GPL nor nonfree components.
   `libswresample`), whose licence text and replacement come from Homebrew.
 
 Corresponding source is at <https://github.com/FFmpeg/FFmpeg>; the static build
-script is `scripts/static-ffmpeg.sh` in the tmplay source tree. The FFmpeg
-revision is pinned in `scripts/ffmpeg-source.pin`.
+script is `scripts/ffmpeg-stage1.sh` in the tmplay source tree, which
+`scripts/static-ffmpeg.sh` calls and which the FFmpeg stage1 workflow runs. The
+FFmpeg revision is pinned in `scripts/ffmpeg-source.pin`.
 
 No FFmpeg GPL or nonfree component is enabled: `ffmpeg-next`'s
 `build-license-gpl` and `build-license-nonfree` features are never used, and the
 static configure passes `--disable-gpl --disable-nonfree --disable-version3`.
 `cargo build -p tmplay --features vendored` is the equivalent static route
 through the bindings' own build; the release archives use the script so the
-prefix can be cached by pin.
+prefix can be published once per pin and fetched by every later build.

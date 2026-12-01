@@ -653,9 +653,10 @@ process limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite
 is host-gated: the PTY files are Unix-only and the device test is behind a
 feature, so `--include-ignored` runs everywhere. The Windows and Linux archives
 are single executables with FFmpeg linked statically (no DLLs, no libav
-packages); macOS uses Homebrew's shared FFmpeg. The static prefix is cached by
-pin, so CI rebuilds FFmpeg only when the pin or the build script changes. The
-run on the physical reference laptop and a tagged CI release remain.
+packages); macOS uses Homebrew's shared FFmpeg. The static prefix is built once
+per pin and host, published as a prerelease, and fetched by the archive jobs, so
+CI rebuilds FFmpeg only when the pin moves. The run on the physical reference
+laptop and a tagged CI release remain.
 
 ## Repository layout (target)
 

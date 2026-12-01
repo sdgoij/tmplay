@@ -102,11 +102,18 @@ release *args:
 # Build with FFmpeg linked statically: a standalone executable on Linux and
 # Windows (no DLLs, no distro libav at runtime). Windows needs an x64 Native
 # Tools Command Prompt. The prefix lives under target/ffmpeg-static and is
-# reused until the pin or scripts/static-ffmpeg.sh changes.
+# reused until the pin or the build changes; `static-fetch` installs the
+# published one instead of building it.
 static:
     sh scripts/static-ffmpeg.sh
 
 alias static-windows := static
+
+# Install the static FFmpeg prefix published for this pin and host, instead of
+# building FFmpeg from source (`scripts/ffmpeg-stage1.sh fetch`). The FFmpeg
+# stage1 workflow publishes one per pin; CI uses this and so can a developer.
+static-fetch:
+    sh scripts/ffmpeg-stage1.sh fetch
 
 # The cargo-feature route (Linux/macOS). It does not share the pin cache and is
 # slower to iterate; it remains the way to exercise ffmpeg-next's own `build`.
