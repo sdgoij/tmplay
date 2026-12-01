@@ -86,6 +86,12 @@ partial APC across reads.
 - **The exit status races the final bytes.** The delete sequence is often the
   last write before exit. `FakeTerminal::wait` drains the PTY after the status;
   a test that waits only for the status can miss the cleanup it asserts.
+- **The harness has to keep up with a player.** A frame is ~300 kB of APC
+  payload, and a pty hands it over a kilobyte at a time. `pump` takes every
+  chunk already queued and `pump_until` searches only the bytes that arrived
+  since the last look; a wait that rescans the whole capture per chunk is
+  quadratic and starves the child, which then blocks on its stdout with the key
+  still unread (this is what made the macOS gate fail at "no paused row").
 
 ## Verify
 

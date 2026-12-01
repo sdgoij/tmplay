@@ -15,6 +15,16 @@ use portable_pty::{ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtyPair, 
 
 pub use portable_pty::ExitStatus as PtyExitStatus;
 
+/// How many already-queued chunks one [`FakeTerminal::pump`] takes before it
+/// returns. A pty hands a frame over in kilobyte reads, so the backlog is
+/// drained in batches rather than one scheduler round trip per read; the cap
+/// keeps a producer that never pauses from keeping the pump from returning.
+const DRAIN_BATCH: usize = 256;
+
+/// One less than the longest handshake reply the fake terminal looks for, so a
+/// reply split across two reads is not missed.
+const HANDSHAKE_OVERLAP: usize = 3;
+
 /// A child running under a PTY, with a fake kitty terminal answering it.
 pub struct FakeTerminal {
     // The master keeps the pty open; the reader and writer are clones.
@@ -27,6 +37,8 @@ pub struct FakeTerminal {
     answers_kitty: bool,
     answered_probe: bool,
     reported_cursor: bool,
+    /// How far into `captured` the handshake replies have been searched.
+    handshake_scanned: usize,
     finished: bool,
 }
 
@@ -135,6 +147,7 @@ impl FakeTerminal {
             answers_kitty,
             answered_probe: false,
             reported_cursor: false,
+            handshake_scanned: 0,
             finished: false,
         })
     }
@@ -153,40 +166,72 @@ impl FakeTerminal {
 
     /// Reads one chunk, answers any pending terminal handshake, and returns
     /// whether a chunk arrived before the timeout.
+    ///
+    /// Every chunk already queued is appended before returning. A pty hands the
+    /// child's writes over about a kilobyte at a time, and one scheduler
+    /// round trip per kilobyte does not keep up with a player writing 300 kB a
+    /// frame: the pty fills, the child blocks on its stdout with a key still
+    /// unread, and the pause a case waits for arrives after its window. Taking
+    /// the backlog in one visit keeps the fake terminal ahead of the child.
     pub fn pump(&mut self, timeout: Duration) -> bool {
         let Ok(Some(chunk)) = self.chunks.recv_timeout(timeout) else {
             return false;
         };
         self.captured.extend_from_slice(&chunk);
+        // Bounded so a producer that never pauses cannot keep `pump` from
+        // returning; the caller's timeout is checked between calls.
+        for _ in 0..DRAIN_BATCH {
+            let Ok(Some(chunk)) = self.chunks.try_recv() else {
+                break;
+            };
+            self.captured.extend_from_slice(&chunk);
+        }
 
-        if !self.reported_cursor && contains(&self.captured, b"\x1b[6n") {
+        // The handshakes arrive in the first few hundred bytes; only the bytes
+        // that have arrived since are searched for them, so a terminal that
+        // never sends `CSI 6 n` does not cost a scan of the whole capture on
+        // every pump.
+        let overlap = self.handshake_scanned.saturating_sub(HANDSHAKE_OVERLAP);
+        if !self.reported_cursor && contains_from(&self.captured, b"\x1b[6n", overlap) {
             // ConPTY waits for the cursor position before it forwards output.
             let _ = self.send(b"\x1b[1;1R");
             self.reported_cursor = true;
         }
-        if !self.answered_probe && contains(&self.captured, b"\x1b[c") {
+        if !self.answered_probe && contains_from(&self.captured, b"\x1b[c", overlap) {
             let _ = self.send(&probe_replies(self.answers_kitty));
             self.answered_probe = true;
         }
+        self.handshake_scanned = self.captured.len();
 
         true
     }
 
     /// Pumps until `needle` appears in the captured bytes or the timeout
     /// expires.
+    ///
+    /// Only the bytes that arrived since the last look are searched. A player
+    /// writes about 300 kB a frame at ten a second, in kilobyte reads;
+    /// rescanning the whole multi-megabyte capture for each of them is
+    /// quadratic and burns the CPU the child needs on a loaded runner.
     pub fn pump_until(&mut self, needle: &[u8], timeout: Duration) -> bool {
         if needle.is_empty() {
             return true;
         }
         let start = Instant::now();
+        let mut searched = 0;
         loop {
-            if contains(&self.captured, needle) {
+            if contains_from(&self.captured, needle, searched) {
                 return true;
             }
+            let before = self.captured.len();
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() || !self.pump(remaining) {
                 return contains(&self.captured, needle);
             }
+            // A match can straddle the boundary between the bytes already
+            // searched and the ones just appended, so the next scan restarts
+            // one needle short of the end.
+            searched = before.saturating_sub(needle.len().saturating_sub(1));
         }
     }
 
@@ -239,7 +284,16 @@ impl Drop for FakeTerminal {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+    contains_from(haystack, needle, 0)
+}
+
+fn contains_from(haystack: &[u8], needle: &[u8], from: usize) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack
+        .get(from..)
+        .is_some_and(|rest| rest.windows(needle.len()).any(|window| window == needle))
 }
 
 fn probe_replies(kitty: bool) -> Vec<u8> {
@@ -256,4 +310,39 @@ fn probe_replies(kitty: bool) -> Vec<u8> {
     replies.extend_from_slice(b"\x1b[8;24;80t");
     replies.extend_from_slice(b"\x1b[?62;c");
     replies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_from;
+
+    #[test]
+    fn a_needle_at_or_after_the_offset_is_found() {
+        assert!(contains_from(b"one paused two", b" paused ", 0));
+        assert!(contains_from(b"one paused two", b" paused ", 3));
+    }
+
+    #[test]
+    fn a_needle_that_begins_before_the_offset_is_not_searched_again() {
+        assert!(!contains_from(b"one paused two", b" paused ", 4));
+    }
+
+    #[test]
+    fn a_needle_straddling_the_boundary_is_found_when_the_search_restarts_one_short() {
+        // `pump_until` keeps one needle of overlap so a match split across two
+        // reads is not lost; this is that offset.
+        let haystack = b"0123456789";
+        let needle = b"456";
+        let already_searched = 5;
+        assert!(!contains_from(haystack, needle, already_searched));
+        let restart = already_searched - (needle.len() - 1);
+        assert!(contains_from(haystack, needle, restart));
+    }
+
+    #[test]
+    fn an_offset_past_the_end_and_an_empty_needle_find_nothing() {
+        assert!(!contains_from(b"short", b"or", 4));
+        assert!(!contains_from(b"short", b"or", usize::MAX));
+        assert!(!contains_from(b"short", b"", 0));
+    }
 }
