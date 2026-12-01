@@ -6,11 +6,12 @@
 
 [graph]
 all-features = true
-# Check the graphs CI actually builds. A dependency that only the Linux or macOS
-# job resolves must not pass on a Windows development host.
+# Check the graphs CI and a contributor build: Linux and Windows CI, the Intel
+# macOS runner CI uses, and Apple Silicon for native contributor builds.
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ]
 
