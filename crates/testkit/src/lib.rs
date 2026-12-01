@@ -21,9 +21,9 @@ pub use portable_pty::ExitStatus as PtyExitStatus;
 /// keeps a producer that never pauses from keeping the pump from returning.
 const DRAIN_BATCH: usize = 256;
 
-/// One less than the longest handshake reply the fake terminal looks for, so a
-/// reply split across two reads is not missed.
-const HANDSHAKE_OVERLAP: usize = 3;
+/// One less than the longest handshake reply the fake terminal looks for --
+/// `\x1b[6n`, four bytes -- so a reply split across two reads is not missed.
+const HANDSHAKE_OVERLAP: usize = b"\x1b[6n".len() - 1;
 
 /// A child running under a PTY, with a fake kitty terminal answering it.
 pub struct FakeTerminal {
@@ -164,8 +164,8 @@ impl FakeTerminal {
             .context("resizing the pty")
     }
 
-    /// Reads one chunk, answers any pending terminal handshake, and returns
-    /// whether a chunk arrived before the timeout.
+    /// Reads the queued chunks, answers any pending terminal handshake, and
+    /// returns whether a chunk arrived before the timeout.
     ///
     /// Every chunk already queued is appended before returning. A pty hands the
     /// child's writes over about a kilobyte at a time, and one scheduler
@@ -287,6 +287,11 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     contains_from(haystack, needle, 0)
 }
 
+/// Whether `needle` occurs in `haystack` at or after `from`.
+///
+/// An empty needle matches nothing here, unlike `str::contains`, whose empty
+/// needle always matches; `pump_until` returns `true` for one before it ever
+/// calls this, so the two agree where it matters.
 fn contains_from(haystack: &[u8], needle: &[u8], from: usize) -> bool {
     if needle.is_empty() {
         return false;
