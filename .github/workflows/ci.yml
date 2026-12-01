@@ -174,7 +174,8 @@ jobs:
         run: brew install ffmpeg
       # Windows links FFmpeg statically: there is nothing to download, but the
       # build needs the MSVC/SDK environment, GNU make and nasm. The archive
-      # then has no DLLs at all.
+      # then has no DLLs at all. v1 is the newest major; its Node 20 runtime is
+      # upstream's to update.
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -190,7 +191,7 @@ jobs:
       # which builds the prefix and the cache saves it for the next run.
       - name: Restore the static FFmpeg for this pin
         if: runner.os != 'macOS'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/ffmpeg-static/prefix
           key: ffmpeg-static-${{ runner.os }}-${{ hashFiles('scripts/ffmpeg-source.pin', 'scripts/static-ffmpeg.sh') }}
@@ -200,7 +201,7 @@ jobs:
           # An empty value tells the script to expect the workspace version.
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: bash scripts/release.sh "$TAG"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.os }}
           path: dist/*
@@ -218,11 +219,11 @@ jobs:
       # Reading this run's archives back before uploading them to the release.
       actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           fail_on_unmatched_files: true
