@@ -12,8 +12,9 @@ enable neither GPL nor nonfree components.
   no DLLs. The libraries were built from FFmpeg revision `b19b76de55`
   (`release/9.1`) by `scripts/static-windows.sh`, configured with
   `--toolchain=msvc --enable-static --disable-shared --disable-programs
-  --disable-doc --disable-avdevice --disable-avfilter --disable-gpl
-  --disable-nonfree --disable-version3`. The licence texts travel with the
+  --disable-doc --disable-avdevice --disable-avfilter --disable-network
+  --disable-autodetect --disable-gpl --disable-nonfree --disable-version3`.
+  The licence texts travel with the
   archive as `LICENSE-FFmpeg-COPYING.LGPLv2.1.txt` and
   `LICENSE-FFmpeg-COPYING.LGPLv3.txt`.
 

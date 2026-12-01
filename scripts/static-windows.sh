@@ -68,7 +68,7 @@ if [ "$build_ffmpeg" = 1 ]; then
         fi
     fi
 
-    configure_flags="--toolchain=msvc --enable-static --disable-shared --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-gpl --disable-nonfree --disable-version3"
+    configure_flags="--toolchain=msvc --enable-static --disable-shared --disable-programs --disable-doc --disable-avdevice --disable-avfilter --disable-network --disable-autodetect --disable-gpl --disable-nonfree --disable-version3"
     prefix_native=$(native "$prefix")
     stamp=$cache/configure.stamp
     want="$configure_flags --prefix=$prefix_native"
@@ -84,11 +84,12 @@ if [ "$build_ffmpeg" = 1 ]; then
     echo "static-windows: building FFmpeg" >&2
     (cd "$src" && make -j"${JOBS:-8}")
 
+    rm -rf "$prefix/include"
     mkdir -p "$prefix/lib"
     for lib in avcodec avformat avutil swscale swresample; do
-        mkdir -p "$prefix/include/$lib"
-        cp "$src/$lib/$lib.lib" "$prefix/lib/"
-        cp "$src/$lib"/*.h "$prefix/include/$lib/"
+        mkdir -p "$prefix/include/lib$lib"
+        cp "$src/lib$lib/$lib.lib" "$prefix/lib/"
+        cp "$src/lib$lib"/*.h "$prefix/include/lib$lib/"
     done
     cp "$src/COPYING.LGPLv2.1" "$src/COPYING.LGPLv3" "$prefix/" 2>/dev/null || true
 fi

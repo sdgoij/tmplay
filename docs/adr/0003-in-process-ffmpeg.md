@@ -196,7 +196,8 @@ Negative:
   therefore clones FFmpeg at the revision in `scripts/ffmpeg-source.pin`,
   configures it LGPL-only (`--toolchain=msvc --enable-static --disable-shared
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter
-  --disable-gpl --disable-nonfree --disable-version3`), runs `make`, and stages
+  --disable-network --disable-autodetect --disable-gpl --disable-nonfree
+  --disable-version3`), runs `make`, and stages
   the `.lib` files and headers itself. Rust is built with `+crt-static` so both
   sides use the static CRT, and the system import libraries FFmpeg needs are
   named explicitly. Verified: the executable imports only OS DLLs (`objdump
