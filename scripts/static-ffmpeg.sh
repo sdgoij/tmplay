@@ -30,6 +30,18 @@ if [ "$host" = windows ] && { [ -z "${INCLUDE:-}" ] || [ -z "${LIB:-}" ]; }; the
     echo "static-ffmpeg: INCLUDE and LIB are unset; run from an x64 Native Tools Command Prompt" >&2
     exit 1
 fi
+if [ "$host" = windows ]; then
+    # Git for Windows installs its own `link.exe` (the hardlink helper) in
+    # /usr/bin, and a shell started by Git's bash puts that directory ahead of
+    # the MSVC one from vcvars. rustc trusts a developer environment and calls
+    # `link.exe` by name, so the compiler's own directory has to come first or
+    # every link runs the hardlink helper.
+    compiler=$(command -v cl 2>/dev/null || true)
+    if [ -n "$compiler" ]; then
+        PATH=$(dirname "$compiler"):$PATH
+        export PATH
+    fi
+fi
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cache=${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}
