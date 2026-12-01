@@ -253,3 +253,24 @@ Negative:
   `/System/Library/Frameworks/*`, `/usr/lib/libSystem.B.dylib` and
   `/usr/lib/libiconv.2.dylib`, `minos 11.0`, 19 MB, and the binary played both
   fixtures at 10 fps, deleted the image and left the alternate screen.
+- 2026-12-01: The macOS archives are cross-compiled on the Intel runner. The
+  arm64 pool is usually saturated, one SDK holds both slices, and clang picks
+  the slice with `--target`, so the two architectures cost one job instead of a
+  wait. `scripts/ffmpeg-stage1.sh` takes a target triple for `build`, `prefix`,
+  `pack`, `publish` and `fetch` (defaulting to the host's) and configures a
+  cross target with `--enable-cross-compile --arch=<aarch64|x86_64>
+  --target-os=darwin --extra-cflags=--target=<triple> --extra-ldflags=...`;
+  x86_64 still needs nasm for its assembly, aarch64 does not. A cross prefix
+  lives in `target/ffmpeg-static/prefix-<triple>` while the native one keeps
+  `target/ffmpeg-static/prefix`, and the packed asset holds the directory under
+  its own name, so `fetch` unpacks either without a second idea of the layout.
+  `scripts/static-ffmpeg.sh` and `scripts/release.sh` take the target, build
+  into `target/<triple>/release/`, and name the archive after it. A cross
+  archive skips the `--version` run -- the binary cannot execute on the
+  builder -- and is verified against Cargo.toml's version instead; the native
+  archives still run theirs, and CI checks with `lipo` that each macOS archive
+  is the architecture it names. Targets other than the host's and the two
+  macOS architectures are refused. Verified on macOS 26.2 (arm64): the x86_64
+  prefix and binary build on the arm64 host, `lipo -archs` says `x86_64`, the
+  binary runs under Rosetta and plays `av.mp4` at 10 fps, and `release.sh
+  --target x86_64-apple-darwin` writes `tmplay-0.1.0-x86_64-apple-darwin`.

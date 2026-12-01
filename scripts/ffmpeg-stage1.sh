@@ -1,12 +1,17 @@
 #!/bin/sh
 # The static FFmpeg prefix: build it once, publish it, install it (ADR 003).
 #
-#   resolve  print `tag=` and `asset=` for the pinned commit and this host
+#   resolve  print `tag=` and `asset=` for the pinned commit and a target
 #   prefix   print the directory the built or fetched prefix lives in
-#   build    build the prefix for this host from scripts/ffmpeg-source.pin
+#   build    build the prefix for a target from scripts/ffmpeg-source.pin
 #   pack     write target/ffmpeg-stage1/<asset> and SHA256SUMS from a built prefix
 #   publish  create or update the release that carries them
-#   fetch    install the published prefix for this pin and host
+#   fetch    install the published prefix for this pin and target
+#
+# A target is a Rust triple and defaults to this host's. macOS targets are the
+# one cross build: the Intel release runner has the cores, the SDK targets both
+# architectures, and the arm64 runner pool is usually saturated. Everything
+# else builds natively.
 #
 # FFmpeg is linked statically on Linux, Windows and macOS, and the prefix that
 # makes that work is the expensive part of a release: a clone, a configure and a
@@ -73,7 +78,44 @@ posix() {
 
 cache=$(posix "${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}")
 src=$cache/src
-prefix=$(posix "${TMPLAY_FFMPEG_STATIC:-$cache/prefix}")
+
+# The triple a command works on: the caller's, or this host's.
+target_arg() {
+    if [ -n "${1:-}" ]; then
+        printf '%s\n' "$1"
+    else
+        triple
+    fi
+}
+
+# Refuses a target this host cannot build. Cross-compiling is set up for the two
+# macOS architectures only; a Linux or Windows prefix is native.
+check_target() {
+    if [ "$1" = "$(triple)" ]; then
+        return 0
+    fi
+    if [ "$host" = macos ]; then
+        case $1 in
+            aarch64-apple-darwin | x86_64-apple-darwin) return 0 ;;
+        esac
+    fi
+    echo "ffmpeg-stage1: $1 is not buildable on this host" >&2
+    echo "ffmpeg-stage1: the native triple and the two macOS architectures are the supported targets" >&2
+    exit 1
+}
+
+# Where a target's prefix lives. The native host keeps `prefix`, so existing
+# caches and the published assets keep their meaning; a cross target gets its
+# own directory, since two architectures cannot share one.
+prefix_for() {
+    if [ -n "${TMPLAY_FFMPEG_STATIC:-}" ]; then
+        posix "$TMPLAY_FFMPEG_STATIC"
+    elif [ "$1" = "$(triple)" ]; then
+        printf '%s\n' "$cache/prefix"
+    else
+        printf '%s\n' "$cache/prefix-$1"
+    fi
+}
 
 # Pin what the archive will run on. Without this the minimum macOS follows the
 # runner's SDK, so a release would quietly stop running on older systems when
@@ -106,10 +148,12 @@ triple() {
 }
 
 # Sets commit, url, branch, host_triple, tag and asset. The tag names the
-# release; the asset names the tarball inside it, which unpacks as `prefix/`.
+# release; the asset names the tarball inside it, which unpacks as the prefix
+# directory's own name.
 #
-# An argument names another host, for a caller that has to know about a prefix
-# it cannot build itself (`ci.yml` decides about the Windows one from Linux).
+# An argument names the target triple, for a caller that builds for another
+# architecture or has to know about a prefix it cannot build itself (`ci.yml`
+# decides about the Windows one from Linux).
 identity() {
     commit=$(pin_commit)
     url=$(sed -n 's/^url=//p' "$pin" | head -n 1)
@@ -134,7 +178,9 @@ cmd_resolve() {
 # licence copy looked under `target/` while the fetch had installed it under the
 # runner's temp directory.
 cmd_prefix() {
-    printf '%s\n' "$prefix"
+    target=$(target_arg "${1:-}")
+    check_target "$target"
+    prefix_for "$target"
 }
 
 clone_source() {
@@ -168,11 +214,14 @@ checkout_pin() {
 }
 
 cmd_build() {
+    target=$(target_arg "${1:-}")
+    check_target "$target"
+    prefix=$(prefix_for "$target")
     if [ -z "${TMPLAY_FFMPEG_STATIC:-}" ] && ready; then
         echo "ffmpeg-stage1: $prefix is already built" >&2
         return 0
     fi
-    identity
+    identity "$target"
     if [ -z "$url" ] || [ -z "$branch" ]; then
         echo "ffmpeg-stage1: $pin needs url and branch" >&2
         exit 1
@@ -188,10 +237,10 @@ cmd_build() {
     # `--disable-x86asm` without one, which is a crippled build a release
     # should not ship.
     if [ "$host" = macos ]; then
-        case $host_triple in
+        case $target in
             x86_64-*)
                 if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
-                    echo "ffmpeg-stage1: nasm or yasm is required for $host_triple (brew install nasm)" >&2
+                    echo "ffmpeg-stage1: nasm or yasm is required for $target (brew install nasm)" >&2
                     exit 1
                 fi
                 ;;
@@ -210,6 +259,20 @@ cmd_build() {
         # The same floor for FFmpeg's objects, so the final link does not warn
         # about a library built for a newer macOS than the executable.
         configure_flags="$configure_flags --extra-cflags=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET --extra-ldflags=-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    fi
+    if [ "$target" != "$(triple)" ]; then
+        # One SDK, two architectures: clang selects the slice with `--target`,
+        # and `--arch` tells FFmpeg which assembly to assemble. `--target` also
+        # keeps the deployment minimum in step with the flags above.
+        case $target in
+            aarch64-apple-darwin) ff_arch=aarch64 ;;
+            x86_64-apple-darwin) ff_arch=x86_64 ;;
+            *)
+                echo "ffmpeg-stage1: no configure mapping for $target" >&2
+                exit 1
+                ;;
+        esac
+        configure_flags="$configure_flags --enable-cross-compile --arch=$ff_arch --target-os=darwin --extra-cflags=--target=$target --extra-ldflags=--target=$target"
     fi
     (
         cd "$src"
@@ -266,7 +329,10 @@ check_sums() {
 }
 
 cmd_pack() {
-    identity
+    target=$(target_arg "${1:-}")
+    check_target "$target"
+    prefix=$(prefix_for "$target")
+    identity "$target"
     if ! ready; then
         echo "ffmpeg-stage1: $prefix has no static FFmpeg to pack" >&2
         exit 1
@@ -276,14 +342,15 @@ cmd_pack() {
     out=$root/target/ffmpeg-stage1
     rm -rf "$out"
     mkdir -p "$out"
-    # The archive holds `prefix/`, so `fetch` extracts it into the cache parent.
+    # The archive holds the prefix directory under its own name, so `fetch`
+    # extracts it beside its siblings in the cache.
     tar -czf "$out/$asset" -C "$(dirname -- "$prefix")" "$(basename -- "$prefix")"
     (cd "$out" && write_sums "$asset")
     echo "ffmpeg-stage1: target/ffmpeg-stage1/$asset" >&2
 }
 
 cmd_publish() {
-    identity
+    identity "$(target_arg "${1:-}")"
     short=$(printf '%s' "$commit" | cut -c1-12)
     out=$root/target/ffmpeg-stage1
     if [ ! -f "$out/$asset" ] || [ ! -f "$out/SHA256SUMS" ]; then
@@ -294,7 +361,7 @@ cmd_publish() {
 \`$host_triple\` with \`scripts/ffmpeg-stage1.sh\`.
 
 - source: \`$url\`, \`$branch\`
-- payload: \`prefix/{include,lib,COPYING.LGPLv2.1,COPYING.LGPLv3}\`
+- payload: the prefix directory (\`include/\`, \`lib/\` and the two COPYING files)
 - consumed by the archive jobs in \`ci.yml\` and by \`just static-fetch\`"
     if gh release view "$tag" >/dev/null 2>&1; then
         gh release upload "$tag" "$out/$asset" "$out/SHA256SUMS" --clobber
@@ -308,7 +375,10 @@ cmd_publish() {
 }
 
 cmd_fetch() {
-    identity
+    target=$(target_arg "${1:-}")
+    check_target "$target"
+    prefix=$(prefix_for "$target")
+    identity "$target"
     installed=$(cat "$prefix/.ffmpeg-stage1" 2>/dev/null || true)
     if [ "$installed" = "$tag" ] && ready; then
         echo "ffmpeg-stage1: $tag is already installed at $prefix" >&2
@@ -341,8 +411,8 @@ cmd_fetch() {
     (cd "$tmp" && check_sums)
 
     rm -rf "$prefix"
-    mkdir -p "$cache"
-    tar -xzf "$tmp/$asset" -C "$cache"
+    mkdir -p "$(dirname -- "$prefix")"
+    tar -xzf "$tmp/$asset" -C "$(dirname -- "$prefix")"
     rm -rf "$tmp"
     if ! ready; then
         echo "ffmpeg-stage1: $asset did not contain prefix/lib/$lib_name" >&2
@@ -358,7 +428,7 @@ command=${1:-}
 case $command in
     resolve | prefix | build | pack | publish | fetch) ;;
     *)
-        echo "usage: scripts/ffmpeg-stage1.sh resolve [host]|prefix|build|pack|publish|fetch" >&2
+        echo "usage: scripts/ffmpeg-stage1.sh resolve [target]|prefix [target]|build [target]|pack [target]|publish [target]|fetch [target]" >&2
         exit 2
         ;;
 esac

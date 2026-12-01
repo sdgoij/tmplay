@@ -184,11 +184,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          # The archive matrix's hosts: a prefix belongs to one host, so each
-          # names its own release. `resolve` names them, so the tag is built in
-          # one place.
+          # The archive matrix's targets: a prefix belongs to one target, so
+          # each names its own release. `resolve` names them, so the tag is
+          # built in one place.
           needed=false
-          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin; do
+          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
             tag=$(sh scripts/ffmpeg-stage1.sh resolve "$triple" | sed -n 's/^tag=//p')
             if gh release view "$tag" > /dev/null 2>&1; then
               echo "- $tag published" >> "$GITHUB_STEP_SUMMARY"
@@ -234,9 +234,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel: the arm64 runner pool is usually saturated; this
-        # makes the macOS archive x86_64 (Rosetta on Apple Silicon).
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # `macos-15-intel` also builds the arm64 archive: clang and the SDK hold
+        # both slices, and the arm64 runner pool is usually saturated, so
+        # cross-compiling is faster than waiting for one.
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
@@ -259,7 +268,11 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install nasm make -y --no-progress
       - uses: Swatinem/rust-cache@v2
-      # The prefix is published once per pin and host: fetching it is seconds
+        with:
+          # Two macOS jobs, one per architecture: a shared key would make them
+          # overwrite each other's `target/`.
+          key: ${{ matrix.target }}
+      # The prefix is published once per pin and target: fetching it is seconds
       # where building it is minutes (`scripts/ffmpeg-stage1.sh`).
       # `TMPLAY_FFMPEG_CACHE` keeps it out of `target/`, where the rust cache
       # would carry it between runs; the archive step below names the same path.
@@ -268,7 +281,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
-        run: sh scripts/ffmpeg-stage1.sh fetch
+        run: sh scripts/ffmpeg-stage1.sh fetch "${{ matrix.target }}"
       - name: Build and archive
         shell: bash
         env:
@@ -276,20 +289,30 @@ jobs:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           # The same cache the fetch above installed into.
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
-        run: bash scripts/release.sh "$TAG"
+        run: bash scripts/release.sh --target "${{ matrix.target }}" "$TAG"
       # The archive promises no third-party libraries. `otool` is the check: a
       # stray dylib is a Homebrew dependency the tarball would not carry.
       - name: Check the macOS binary needs no third-party libraries
         if: runner.os == 'macOS'
         run: |
           set -eu
-          if otool -L target/release/tmplay | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
+          exe=target/${{ matrix.target }}/release/tmplay
+          if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
             echo "::error::the archive links a library outside macOS"
+            exit 1
+          fi
+          case ${{ matrix.target }} in
+            aarch64-*) want=arm64 ;;
+            *) want=x86_64 ;;
+          esac
+          got=$(lipo -archs "$exe")
+          if [ "$got" != "$want" ]; then
+            echo "::error::$exe is $got, not $want"
             exit 1
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: archive-${{ matrix.os }}
+          name: archive-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 

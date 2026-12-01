@@ -1,6 +1,12 @@
 #!/bin/sh
 # Build tmplay with FFmpeg linked statically (ADR 003).
 #
+# Usage: scripts/static-ffmpeg.sh [target]
+#
+# The target defaults to this host's triple. A macOS target may be built on
+# either macOS architecture -- one SDK holds both slices -- which is how the
+# Intel release runner also produces the arm64 archive.
+#
 # Linux: a native gcc build; the executable needs no libav packages at runtime.
 # Windows: an MSVC build; run from an x64 Native Tools Command Prompt, or a
 # shell where vcvars64.bat has been called.
@@ -9,12 +15,13 @@
 # libav*.dylib set.
 #
 # The prefix itself comes from `scripts/ffmpeg-stage1.sh build`, which is reused
-# when it is already in place. CI publishes that prefix once per pin as a
-# release and fetches it, so this script is the local source build and the caller
-# that links tmplay against whatever prefix is there.
+# when it is already in place. CI publishes that prefix once per pin and target
+# as a release and fetches it, so this script is the local source build and the
+# caller that links tmplay against whatever prefix is there.
 #
-# The prefix is `target/ffmpeg-static/prefix`; `TMPLAY_FFMPEG_CACHE` moves it and
-# `TMPLAY_FFMPEG_STATIC` reuses one, never building.
+# The prefix is `target/ffmpeg-static/prefix` for the host and
+# `target/ffmpeg-static/prefix-<triple>` for a cross target; `TMPLAY_FFMPEG_CACHE`
+# moves them and `TMPLAY_FFMPEG_STATIC` reuses one, never building.
 set -eu
 
 case $(uname -s 2>/dev/null || true) in
@@ -36,6 +43,20 @@ if [ "$host" = macos ] && [ -z "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
     export MACOSX_DEPLOYMENT_TARGET
 fi
 
+host_triple() {
+    found=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+    if [ -z "$found" ]; then
+        echo "static-ffmpeg: rustc did not report a host triple" >&2
+        exit 1
+    fi
+    printf '%s\n' "$found"
+}
+
+target=$(host_triple)
+if [ -n "${1:-}" ]; then
+    target=$1
+fi
+
 if [ "$host" = windows ]; then
     lib_name=avcodec.lib
 else
@@ -50,19 +71,9 @@ native() {
     fi
 }
 
-# `runner.temp` is a Windows path (`D:\a\_temp`); the prefix has to be POSIX
-# before `mkdir`, a test or `tar` sees it, and GNU tar reads the colon as a
-# remote host. `ffmpeg-stage1.sh` has the same helper for the same reason.
-posix() {
-    if command -v cygpath >/dev/null 2>&1; then
-        cygpath -u "$1"
-    else
-        printf '%s\n' "$1"
-    fi
-}
-
-cache=$(posix "${TMPLAY_FFMPEG_CACHE:-$root/target/ffmpeg-static}")
-prefix=$(posix "${TMPLAY_FFMPEG_STATIC:-$cache/prefix}")
+# One home for the path: the stage1 script also decides where `fetch` installs
+# and where `release.sh` looks for the licence texts.
+prefix=$(sh "$root/scripts/ffmpeg-stage1.sh" prefix "$target")
 
 ready() {
     [ -f "$prefix/lib/$lib_name" ] && [ -f "$prefix/include/libavutil/avutil.h" ]
@@ -77,11 +88,22 @@ if [ "$host" = windows ]; then
 fi
 
 if ! ready; then
-    sh "$root/scripts/ffmpeg-stage1.sh" build
+    sh "$root/scripts/ffmpeg-stage1.sh" build "$target"
 fi
 if ! ready; then
     echo "static-ffmpeg: $prefix is missing the static FFmpeg prefix" >&2
     exit 1
+fi
+
+# A cross target needs its standard library; installing one is a no-op otherwise.
+if [ "$target" != "$(host_triple)" ]; then
+    case " $(rustup target list --installed 2>/dev/null || true) " in
+        *" $target "*) ;;
+        *)
+            echo "static-ffmpeg: installing the $target standard library" >&2
+            rustup target add "$target"
+            ;;
+    esac
 fi
 
 if [ "$host" = windows ]; then
@@ -98,11 +120,11 @@ fi
 
 cd "$root"
 if [ "$host" = windows ]; then
-    cargo build --release -p tmplay
+    cargo build --release -p tmplay --target "$target"
 else
     # `static-link` makes rustc request the prefix's archives as static libs;
     # otherwise `-lavcodec` resolves to a system `.so` that is searched first.
-    cargo build --release -p tmplay --features static-link
+    cargo build --release -p tmplay --target "$target" --features static-link
 fi
 
-echo "static-ffmpeg: target/release/tmplay links FFmpeg statically (prefix $FFMPEG_DIR)" >&2
+echo "static-ffmpeg: tmplay for $target links FFmpeg statically (prefix $FFMPEG_DIR)" >&2

@@ -98,29 +98,31 @@ play file *args: _ffmpeg
 doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
-# Build an archive for this host. The tag must be `tmplay --version` or a
+# Build an archive for a target. The tag must be `tmplay --version` or a
 # pre-release of it, such as `v0.1.0-preview.1`. The archive links FFmpeg
-# statically; `--dynamic` links the host's shared build instead.
+# statically; `--dynamic` links the host's shared build instead. `--target`
+# names another triple, for example the other macOS architecture.
 release *args:
     sh scripts/release.sh {{args}}
 
-# Build with FFmpeg linked statically: a standalone executable on Linux,
-# Windows and macOS (no DLLs, no distro libav, no Homebrew FFmpeg at runtime).
-# Windows needs an x64 Native Tools Command Prompt; x86_64 macOS needs nasm.
-# A macOS executable still loads Apple's system frameworks, since macOS has no
-# static libSystem. The prefix lives under target/ffmpeg-static and is reused
-# until the pin or the build changes; `static-fetch` installs the published one
-# instead of building it.
-static:
-    sh scripts/static-ffmpeg.sh
+# Build with FFmpeg linked statically for `target` (default: this host): a
+# standalone executable on Linux, Windows and macOS (no DLLs, no distro libav,
+# no Homebrew FFmpeg at runtime). Windows needs an x64 Native Tools Command
+# Prompt; x86_64 needs nasm. A macOS executable still loads Apple's system
+# frameworks, since macOS has no static libSystem. The prefix lives under
+# target/ffmpeg-static and is reused until the pin or the build changes;
+# `static-fetch` installs the published one instead of building it.
+static *target:
+    sh scripts/static-ffmpeg.sh {{target}}
 
 alias static-windows := static
 
-# Install the static FFmpeg prefix published for this pin and host, instead of
+# Install the static FFmpeg prefix published for this pin and target, instead of
 # building FFmpeg from source (`scripts/ffmpeg-stage1.sh fetch`). The FFmpeg
-# stage1 workflow publishes one per pin; CI uses this and so can a developer.
-static-fetch:
-    sh scripts/ffmpeg-stage1.sh fetch
+# stage1 workflow publishes one per pin and target; CI uses this and so can a
+# developer.
+static-fetch *target:
+    sh scripts/ffmpeg-stage1.sh fetch {{target}}
 
 # The cargo-feature route (Linux/macOS). It does not share the pin cache and is
 # slower to iterate; it remains the way to exercise ffmpeg-next's own `build`.

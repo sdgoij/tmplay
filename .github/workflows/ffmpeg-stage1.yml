@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   build:
-    name: Stage1 (${{ matrix.os }})
+    name: Stage1 (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # Only this job needs to write, and only for its own release.
@@ -36,9 +36,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every host that links FFmpeg statically. A prefix is host-specific, so
-        # each names its own release.
-        os: [ubuntu-24.04, windows-latest, macos-15-intel]
+        # Every target that links FFmpeg statically. A prefix belongs to one
+        # target, so each names its own release. Both macOS architectures are
+        # built on the Intel runner: one SDK holds both slices, and the arm64
+        # pool is usually saturated.
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
@@ -47,7 +57,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y nasm yasm
       # x86_64's assembly needs an assembler; configure would otherwise build a
-      # crippled library. Apple silicon has its assembly built in.
+      # crippled library. Apple silicon's assembly is built by clang.
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
         run: brew install nasm
@@ -63,7 +73,7 @@ jobs:
       - name: Resolve the release and asset
         id: identity
         shell: bash
-        run: sh scripts/ffmpeg-stage1.sh resolve >> "$GITHUB_OUTPUT"
+        run: sh scripts/ffmpeg-stage1.sh resolve "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
       - name: Check the pin is already published
         id: published
         shell: bash
@@ -84,7 +94,7 @@ jobs:
           # Keep the FFmpeg source out of `target/`, where a rust cache would
           # carry it between runs.
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
-        run: sh scripts/ffmpeg-stage1.sh build
+        run: sh scripts/ffmpeg-stage1.sh build "${{ matrix.target }}"
       - name: Publish the prefix
         if: steps.published.outputs.published != 'true'
         shell: bash
@@ -93,5 +103,5 @@ jobs:
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
         run: |
           set -eu
-          sh scripts/ffmpeg-stage1.sh pack
-          sh scripts/ffmpeg-stage1.sh publish
+          sh scripts/ffmpeg-stage1.sh pack "${{ matrix.target }}"
+          sh scripts/ffmpeg-stage1.sh publish "${{ matrix.target }}"

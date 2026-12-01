@@ -654,10 +654,11 @@ is host-gated: the PTY files are Unix-only and the device test is behind a
 feature, so `--include-ignored` runs everywhere. Every archive is a single
 executable with FFmpeg linked statically: no DLLs, no libav packages, no
 Homebrew FFmpeg. On macOS the Apple system frameworks are still loaded
-dynamically, since macOS has no static libSystem. The static prefix is built
-once per pin and host, published as a prerelease, and fetched by the archive
-jobs, so CI rebuilds FFmpeg only when the pin moves. The run on the physical
-reference laptop and a tagged CI release remain.
+dynamically, since macOS has no static libSystem, and both macOS archives are
+built on the Intel runner (the arm64 one by cross-compiling). The static prefix
+is built once per pin and target, published as a prerelease, and fetched by the
+archive jobs, so CI rebuilds FFmpeg only when the pin moves. The run on the
+physical reference laptop and a tagged CI release remain.
 
 ## Repository layout (target)
 

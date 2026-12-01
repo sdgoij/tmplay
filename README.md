@@ -143,12 +143,18 @@ per-machine config if you want the variable without exporting it.
 the development packages for the gate. For a standalone binary, `just static`
 builds FFmpeg from the pinned source and links it into the executable on Linux,
 Windows and macOS (Windows needs an x64 Native Tools Command Prompt; x86_64
-macOS needs `nasm`, which the FFmpeg stage1 workflow installs). The prefix in
+needs `nasm`, which the FFmpeg stage1 workflow installs). The prefix in
 `target/ffmpeg-static` is reused until the pin or `scripts/static-ffmpeg.sh`
 changes, and CI caches it under that same key. `just vendored` remains the
 cargo-feature route (`--features vendored`; `ffmpeg-next/build` plus
 `build-portable`). A macOS executable still loads Apple's system frameworks --
 macOS has no static libSystem -- but it needs no Homebrew FFmpeg.
+
+On macOS either architecture can be built on either Mac: `just static
+x86_64-apple-darwin` or `just static aarch64-apple-darwin`. The release job
+uses that to build both archives on the Intel runner, since the arm64 pool is
+usually saturated. The binary lands in `target/<triple>/release/tmplay` and the
+prefix in `target/ffmpeg-static/prefix-<triple>`.
 
 Enable the hook once per clone:
 
@@ -175,7 +181,9 @@ terms differ by platform:
 
 - **Windows, Linux and macOS.** FFmpeg is linked statically into the
   executable; the archive ships no DLLs, Linux needs no libav packages and
-  macOS needs no Homebrew. It carries FFmpeg's licence texts and names the
+  macOS needs no Homebrew. The macOS archives are published for both
+  architectures (`x86_64` and `arm64`), built from the revision named here by
+  the same script. It carries FFmpeg's licence texts and names the
   source revision and the build script (`scripts/static-ffmpeg.sh`), and the
   project provides the object files and static libraries used for the build on
   request, so a modified FFmpeg can be relinked. Apple's system frameworks are
@@ -185,9 +193,12 @@ terms differ by platform:
   licence feature stays off. Releases use `scripts/static-ffmpeg.sh` so the
   prefix can be cached by pin; `vendored` is the user-facing alternative.
 
-`scripts/release.sh [--static|--dynamic]` packages the binary, `LICENSE.md`,
-`README.md` and the notices, and refuses to write an archive unless the tag is
-`tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a `tmplay
-0.1.0`). Static is the default on every host; `--dynamic` links the system's
-shared FFmpeg instead (Homebrew on macOS, the distribution packages on Linux,
-the pinned DLLs on Windows).
+`scripts/release.sh [--static|--dynamic] [--target <triple>]` packages the
+binary, `LICENSE.md`, `README.md` and the notices, and refuses to write an
+archive unless the tag is `tmplay --version` or a pre-release of it
+(`v0.1.0-preview.1` packages a `tmplay 0.1.0`). Static is the default on every
+host; `--dynamic` links the system's shared FFmpeg instead (Homebrew on macOS,
+the distribution packages on Linux, the pinned DLLs on Windows). `--target`
+names another triple, which is how one Intel runner writes both macOS
+archives; a cross-built archive is named after its target and its version is
+checked against `Cargo.toml`, since the binary cannot run on the builder.
