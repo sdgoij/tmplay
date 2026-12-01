@@ -1,17 +1,17 @@
 #!/bin/sh
 # Put the discovered FFmpeg into the environment for a linked build.
 #
-# Usage: . scripts/ffmpeg-env.sh [repo-root]
+# Usage: . scripts/ffmpeg-env.sh
 #
-# A POSIX shell does not tell a sourced file its own path, so the caller passes
-# the repository root (or accepts the current directory). The pre-commit hook
-# and scripts/cargo.sh both pass it explicitly.
+# The caller exports TMPLAY_ROOT (or is already at the repository root). The
+# dot command does not pass arguments under every /bin/sh (dash takes the
+# caller's positional parameters), so the root travels in a variable.
 #
 # A platform where pkg-config finds FFmpeg gets an empty answer, and this leaves
 # FFMPEG_DIR unset so the system packages are used.
 set -eu
 
-root=${1:-$(pwd)}
+root=${TMPLAY_ROOT:-$(pwd)}
 dir=$(sh "$root/scripts/ffmpeg-dir.sh")
 
 if [ -n "$dir" ]; then

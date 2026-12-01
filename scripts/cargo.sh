@@ -8,6 +8,8 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-. "$root/scripts/ffmpeg-env.sh" "$root"
+TMPLAY_ROOT=$root
+export TMPLAY_ROOT
+. "$root/scripts/ffmpeg-env.sh"
 
 exec cargo "$@"
