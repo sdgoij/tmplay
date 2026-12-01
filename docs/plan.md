@@ -643,7 +643,8 @@ renderer and adds ` muted` when muted.
 
 Exit: the budgets in the table are met on the reference laptop; tmux 3.3+
 passthrough is tested; a tagged release produces archives whose `tmplay
---version` matches the tag.
+--version` names the tag (a pre-release tag such as `v0.1.0-preview.1` packages
+the workspace version it is a pre-release of).
 
 M6 is in progress. Tmux passthrough, `--stats`, the encoder benchmark, the
 pipeline measurement, the probe's codec/audio/area lines and the release script

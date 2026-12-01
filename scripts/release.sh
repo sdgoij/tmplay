@@ -3,8 +3,10 @@
 #
 # Usage: scripts/release.sh [--static|--dynamic] [tag]
 #
-# With a tag such as `v0.1.0` the built binary's `--version` must match it, or
-# nothing is written; without an argument the workspace version is expected.
+# The tag names the archive. The binary reports the workspace version, so a tag
+# is accepted when it is that version or a pre-release of it
+# (`v0.1.0-preview.1` packages a `tmplay 0.1.0`); anything else writes nothing.
+# Without an argument the workspace version is expected.
 #
 # Static is the default on Windows and Linux: FFmpeg is linked into the
 # executable by scripts/static-ffmpeg.sh, so the archive ships no DLLs and
@@ -48,14 +50,20 @@ if [ "$static" = 1 ] && [ "$host" = macos ]; then
     exit 1
 fi
 
-expected=${tag#v}
-if [ -z "$expected" ]; then
-    expected=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-fi
-if [ -z "$expected" ]; then
+version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+if [ -z "$version" ]; then
     echo "release: cannot read the workspace version from Cargo.toml" >&2
     exit 1
 fi
+
+# The binary carries the crate version, not the tag, so a pre-release tag is
+# accepted when its base is the workspace version. Comparing the base still
+# catches a tag on a commit that names a different version.
+expected=${tag#v}
+if [ -z "$expected" ]; then
+    expected=$version
+fi
+base=${expected%%-*}
 
 ffmpeg_bin=""
 if [ "$static" = 1 ]; then
@@ -91,9 +99,9 @@ if [ ! -f "$exe" ]; then
 fi
 
 got=$("$exe" --version)
-if [ "$got" != "tmplay $expected" ]; then
+if [ "$got" != "tmplay $base" ]; then
     echo "release: --version says '$got', but the release is '$expected'" >&2
-    echo "release: bump [workspace.package] version or tag the matching commit" >&2
+    echo "release: tag v$version or v$version-<prerelease> of this commit" >&2
     exit 1
 fi
 

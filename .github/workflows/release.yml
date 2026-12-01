@@ -1,9 +1,10 @@
 name: Release
 
-# One archive per platform on a version tag. The tag decides the expected
-# version: scripts/release.sh refuses to package a binary whose `--version`
-# does not match it. `workflow_dispatch` builds the archives without
-# publishing them.
+# One archive per platform on a version tag. The tag names the archive and
+# must be the workspace version or a pre-release of it (`v0.1.0-preview.1`), so
+# a preview release needs no version bump; scripts/release.sh refuses to
+# package a binary whose `--version` is a different version.
+# `workflow_dispatch` builds the archives without publishing them.
 
 on:
   push:

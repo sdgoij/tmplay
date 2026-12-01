@@ -221,3 +221,9 @@ Negative:
   keyed by its pinned inputs): a pin or recipe change builds, anything else
   restores. The separate `vendored` CI job is gone; the archive job exercises
   the static build, and `just vendored` remains for the bindings' own path.
+- 2026-12-01: A release tag may be a pre-release of the workspace version.
+  `scripts/release.sh` compares the tag's base (`0.1.0` from
+  `v0.1.0-preview.1`) with `tmplay --version`, so a preview tag packages the
+  unmodified crate version instead of forcing a `[workspace.package]` bump for
+  every tag. A tag on a commit that names another version still refuses to
+  write an archive, and the archive name keeps the full tag version.

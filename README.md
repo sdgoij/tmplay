@@ -185,6 +185,7 @@ terms differ by platform:
   prefix can be cached by pin; `vendored` is the user-facing alternative.
 
 `scripts/release.sh [--static|--dynamic]` packages the binary, `LICENSE.md`,
-`README.md` and the notices, and refuses to write an archive unless `tmplay
---version` matches the release tag. Static is the default on Windows and Linux;
-macOS defaults to `--dynamic`.
+`README.md` and the notices, and refuses to write an archive unless the tag is
+`tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a `tmplay
+0.1.0`). Static is the default on Windows and Linux; macOS defaults to
+`--dynamic`.

@@ -92,7 +92,8 @@ play file *args: _ffmpeg
 doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
-# Build an archive for this host. The tag must match `tmplay --version`.
+# Build an archive for this host. The tag must be `tmplay --version` or a
+# pre-release of it, such as `v0.1.0-preview.1`.
 # Windows: `just release --static v0.1.0` links FFmpeg statically (no DLLs);
 # without `--static` the archive bundles the pinned DLLs.
 release *args:
