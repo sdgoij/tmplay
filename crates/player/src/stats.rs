@@ -12,6 +12,8 @@ pub struct RenderStats {
     pub bytes: u64,
     /// Time spent building the frame bytes, not writing them.
     pub encode: Duration,
+    /// Time blocked in `write_all`/`flush`: how much the terminal held us up.
+    pub write: Duration,
 }
 
 /// One playback's totals: the scheduler's counts plus the renderer's.
@@ -25,6 +27,8 @@ pub struct Stats {
     pub bytes: u64,
     /// Frame encoding time.
     pub encode: Duration,
+    /// Time spent waiting on the terminal.
+    pub write: Duration,
 }
 
 impl Stats {
@@ -34,6 +38,7 @@ impl Stats {
             drops,
             bytes: render.bytes,
             encode: render.encode,
+            write: render.write,
         }
     }
 
@@ -41,9 +46,10 @@ impl Stats {
     pub fn line(&self) -> String {
         let millis = u64::try_from(self.encode.as_millis()).unwrap_or(u64::MAX);
         let average = millis.checked_div(self.frames).unwrap_or(0);
+        let blocked = u64::try_from(self.write.as_millis()).unwrap_or(u64::MAX);
         format!(
-            "stats: frames={} drops={} bytes={} encode={}ms avg={}ms",
-            self.frames, self.drops, self.bytes, millis, average
+            "stats: frames={} drops={} bytes={} encode={}ms write={}ms avg={}ms",
+            self.frames, self.drops, self.bytes, millis, blocked, average
         )
     }
 }
@@ -59,16 +65,20 @@ mod tests {
             drops: 12,
             bytes: 1_234_567,
             encode: Duration::from_millis(1_200),
+            write: Duration::from_millis(600),
         };
         assert_eq!(
             stats.line(),
-            "stats: frames=300 drops=12 bytes=1234567 encode=1200ms avg=4ms"
+            "stats: frames=300 drops=12 bytes=1234567 encode=1200ms write=600ms avg=4ms"
         );
     }
 
     #[test]
     fn no_frames_has_no_average() {
         let stats = Stats::default();
-        assert_eq!(stats.line(), "stats: frames=0 drops=0 bytes=0 encode=0ms avg=0ms");
+        assert_eq!(
+            stats.line(),
+            "stats: frames=0 drops=0 bytes=0 encode=0ms write=0ms avg=0ms"
+        );
     }
 }

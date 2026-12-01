@@ -528,6 +528,13 @@ time. A benchmark is a wall-clock loop in an `#[ignore]`d test; the result is
 recorded in the commit body and in [`docs/perf.md`](perf.md), never asserted in
 the gate.
 
+Two knobs keep a larger terminal inside these budgets. `--compress auto` (the
+default) deflates a frame of at most 1 000 000 pixels and sends a larger one raw,
+because deflate cost is linear in pixels. `--max-pixels` (default 1 000 000;
+`0` removes it) caps the decoder's target; the placement still covers the cell
+rectangle, so the terminal upscales. The two match by default, so a capped frame
+is always deflated. The scaling session in [`perf.md`](perf.md) records both.
+
 ## Milestones
 
 ### M0 — scaffold and foundations (done)

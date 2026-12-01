@@ -36,8 +36,15 @@ pub struct HalfBlockRenderer<W: Write> {
     writer: W,
     /// The cells the last picture covered, so `clear` erases exactly those.
     shown: Option<(Grid, Grid)>,
+    /// The pixels of the last frame at the same geometry. A cell whose two
+    /// halves are unchanged is skipped instead of repainted, which is what
+    /// keeps a mostly-static picture cheap to send.
+    previous: Option<(Size, Vec<u8>)>,
+    /// The escape run, refilled in place every frame.
+    buffer: String,
     bytes: u64,
     encode: Duration,
+    write: Duration,
 }
 
 impl<W: Write> HalfBlockRenderer<W> {
@@ -45,8 +52,11 @@ impl<W: Write> HalfBlockRenderer<W> {
         Self {
             writer,
             shown: None,
+            previous: None,
+            buffer: String::new(),
             bytes: 0,
             encode: Duration::ZERO,
+            write: Duration::ZERO,
         }
     }
 }
@@ -76,34 +86,104 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         }
 
         let (row, column) = layout.cursor();
+        let width = frame.size().width;
+        let data = frame.data();
+        let previous = match &self.previous {
+            Some((size, pixels)) if *size == frame.size() => Some(pixels.as_slice()),
+            _ => None,
+        };
+
         let started = Instant::now();
-        let mut out = String::from("\x1b[0m");
+        let out = &mut self.buffer;
+        out.clear();
         let mut foreground: Option<[u8; 3]> = None;
         let mut background: Option<[u8; 3]> = None;
+        // A first frame, or one after a clear or a resize, has nothing to
+        // compare against and is drawn in full.
+        let mut written = previous.is_none();
+        if written {
+            out.push_str("\x1b[0m");
+        }
 
         for line in 0..cells.rows {
+            // Skip a row outright when no cell in it changed: the terminal still
+            // shows the previous frame there.
+            if let Some(previous) = previous
+                && (0..cells.columns).all(|x| same_cell(previous, data, width, x, line))
+            {
+                continue;
+            }
+
             let _ = write!(out, "\x1b[{};{}H", row + line, column);
+            let mut skip = 0u32;
             for x in 0..cells.columns {
-                let top = pixel(frame, x, line * 2)?;
-                let bottom = pixel(frame, x, line * 2 + 1)?;
+                if let Some(previous) = previous
+                    && same_cell(previous, data, width, x, line)
+                {
+                    // Advance over the untouched cell only when something later
+                    // in the row needs repainting; a trailing run is dropped
+                    // because the next row moves the cursor anyway.
+                    skip += 1;
+                    continue;
+                }
+
+                written = true;
+                if skip > 0 {
+                    let _ = write!(out, "\x1b[{skip}C");
+                    skip = 0;
+                }
+
+                let top = cell(data, width, x, line * 2);
+                let bottom = cell(data, width, x, line * 2 + 1);
+                if top == bottom {
+                    // One colour fills the cell, so a full block needs only the
+                    // foreground and leaves the background untouched.
+                    if foreground != Some(top) {
+                        let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
+                        foreground = Some(top);
+                    }
+                    out.push('█');
+                    continue;
+                }
 
                 if foreground != Some(top) {
-                    let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
-                    foreground = Some(top);
-                }
-                if background != Some(bottom) {
+                    if background != Some(bottom) {
+                        // Both halves changed: one CSI sets both colours and
+                        // saves the second `CSI` introducer and terminators.
+                        let _ = write!(
+                            out,
+                            "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+                            top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
+                        );
+                        foreground = Some(top);
+                        background = Some(bottom);
+                    } else {
+                        let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
+                        foreground = Some(top);
+                    }
+                } else if background != Some(bottom) {
                     let _ = write!(out, "\x1b[48;2;{};{};{}m", bottom[0], bottom[1], bottom[2]);
                     background = Some(bottom);
                 }
                 out.push('▀');
             }
         }
-        out.push_str("\x1b[0m");
+        if written {
+            // Leave the terminal in its default colours for the status row.
+            out.push_str("\x1b[0m");
+        }
         self.encode = self.encode.saturating_add(started.elapsed());
 
-        self.writer.write_all(out.as_bytes())?;
-        self.writer.flush()?;
-        self.bytes = self.bytes.saturating_add(count(out.len()));
+        if !out.is_empty() {
+            let writing = Instant::now();
+            self.writer.write_all(out.as_bytes())?;
+            self.writer.flush()?;
+            self.write = self.write.saturating_add(writing.elapsed());
+            self.bytes = self.bytes.saturating_add(count(out.len()));
+        }
+        if written {
+            self.previous = Some((frame.size(), data.to_vec()));
+        }
         self.shown = Some((layout.origin, cells));
         Ok(())
     }
@@ -113,11 +193,14 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
     }
 
     fn clear(&mut self) -> io::Result<()> {
+        self.previous = None;
         let Some((origin, cells)) = self.shown.take() else {
             return Ok(());
         };
 
-        let mut out = String::from("\x1b[0m");
+        let out = &mut self.buffer;
+        out.clear();
+        out.push_str("\x1b[0m");
         for line in 0..cells.rows {
             let _ = write!(out, "\x1b[{};{}H", origin.rows + 1 + line, origin.columns + 1);
             for _ in 0..cells.columns {
@@ -126,14 +209,17 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         }
         out.push_str("\x1b[0m");
 
+        let writing = Instant::now();
         self.writer.write_all(out.as_bytes())?;
         self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
         self.bytes = self.bytes.saturating_add(count(out.len()));
         Ok(())
     }
 
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
         self.shown = None;
+        self.previous = None;
         write_overlay(&mut self.writer, layout, lines)
     }
 
@@ -141,20 +227,24 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         RenderStats {
             bytes: self.bytes,
             encode: self.encode,
+            write: self.write,
         }
     }
 }
 
-fn pixel(frame: &PixelFrame, x: u32, y: u32) -> io::Result<[u8; 3]> {
-    frame
-        .pixel(x, y)
-        .map(|rgba| [rgba[0], rgba[1], rgba[2]])
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("the frame has no pixel at {x},{y}"),
-            )
-        })
+/// Whether the cell's two pixels match the previous frame's.
+fn same_cell(previous: &[u8], current: &[u8], width: u32, x: u32, line: u32) -> bool {
+    let stride = width as usize * 3;
+    let top = line as usize * 2 * stride + x as usize * 3;
+    let bottom = top + stride;
+    previous[top..top + 3] == current[top..top + 3] && previous[bottom..bottom + 3] == current[bottom..bottom + 3]
+}
+
+/// The RGB bytes of the pixel at `(x, y)`. The caller has checked the frame's
+/// size against the layout, so every index is in range.
+fn cell(data: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let index = (y as usize * width as usize + x as usize) * 3;
+    [data[index], data[index + 1], data[index + 2]]
 }
 
 impl<W: Write> Drop for HalfBlockRenderer<W> {
@@ -168,10 +258,42 @@ impl<W: Write> Drop for HalfBlockRenderer<W> {
 // A test may `expect` with a message; production code may not.
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use terminal::TerminalSize;
 
     use super::*;
     use crate::layout::Scale;
+
+    /// A writer the test can read while the renderer still holds a clone.
+    #[derive(Clone, Default)]
+    struct Recorder(Rc<RefCell<Vec<u8>>>);
+
+    impl std::io::Write for Recorder {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Recorder {
+        fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+
+        fn clear(&self) {
+            self.0.borrow_mut().clear();
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            self.0.borrow().clone()
+        }
+    }
 
     fn example() -> Layout {
         layout(
@@ -194,6 +316,55 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_frame_is_not_repainted() {
+        let layout = example();
+        let sink = Recorder::default();
+        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        renderer.render(&frame(), &layout).expect("a frame");
+        let after_first = sink.len();
+        assert!(after_first > 0);
+
+        renderer.render(&frame(), &layout).expect("the same frame");
+        assert_eq!(sink.len(), after_first, "an identical frame writes nothing");
+    }
+
+    #[test]
+    fn only_the_changed_cell_is_repainted() {
+        let layout = example();
+        let sink = Recorder::default();
+        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        renderer.render(&frame(), &layout).expect("a frame");
+        sink.clear();
+
+        // Change the bottom half of the second cell on the first line only.
+        let mut data = frame().data().to_vec();
+        data[9..12].copy_from_slice(&[0, 0, 0]);
+        let changed = PixelFrame::new(Size::new(2, 4), PixelFormat::Rgb24, data).expect("a frame");
+        renderer.render(&changed, &layout).expect("a frame");
+
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert!(text.contains("\x1b[1;1H"), "the touched row is moved to");
+        assert!(!text.contains("\x1b[2;1H"), "the untouched row is skipped");
+        // The first cell did not change, so the cursor skips one cell.
+        assert!(text.contains("\x1b[1C"), "the unchanged cell is skipped");
+        assert_eq!(text.matches('▀').count() + text.matches('█').count(), 1);
+    }
+
+    #[test]
+    fn a_clear_forces_the_next_frame_to_be_drawn_in_full() {
+        let layout = example();
+        let sink = Recorder::default();
+        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        renderer.render(&frame(), &layout).expect("a frame");
+        renderer.clear().expect("a clear");
+        sink.clear();
+
+        renderer.render(&frame(), &layout).expect("the same frame");
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert_eq!(text.matches('▀').count() + text.matches('█').count(), 4);
+    }
+
+    #[test]
     fn the_layout_asks_for_two_pixels_per_cell() {
         let layout = example();
         assert_eq!(layout.image_cells, Grid::new(2, 2));
@@ -211,10 +382,11 @@ mod tests {
         }
 
         let text = String::from_utf8_lossy(&writer);
-        // Foreground is the upper pixel, background the lower one.
-        assert!(text.contains("\x1b[38;2;255;0;0m\x1b[48;2;0;255;0m▀"));
-        assert!(text.contains("\x1b[38;2;0;0;255m\x1b[48;2;255;255;0m▀"));
-        assert!(text.contains("\x1b[38;2;10;20;30m\x1b[48;2;70;80;90m▀"));
+        // One combined SGR sets the upper pixel as foreground and the lower as
+        // background when both change.
+        assert!(text.contains("\x1b[38;2;255;0;0;48;2;0;255;0m▀"));
+        assert!(text.contains("\x1b[38;2;0;0;255;48;2;255;255;0m▀"));
+        assert!(text.contains("\x1b[38;2;10;20;30;48;2;70;80;90m▀"));
         assert_eq!(text.matches('▀').count(), 4);
         assert!(text.ends_with("\x1b[0m"));
     }

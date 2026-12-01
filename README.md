@@ -46,10 +46,14 @@ just play crates/media/fixtures/av/av.mp4
 
 During playback, `q` or Escape quits, Space pauses, `m` mutes, the left and
 right arrows seek by five seconds, and `?` shows the key help. `--start`,
-`--loop`, `--fps`, `--mute`, `--stats`, `--scale` and
-`--protocol auto|kitty|halfblock` are `tmplay --help` options. `--stats`
-prints one counters line to stderr after the screen is restored: frames shown,
-frames dropped, bytes written and encode time.
+`--loop`, `--fps`, `--mute`, `--stats`, `--scale`,
+`--compress auto|off|fast|best`, `--max-pixels` and
+`--protocol auto|kitty|halfblock` are `tmplay --help` options. `--compress auto`
+deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
+(default one megapixel) caps the decoded picture and lets the terminal upscale
+it. A `--stats` run (for a file or `--demo`) prints one counters line to stderr
+after the screen is restored: frames shown, frames dropped, bytes written, and
+encode and write time.
 
 The probe prints the detected protocol, the confirmed features, the cell and
 pixel sizes, which query supplied them, the linked FFmpeg versions, which
@@ -84,8 +88,8 @@ test layers, the milestones and their acceptance criteria.
 The short version:
 
 - **Protocol**: direct transmission (`t=d`), RGB24 (`f=24`), 4096-byte base64
-  chunks, optional zlib, one placement per frame (`a=T,i=…,p=1,C=1,q=2`),
-  deletion on every exit path.
+  chunks, zlib when the frame fits the budget (`--compress auto`), one
+  placement per frame (`a=T,i=…,p=1,C=1,q=2`), deletion on every exit path.
 - **Decode**: linked FFmpeg through the safe `ffmpeg-next` wrapper, in the
   player's own process. No `ffmpeg`/`ffprobe` sidecar, no rawvideo pipe: the
   demuxer's real timestamps drive the scheduler, and `swscale`/`swresample`

@@ -181,6 +181,49 @@ fn round_div(numerator: u128, denominator: u128) -> u32 {
     rounded.min(u128::from(u32::MAX)) as u32
 }
 
+/// Shrinks `size` until its area is at most `max_pixels`, preserving the aspect
+/// ratio as closely as integer truncation allows.
+///
+/// This bounds the pixels the decoder produces and the encoder transmits when
+/// the terminal's cell grid asks for more than the frame budget can afford. The
+/// terminal scales the smaller image back up to the placement rectangle, so a
+/// capped frame looks the same shape, only softer. A `max_pixels` of zero means
+/// no limit.
+pub fn cap_pixels(size: Size, max_pixels: u64) -> Size {
+    if size.is_empty() || max_pixels == 0 {
+        return size;
+    }
+    let area = u64::from(size.width) * u64::from(size.height);
+    if area <= max_pixels {
+        return size;
+    }
+
+    // The area ratio's square root is the linear factor. Work in millionths so
+    // the result stays an integer; truncating both sides keeps the area under
+    // the budget, and the ratio changes by at most a pixel.
+    let scale = (u128::from(max_pixels) * 1_000_000_000_000 / u128::from(area)).isqrt();
+    let mut width = u32::try_from(u128::from(size.width) * scale / 1_000_000)
+        .unwrap_or(1)
+        .max(1);
+    let mut height = u32::try_from(u128::from(size.height) * scale / 1_000_000)
+        .unwrap_or(1)
+        .max(1);
+
+    // Truncation keeps the area under the budget, except when an extreme aspect
+    // ratio clamps the short side to one pixel. Trim the long side in that case
+    // so the guarantee holds for every input.
+    let budget = u32::try_from(max_pixels).unwrap_or(u32::MAX);
+    if u64::from(width) * u64::from(height) > max_pixels {
+        if width >= height {
+            width = (budget / height).max(1);
+        } else {
+            height = (budget / width).max(1);
+        }
+    }
+
+    Size::new(width, height)
+}
+
 /// How the bytes of a pixel are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -497,6 +540,45 @@ mod tests {
     fn cells_cover_the_fitted_pixels() {
         let grid = fit_cells(Size::new(1920, 1080), Grid::new(80, 24), CellMetrics::new(10, 20));
         assert_eq!(grid, Grid::new(80, 23));
+    }
+
+    #[test]
+    fn a_size_under_the_pixel_budget_is_unchanged() {
+        let size = Size::new(1920, 1080);
+        assert_eq!(cap_pixels(size, 1920 * 1080), size);
+        assert_eq!(cap_pixels(size, 0), size, "zero means no limit");
+    }
+
+    #[test]
+    fn a_capped_size_fits_the_budget_and_keeps_its_shape() {
+        let size = Size::new(3200, 1800);
+        let capped = cap_pixels(size, 2_073_600);
+        assert!(capped.area() <= 2_073_600, "{capped:?} exceeds the budget");
+        // 16:9 within one column or row of truncation.
+        let width = u64::from(capped.width);
+        let height = u64::from(capped.height);
+        assert!(
+            (width * 9).abs_diff(height * 16) <= 16,
+            "{capped:?} changed the aspect ratio"
+        );
+    }
+
+    #[test]
+    fn a_tiny_budget_still_leaves_one_pixel() {
+        let capped = cap_pixels(Size::new(3200, 1800), 1);
+        assert_eq!(capped, Size::new(1, 1));
+    }
+
+    #[test]
+    fn an_extreme_aspect_ratio_still_fits_the_budget() {
+        assert!(cap_pixels(Size::new(1_000_000, 3), 1_000).area() <= 1_000);
+        assert!(cap_pixels(Size::new(3, 1_000_000), 1_000).area() <= 1_000);
+        assert!(cap_pixels(Size::new(4000, 1), 1).area() <= 1);
+    }
+
+    #[test]
+    fn an_empty_size_has_nothing_to_cap() {
+        assert_eq!(cap_pixels(Size::ZERO, 1), Size::ZERO);
     }
 
     #[test]

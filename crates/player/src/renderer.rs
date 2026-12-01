@@ -5,7 +5,6 @@
 //! resize) may have moved it; `C=1` then keeps the cursor anchored while the
 //! image is placed.
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -27,6 +26,9 @@ pub trait Surface {
     /// Erases the video area and writes `lines` centred in it. An empty slice
     /// just erases, which is how the help panel closes.
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
+    /// Changes the payload encoding, if the surface has one. The half-block
+    /// renderer has none and ignores it.
+    fn set_compression(&mut self, _compression: Compression) {}
     /// Frame and delete bytes written, and frame encoding time.
     fn stats(&self) -> RenderStats;
 }
@@ -41,6 +43,13 @@ pub struct KittyRenderer<W: Write> {
     shown: bool,
     bytes: u64,
     encode: Duration,
+    write: Duration,
+    /// The serialized APC run, refilled in place every frame.
+    encoded: Vec<u8>,
+    /// The tmux-wrapped run, when the renderer is inside tmux.
+    wrapped: Vec<u8>,
+    /// The cursor-move sequence, formatted once per geometry.
+    cursor: String,
 }
 
 impl<W: Write> KittyRenderer<W> {
@@ -60,6 +69,10 @@ impl<W: Write> KittyRenderer<W> {
             shown: false,
             bytes: 0,
             encode: Duration::ZERO,
+            write: Duration::ZERO,
+            encoded: Vec::new(),
+            wrapped: Vec::new(),
+            cursor: String::new(),
         })
     }
 
@@ -94,20 +107,36 @@ impl<W: Write> KittyRenderer<W> {
             .stay()
             .transient();
 
-        let encoded = self
-            .encoder
-            .transmit_and_display(self.image, image, placement, self.compression, Quiet::SuppressAll)
+        self.encoder
+            .encode_transmit_and_display(
+                &mut self.encoded,
+                self.image,
+                image,
+                placement,
+                self.compression,
+                Quiet::SuppressAll,
+            )
             .map_err(io::Error::other)?;
-        let payload = self.wrap(&encoded);
         self.encode = self.encode.saturating_add(started.elapsed());
 
-        let cursor = format!("\x1b[{row};{column}H");
-        self.writer.write_all(cursor.as_bytes())?;
-        self.writer.write_all(&payload)?;
+        let payload: &[u8] = if self.tmux {
+            kitty::passthrough_into(&mut self.wrapped, &self.encoded);
+            &self.wrapped
+        } else {
+            &self.encoded
+        };
+
+        self.cursor.clear();
+        // Writing to a String cannot fail.
+        let _ = write!(self.cursor, "\x1b[{row};{column}H");
+        let writing = Instant::now();
+        self.writer.write_all(self.cursor.as_bytes())?;
+        self.writer.write_all(payload)?;
         self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
         self.bytes = self
             .bytes
-            .saturating_add(count(cursor.len()).saturating_add(count(payload.len())));
+            .saturating_add(count(self.cursor.len()).saturating_add(count(payload.len())));
         self.shown = true;
         Ok(())
     }
@@ -117,27 +146,31 @@ impl<W: Write> KittyRenderer<W> {
         write_status(&mut self.writer, layout, text)
     }
 
-    /// Deletes the image and frees its data. Safe to call more than once.
+    /// Changes the payload encoding from the next frame on.
+    pub fn set_compression(&mut self, compression: Compression) {
+        self.compression = compression;
+    }
+
+    /// Deletes the image and frees its data. Safe to call more than once.q
     pub fn clear(&mut self) -> io::Result<()> {
         if !self.shown {
             return Ok(());
         }
         let bytes = self.encoder.delete(self.image, true, Quiet::SuppressAll);
-        let bytes = self.wrap(&bytes);
-        self.writer.write_all(&bytes)?;
+        let writing = Instant::now();
+        let written = if self.tmux {
+            kitty::passthrough_into(&mut self.wrapped, &bytes);
+            self.writer.write_all(&self.wrapped)?;
+            self.wrapped.len()
+        } else {
+            self.writer.write_all(&bytes)?;
+            bytes.len()
+        };
         self.writer.flush()?;
-        self.bytes = self.bytes.saturating_add(count(bytes.len()));
+        self.write = self.write.saturating_add(writing.elapsed());
+        self.bytes = self.bytes.saturating_add(count(written));
         self.shown = false;
         Ok(())
-    }
-
-    /// Wraps an APC run for tmux when the renderer was built inside one.
-    fn wrap<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if self.tmux {
-            Cow::Owned(kitty::passthrough(bytes))
-        } else {
-            Cow::Borrowed(bytes)
-        }
     }
 }
 
@@ -159,10 +192,15 @@ impl<W: Write> Surface for KittyRenderer<W> {
         write_overlay(&mut self.writer, layout, lines)
     }
 
+    fn set_compression(&mut self, compression: Compression) {
+        KittyRenderer::set_compression(self, compression);
+    }
+
     fn stats(&self) -> RenderStats {
         RenderStats {
             bytes: self.bytes,
             encode: self.encode,
+            write: self.write,
         }
     }
 }
@@ -344,6 +382,22 @@ mod tests {
 
         let error = renderer.render(&wrong, &layout).expect_err("a size error");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn switching_compression_changes_the_control_data() {
+        let layout = layout();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+            renderer.set_compression(Compression::Zlib { level: 1 });
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert_eq!(text.matches("o=z").count(), 1, "only the second frame is deflated");
+        assert_eq!(text.matches("a=T").count(), 2);
     }
 
     #[test]

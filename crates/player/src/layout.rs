@@ -21,11 +21,27 @@ pub enum Scale {
 pub struct LayoutOptions {
     pub status_row: bool,
     pub scale: Scale,
+    /// The most pixels the image may have, or zero for no limit.
+    ///
+    /// The placement still covers the whole cell rectangle; the terminal scales
+    /// the smaller image up, so a cap trades sharpness for a bounded decode,
+    /// encode and payload size. A terminal that sizes up faster than the frame
+    /// budget can encode is the reason it exists.
+    pub max_pixels: u64,
 }
 
 impl LayoutOptions {
     pub fn new(status_row: bool, scale: Scale) -> Self {
-        Self { status_row, scale }
+        Self {
+            status_row,
+            scale,
+            max_pixels: 0,
+        }
+    }
+
+    pub const fn with_max_pixels(mut self, max_pixels: u64) -> Self {
+        self.max_pixels = max_pixels;
+        self
     }
 }
 
@@ -66,6 +82,9 @@ impl Layout {
         if area_pixels.is_empty() {
             return None;
         }
+        // Cap the pixels the decoder produces; the cells keep the full area, so
+        // the terminal upscales rather than showing a smaller picture.
+        let area_pixels = frame::cap_pixels(area_pixels, options.max_pixels);
 
         let (image_cells, image_pixels) = match options.scale {
             Scale::Fit => {
@@ -201,6 +220,29 @@ mod tests {
 
         assert_eq!(layout.status_row, None);
         assert_eq!(layout.video_area.rows, 1);
+    }
+
+    #[test]
+    fn a_pixel_budget_shrinks_the_image_but_not_the_cells() {
+        let full = Layout::compute(
+            TerminalSize::cells(320, 100),
+            cell(),
+            Size::new(1920, 1080),
+            LayoutOptions::new(true, Scale::Fit),
+        )
+        .expect("a layout");
+        let capped = Layout::compute(
+            TerminalSize::cells(320, 100),
+            cell(),
+            Size::new(1920, 1080),
+            LayoutOptions::new(true, Scale::Fit).with_max_pixels(1_000_000),
+        )
+        .expect("a layout");
+
+        assert!(capped.image_pixels.area() <= 1_000_000);
+        assert!(full.image_pixels.area() > 1_000_000);
+        assert_eq!(capped.image_cells, full.image_cells, "the placement keeps its cells");
+        assert_eq!(capped.origin, full.origin);
     }
 
     #[test]

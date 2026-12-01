@@ -20,8 +20,14 @@ const BARS: [[u8; 3]; 7] = [
 /// Renders one frame at `size`. `tick` is the frame index; the scan line and
 /// the progress bar are derived from it, so two calls with different ticks
 /// differ.
+///
+/// The pattern is horizontal bands: each row is a handful of constant-colour
+/// spans. Filling spans is a bulk write per segment instead of a division and a
+/// branch per pixel, which keeps a 3200x1800 demo near a millisecond rather
+/// than the ten a scalar loop costs.
 pub fn frame(size: Size, tick: u64) -> Result<Frame, frame::FrameError> {
-    let mut data = Vec::with_capacity(usize::try_from(size.area()).unwrap_or(0).saturating_mul(3));
+    let bytes = usize::try_from(size.area()).unwrap_or(0).saturating_mul(3);
+    let mut data = vec![0u8; bytes];
 
     if size.is_empty() {
         return Frame::new(size, PixelFormat::Rgb24, data);
@@ -32,26 +38,52 @@ pub fn frame(size: Size, tick: u64) -> Result<Frame, frame::FrameError> {
     let sweep = tick.saturating_mul(width) / 30 % width;
     let progress = tick.saturating_mul(width) / 60 % width;
 
-    for y in 0..size.height {
-        for x in 0..size.width {
-            let bar = (u64::from(x) * 7 / width).min(6) as usize;
-            let color = if y < bar_height {
-                BARS[bar]
-            } else if u64::from(x) <= progress {
-                [255, 255, 255]
-            } else {
-                [32, 32, 32]
-            };
+    // The colour-bar boundaries: column `x` is in bar `b` while
+    // `x * 7 / width == b`, so bar `b` starts at `ceil(b * width / 7)`.
+    let mut starts = [0u32; 8];
+    for (bar, start) in starts.iter_mut().enumerate() {
+        *start = u32::try_from((bar as u64 * width).div_ceil(7))
+            .unwrap_or(u32::MAX)
+            .min(size.width);
+    }
 
-            if (i64::from(x) - sweep as i64).abs() <= 1 {
-                data.extend_from_slice(&[255, 255, 255]);
-            } else {
-                data.extend_from_slice(&color);
+    let scan_from = u32::try_from(sweep.saturating_sub(1)).unwrap_or(0);
+    let scan_to = u32::try_from((sweep + 2).min(width)).unwrap_or(size.width);
+    let progress_end = u32::try_from(progress + 1).unwrap_or(size.width).min(size.width);
+    let row_bytes = usize::try_from(size.width).unwrap_or(0) * 3;
+
+    for y in 0..size.height {
+        let start = y as usize * row_bytes;
+        let row = &mut data[start..start + row_bytes];
+
+        if y < bar_height {
+            for bar in 0..7 {
+                fill(row, starts[bar], starts[bar + 1], BARS[bar]);
             }
+        } else {
+            fill(row, 0, progress_end, WHITE);
+            fill(row, progress_end, size.width, DARK);
         }
+        fill(row, scan_from, scan_to, WHITE);
     }
 
     Frame::new(size, PixelFormat::Rgb24, data)
+}
+
+const WHITE: [u8; 3] = [255, 255, 255];
+const DARK: [u8; 3] = [32, 32, 32];
+
+/// Writes `color` into every pixel of the half-open column span.
+fn fill(row: &mut [u8], from: u32, to: u32, color: [u8; 3]) {
+    let from = from as usize * 3;
+    let to = (to as usize * 3).min(row.len());
+    if from >= to {
+        return;
+    }
+    let (pixels, _) = row[from..to].as_chunks_mut::<3>();
+    for pixel in pixels {
+        *pixel = color;
+    }
 }
 
 // A test may `expect` with a message; production code may not.

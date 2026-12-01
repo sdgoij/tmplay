@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use audio::{Output, Playhead};
 use clap::{Parser, ValueEnum};
-use frame::CellMetrics;
+use frame::{CellMetrics, Size};
 use kitty::Compression;
 use media::{AudioChunk, FrameRate, Media, MediaError, Poll, VideoFrame};
 use player::Clock;
@@ -94,8 +94,8 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["demo", "probe"])]
     mute: bool,
 
-    /// Print playback counters when the file ends.
-    #[arg(long, conflicts_with_all = ["demo", "probe"])]
+    /// Print playback counters when playback ends.
+    #[arg(long, conflicts_with = "probe")]
     stats: bool,
 
     /// How the picture fills the video area.
@@ -103,8 +103,16 @@ struct Cli {
     scale: ScaleArg,
 
     /// The kitty payload compression.
-    #[arg(long, value_enum, default_value_t = CompressionArg::Fast)]
+    #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
     compress: CompressionArg,
+
+    /// The most pixels a frame may have; `0` removes the limit.
+    ///
+    /// The terminal scales the image to the cell rectangle, so a cap trades
+    /// sharpness for a bounded decode, encode and payload. The default keeps a
+    /// resized window inside the frame budget.
+    #[arg(long, default_value_t = 1_000_000)]
+    max_pixels: u64,
 
     /// How the picture reaches the terminal.
     #[arg(
@@ -133,6 +141,8 @@ impl From<ScaleArg> for Scale {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CompressionArg {
+    /// Deflate a frame that fits the encode budget; send a larger one raw.
+    Auto,
     Off,
     Fast,
     Best,
@@ -150,22 +160,36 @@ enum ProtocolArg {
 }
 
 impl CompressionArg {
-    fn compression(self) -> Compression {
+    /// The encoding for a frame of this size.
+    ///
+    /// Deflate scans every byte of the frame, so its cost grows with the
+    /// picture. Above the budget the CPU saved by sending raw is worth more
+    /// than the bytes zlib would remove, and the pacer already drops frames a
+    /// slow terminal cannot take.
+    fn compression(self, pixels: Size) -> Compression {
         match self {
-            Self::Off => Compression::None,
+            Self::Auto if pixels.area() <= AUTO_ZLIB_PIXELS => Compression::Zlib { level: 1 },
+            Self::Auto | Self::Off => Compression::None,
             Self::Fast => Compression::Zlib { level: 1 },
             Self::Best => Compression::Zlib { level: 9 },
         }
     }
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "none",
-            Self::Fast => "zlib-1",
-            Self::Best => "zlib-9",
+    fn label(self, pixels: Size) -> &'static str {
+        match self.compression(pixels) {
+            Compression::None => "none",
+            Compression::Zlib { level: 9 } => "zlib-9",
+            Compression::Zlib { .. } => "zlib-1",
         }
     }
 }
+
+/// The most pixels `--compress auto` will deflate. It matches the default
+/// `--max-pixels`, so the default pipeline always deflates: a deflated frame is
+/// far fewer bytes to write, and the cap keeps the deflate cost bounded. A
+/// user who lifts the cap gets raw frames above this size instead of a slow
+/// encode.
+const AUTO_ZLIB_PIXELS: u64 = 1_000_000;
 
 fn parse_cell_size(value: &str) -> Result<CellMetrics, String> {
     let (width, height) = value
@@ -346,7 +370,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
         .or_else(|| probed.capabilities.cell_metrics())
         .unwrap_or(CellMetrics::FALLBACK);
     let source = frame::Size::new(16, 9);
-    let options = LayoutOptions::new(!cli.no_status, cli.scale.into());
+    let options = LayoutOptions::new(!cli.no_status, cli.scale.into()).with_max_pixels(cli.max_pixels);
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
     let mut layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
@@ -356,10 +380,10 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let mut renderer = open_surface(kind, cli.compress, tmux)?;
-    let (protocol, compression) = match kind {
-        Kind::Kitty => ("kitty", cli.compress.label()),
-        Kind::HalfBlock => ("halfblock", "sgr"),
+    let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), tmux)?;
+    let protocol = match kind {
+        Kind::Kitty => "kitty",
+        Kind::HalfBlock => "halfblock",
     };
 
     let start = Instant::now();
@@ -390,12 +414,17 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             if let Some(new_layout) = compute_layout(kind, resized, cell, source, options) {
                 renderer.clear()?;
                 layout = new_layout;
+                renderer.set_compression(cli.compress.compression(layout.image_pixels));
             }
         }
 
         let frame = demo::frame(layout.image_pixels, index)?;
         renderer.render(&frame, &layout)?;
 
+        let compression = match kind {
+            Kind::Kitty => cli.compress.label(layout.image_pixels),
+            Kind::HalfBlock => "sgr",
+        };
         let status = Status {
             label: "demo".to_owned(),
             elapsed: target,
@@ -416,6 +445,9 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     }
 
     renderer.clear()?;
+    if cli.stats {
+        eprintln!("{}", Stats::with_render(index, 0, renderer.stats()).line());
+    }
     Ok(())
 }
 
@@ -462,7 +494,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         .cell_size
         .or_else(|| probed.capabilities.cell_metrics())
         .unwrap_or(CellMetrics::FALLBACK);
-    let options = LayoutOptions::new(!cli.no_status, cli.scale.into());
+    let options = LayoutOptions::new(!cli.no_status, cli.scale.into()).with_max_pixels(cli.max_pixels);
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
     let layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
@@ -508,7 +540,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         })?;
         install_panic_hook();
 
-        let mut renderer = open_surface(kind, cli.compress, tmux)?;
+        let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), tmux)?;
         let mut player = Player::new(
             cli,
             &mut media,
@@ -588,9 +620,9 @@ fn compute_layout(
     }
 }
 
-fn open_surface(kind: Kind, compression: CompressionArg, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
+fn open_surface(kind: Kind, compression: Compression, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
     Ok(match kind {
-        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression.compression(), tmux)?),
+        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression, tmux)?),
         Kind::HalfBlock => Box::new(HalfBlockRenderer::new(io::stdout())),
     })
 }
@@ -951,6 +983,8 @@ impl<'a> Player<'a> {
         self.renderer.clear()?;
         self.media.set_target(layout.image_pixels);
         self.presentation.layout = layout;
+        self.renderer
+            .set_compression(self.cli.compress.compression(layout.image_pixels));
         self.pending = None;
         self.last_shown = None;
         self.write_status()?;
@@ -1046,7 +1080,7 @@ impl<'a> Player<'a> {
 
     fn write_status(&mut self) -> Result<(), Failure> {
         let (protocol, compression) = match self.presentation.kind {
-            Kind::Kitty => ("kitty", self.cli.compress.label()),
+            Kind::Kitty => ("kitty", self.cli.compress.label(self.presentation.layout.image_pixels)),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
         let status = Status {
@@ -1426,11 +1460,11 @@ mod tests {
     }
 
     #[test]
-    fn stats_belongs_to_a_file() {
+    fn stats_works_for_a_file_and_the_demo() {
         let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--stats"]).expect("a stats cli");
         assert!(cli.stats);
         assert!(!cli.mute);
-        assert!(Cli::try_parse_from(["tmplay", "--demo", "--stats"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--demo", "--stats"]).is_ok());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--stats"]).is_err());
     }
 
@@ -1442,8 +1476,26 @@ mod tests {
 
     #[test]
     fn compression_names_its_payload() {
-        assert_eq!(CompressionArg::Off.label(), "none");
-        assert_eq!(CompressionArg::Fast.compression(), Compression::Zlib { level: 1 });
-        assert_eq!(CompressionArg::Best.compression(), Compression::Zlib { level: 9 });
+        let small = Size::new(800, 450);
+        assert_eq!(CompressionArg::Off.label(small), "none");
+        assert_eq!(CompressionArg::Fast.compression(small), Compression::Zlib { level: 1 });
+        assert_eq!(CompressionArg::Best.compression(small), Compression::Zlib { level: 9 });
+    }
+
+    #[test]
+    fn auto_deflates_a_small_frame_and_sends_a_large_one_raw() {
+        let small = Size::new(800, 450);
+        let large = Size::new(3200, 1800);
+        assert_eq!(CompressionArg::Auto.compression(small), Compression::Zlib { level: 1 });
+        assert_eq!(CompressionArg::Auto.compression(large), Compression::None);
+        assert_eq!(CompressionArg::Auto.label(large), "none");
+    }
+
+    #[test]
+    fn the_pixel_budget_defaults_to_a_megapixel_and_can_be_removed() {
+        let default = Cli::try_parse_from(["tmplay", "clip.mp4"]).expect("a file cli");
+        assert_eq!(default.max_pixels, 1_000_000);
+        let unlimited = Cli::try_parse_from(["tmplay", "--demo", "--max-pixels", "0"]).expect("a demo cli");
+        assert_eq!(unlimited.max_pixels, 0);
     }
 }

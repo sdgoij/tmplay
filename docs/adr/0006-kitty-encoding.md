@@ -24,9 +24,10 @@ v1 encodes:
 - **RGB24 for video** (`f=24`). A video frame has no alpha; RGB saves a quarter
   of the payload over RGBA. PNG (`f=100`) is available in the encoder for a
   still image or a future screenshot, not for the playback path.
-- **Optional zlib** (`o=z`), level 1 by default, level 9 for `--compress best`,
-  off for `--compress off`. A compressed PNG also carries `S=<uncompressed
-  size>`, as the specification requires.
+- **Optional zlib** (`o=z`). `--compress auto` (the default) uses level 1 at or
+  below 1 000 000 pixels and sends a larger frame raw; `fast` forces level 1,
+  `best` level 9 and `off` sends raw. A compressed PNG also carries
+  `S=<uncompressed size>`, as the specification requires.
 - **Base64 chunks of at most 4096 bytes**, a multiple of 4 except the last.
   Only the first APC carries the full control data; continuations carry `m` and
   optionally `q`. The support query is exactly the specification's example.

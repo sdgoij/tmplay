@@ -320,3 +320,45 @@ fn a_passthrough_never_leaves_an_escaped_terminator() {
 fn an_empty_passthrough_is_an_empty_dcs() {
     assert_eq!(kitty::passthrough(b""), b"\x1bPtmux;\x1b\\".to_vec());
 }
+
+#[test]
+fn the_buffer_passthrough_matches_the_allocating_one() {
+    let apc = b"\x1b_Ga=T,i=1;AAAA\x1b\\";
+    let mut out = Vec::new();
+    kitty::passthrough_into(&mut out, apc);
+    assert_eq!(out, kitty::passthrough(apc));
+
+    // The buffer is cleared, not appended to, on the next call.
+    kitty::passthrough_into(&mut out, b"\x1b_Ga=d\x1b\\");
+    assert_eq!(out, kitty::passthrough(b"\x1b_Ga=d\x1b\\"));
+}
+
+// The buffer API exists so a frame can be serialized without a full-size
+// temporary. Its bytes must be identical to the allocating API, including across
+// the 4096-byte chunk boundaries and under zlib.
+#[test]
+fn the_buffer_api_matches_the_allocating_api_across_chunks() {
+    let data = gradient(64, 64);
+    let frame = Frame::new(64, 64, Format::Rgb24, &data);
+    let placement = Placement::new().cells(8, 8).stay().transient();
+    let encoder = Encoder::new();
+    let image = ImageId::new(7).expect("a non-zero id");
+
+    for compression in [Compression::None, Compression::Zlib { level: 1 }] {
+        let expected = encoder
+            .transmit_and_display(image, frame, placement, compression, Quiet::SuppressAll)
+            .expect("an encoded frame");
+
+        let mut out = Vec::new();
+        encoder
+            .encode_transmit_and_display(&mut out, image, frame, placement, compression, Quiet::SuppressAll)
+            .expect("an encoded frame");
+        assert_eq!(out, expected);
+
+        // A second frame into the same buffer replaces the first.
+        encoder
+            .encode_transmit_and_display(&mut out, image, frame, placement, compression, Quiet::SuppressAll)
+            .expect("an encoded frame");
+        assert_eq!(out, expected);
+    }
+}

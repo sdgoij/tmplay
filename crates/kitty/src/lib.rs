@@ -76,13 +76,6 @@ impl Compression {
     const fn is_zlib(self) -> bool {
         matches!(self, Self::Zlib { .. })
     }
-
-    fn apply(self, data: &[u8]) -> Vec<u8> {
-        match self {
-            Self::None => data.to_vec(),
-            Self::Zlib { level } => compress_to_vec_zlib(data, level.min(10)),
-        }
-    }
 }
 
 /// How much of the terminal's reply a command asks for.
@@ -294,14 +287,9 @@ impl Encoder {
         compression: Compression,
         quiet: Quiet,
     ) -> Result<Vec<u8>, EncodeError> {
-        self.transmit_with(
-            Action::TransmitAndDisplay,
-            id,
-            frame,
-            Some(placement),
-            compression,
-            quiet,
-        )
+        let mut out = Vec::new();
+        self.encode_transmit_and_display(&mut out, id, frame, placement, compression, quiet)?;
+        Ok(out)
     }
 
     /// `a=t`: transmit only. A later `display` puts it on screen.
@@ -312,7 +300,59 @@ impl Encoder {
         compression: Compression,
         quiet: Quiet,
     ) -> Result<Vec<u8>, EncodeError> {
-        self.transmit_with(Action::Transmit, id, frame, None, compression, quiet)
+        let mut out = Vec::new();
+        self.encode_transmit(&mut out, id, frame, compression, quiet)?;
+        Ok(out)
+    }
+
+    /// Writes `a=T` into `out`, reusing its capacity.
+    ///
+    /// The playback path sends a frame every interval, so the buffer is cleared
+    /// and refilled rather than returned: the previous allocation covers the
+    /// next frame's payload, and no full-size copy is made for an uncompressed
+    /// frame. `out` holds the complete APC run on return.
+    pub fn encode_transmit_and_display(
+        &self,
+        out: &mut Vec<u8>,
+        id: ImageId,
+        frame: Frame<'_>,
+        placement: Placement,
+        compression: Compression,
+        quiet: Quiet,
+    ) -> Result<(), EncodeError> {
+        self.encode(
+            out,
+            Transmission {
+                action: Action::TransmitAndDisplay,
+                id,
+                frame,
+                placement: Some(placement),
+                compression,
+                quiet,
+            },
+        )
+    }
+
+    /// Writes `a=t` into `out`, reusing its capacity.
+    pub fn encode_transmit(
+        &self,
+        out: &mut Vec<u8>,
+        id: ImageId,
+        frame: Frame<'_>,
+        compression: Compression,
+        quiet: Quiet,
+    ) -> Result<(), EncodeError> {
+        self.encode(
+            out,
+            Transmission {
+                action: Action::Transmit,
+                id,
+                frame,
+                placement: None,
+                compression,
+                quiet,
+            },
+        )
     }
 
     /// `a=p`: display an image that is already stored under `id`.
@@ -369,15 +409,15 @@ impl Encoder {
         single(&control, Quiet::Normal)
     }
 
-    fn transmit_with(
-        &self,
-        action: Action,
-        id: ImageId,
-        frame: Frame<'_>,
-        placement: Option<Placement>,
-        compression: Compression,
-        quiet: Quiet,
-    ) -> Result<Vec<u8>, EncodeError> {
+    fn encode(&self, out: &mut Vec<u8>, request: Transmission<'_>) -> Result<(), EncodeError> {
+        let Transmission {
+            action,
+            id,
+            frame,
+            placement,
+            compression,
+            quiet,
+        } = request;
         frame.validate()?;
 
         let mut control = String::with_capacity(96);
@@ -399,9 +439,17 @@ impl Encoder {
             append_placement(&mut control, &placement);
         }
 
-        let payload = compression.apply(frame.data);
-        let encoded = STANDARD.encode(payload);
-        Ok(chunk(&control, &encoded, quiet))
+        out.clear();
+        match compression {
+            // Encode the pixels in place: the uncompressed path never builds an
+            // intermediate copy.
+            Compression::None => write_chunks(out, &control, frame.data, quiet),
+            Compression::Zlib { level } => {
+                let payload = compress_to_vec_zlib(frame.data, level.min(10));
+                write_chunks(out, &control, &payload, quiet);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -409,6 +457,17 @@ impl Encoder {
 enum Action {
     Transmit,
     TransmitAndDisplay,
+}
+
+/// The arguments of one transmission. A struct keeps the serializer's signature
+/// short without grouping unrelated values into the public API.
+struct Transmission<'a> {
+    action: Action,
+    id: ImageId,
+    frame: Frame<'a>,
+    placement: Option<Placement>,
+    compression: Compression,
+    quiet: Quiet,
 }
 
 impl Action {
@@ -483,15 +542,28 @@ fn single(control: &str, quiet: Quiet) -> Vec<u8> {
     out
 }
 
-fn chunk(control: &str, encoded: &str, quiet: Quiet) -> Vec<u8> {
-    let bytes = encoded.as_bytes();
-    let chunks = bytes.len().div_ceil(MAX_CHUNK).max(1);
-    let mut out = Vec::with_capacity(encoded.len() + chunks * 32);
+fn write_chunks(out: &mut Vec<u8>, control: &str, payload: &[u8], quiet: Quiet) {
+    // A 4096-byte base64 chunk comes from 3072 raw bytes (4096 / 4 * 3). A
+    // multiple of three has no padding, so encoding each slice separately is
+    // byte-for-byte the same as encoding the whole payload and splitting it.
+    const RAW_CHUNK: usize = MAX_CHUNK / 4 * 3;
 
+    let chunks = payload.len().div_ceil(RAW_CHUNK).max(1);
+    out.reserve(payload.len().div_ceil(3) * 4 + chunks * 32 + control.len());
+
+    // Reused across the chunks of one transmission; cleared, so its 4096-byte
+    // capacity is paid once.
+    let mut encoded = String::new();
     for index in 0..chunks {
-        let start = index * MAX_CHUNK;
-        let end = (start + MAX_CHUNK).min(bytes.len());
-        let payload = if start < bytes.len() { &bytes[start..end] } else { &[] };
+        let start = index * RAW_CHUNK;
+        let end = (start + RAW_CHUNK).min(payload.len());
+        let slice = if start < payload.len() {
+            &payload[start..end]
+        } else {
+            &[]
+        };
+        encoded.clear();
+        STANDARD.encode_string(slice, &mut encoded);
         let more = index + 1 < chunks;
 
         out.extend_from_slice(b"\x1b_G");
@@ -506,11 +578,9 @@ fn chunk(control: &str, encoded: &str, quiet: Quiet) -> Vec<u8> {
             out.push(b'0' + quiet.value());
         }
         out.push(b';');
-        out.extend_from_slice(payload);
+        out.extend_from_slice(encoded.as_bytes());
         out.extend_from_slice(b"\x1b\\");
     }
-
-    out
 }
 
 /// Wraps a byte run for tmux's `allow-passthrough` (tmux 3.3+).
@@ -522,7 +592,15 @@ fn chunk(control: &str, encoded: &str, quiet: Quiet) -> Vec<u8> {
 /// tmux must have `set -g allow-passthrough on`; older versions consume the
 /// DCS and the caller sees no graphics reply (ADR 007).
 pub fn passthrough(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 16);
+    let mut out = Vec::new();
+    passthrough_into(&mut out, bytes);
+    out
+}
+
+/// The same transform, writing into a buffer whose capacity is reused.
+pub fn passthrough_into(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.clear();
+    out.reserve(bytes.len() + 16);
     out.extend_from_slice(b"\x1bPtmux;");
     for &byte in bytes {
         if byte == 0x1b {
@@ -531,7 +609,6 @@ pub fn passthrough(bytes: &[u8]) -> Vec<u8> {
         out.push(byte);
     }
     out.extend_from_slice(b"\x1b\\");
-    out
 }
 
 /// An encoder refuses input it cannot describe faithfully.

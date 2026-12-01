@@ -105,3 +105,129 @@ sign-off.
 Run each measurement test with `--exact`. Both pipeline configurations in one
 process raise `VmHWM` to about 157 MiB, because the high-water mark covers both
 playbacks and the allocator does not return the first one's memory.
+
+## 2026-12-01 — scaling the window (buffer reuse and a pixel budget)
+
+The first sessions measured the reference 800x480 geometry. This one asks what
+happens when the terminal grows, because that is the case a resize moves into.
+Same host and release profile as above.
+
+### The encoder across sizes
+
+`encode_across_terminal_sizes` in `crates/kitty/tests/benchmark.rs` runs the
+same LCG pixels at four geometries.
+
+| Geometry | Pixels | none, before | none, after | zlib-1 |
+|---|---|---|---|---|
+| 800x480 | 0.38 M | 0.97 ms | 0.60 ms | 5.3 ms |
+| 1600x960 | 1.54 M | 3.5 ms | 2.4 ms | 20.6 ms |
+| 2400x1440 | 3.46 M | 8.1 ms | 5.6 ms | 47.4 ms |
+| 3200x2000 | 6.40 M | 14.9 ms | 10.1 ms | 86.2 ms |
+
+Two changes account for the "after" column: the encoder now writes the APC
+chunks straight from the pixel slice (an uncompressed frame no longer builds a
+`to_vec` copy) and the renderer keeps its output buffer between frames. zlib is
+unchanged because deflate dominates it.
+
+The zlib column is the scaling cliff: the old default `--compress fast` spends
+20 ms of a 33 ms interval at 1600x960 and 86 ms at 3200x2000. Deflate cost is
+linear in pixels and, unlike base64, cannot be reduced with buffers.
+
+### The demo pattern
+
+`demo_frames_across_terminal_sizes` in `crates/player/tests/benchmark.rs`:
+
+| Cells | Pixels | Before | After |
+|---|---|---|---|
+| 80x24 | 800x450 | 0.68 ms | 0.24 ms |
+| 160x48 | 1600x900 | 2.4 ms | 0.91 ms |
+| 240x72 | 2400x1350 | 5.3 ms | 1.97 ms |
+| 320x100 | 3200x1800 | 9.4 ms | 3.44 ms |
+
+The pattern is horizontal bands, so it is filled as a handful of spans per row
+instead of a division and a branch per pixel.
+
+### The policy that keeps the budget
+
+Two defaults bound the work instead of letting it grow without limit:
+
+- `--compress auto` (the default) uses zlib level 1 at or below 1 000 000
+  pixels and sends the frame raw above it. `--compress fast` still forces level
+  1 and `--compress best` level 9.
+- `--max-pixels` (default 1 000 000; `0` removes it) caps the decoder's target.
+  The placement still covers the cell rectangle, so the terminal upscales a
+  capped image.
+
+The two match on purpose: by default a frame is always capped to a size zlib can
+afford, so the terminal gets a small payload instead of a large raw one. Sending
+a 6 MP frame raw is fewer CPU cycles but far more bytes for the terminal to
+ingest, which was slower end to end.
+
+At the default cap a 320x100-cell terminal decodes about 1270x790 (1.0 MP),
+deflates it in about 13 ms and generates the demo in about 1 ms, so the frame
+pipeline sits well inside the interval instead of spending roughly 95 ms.
+
+### The half-block fallback
+
+Windows Terminal, Alacritty and GNOME Terminal do not implement the kitty
+protocol, so the player draws there with truecolor half blocks. That path costs
+one glyph and up to two SGR sequences per cell, so its cost scales with the
+cell grid, not the pixel count.
+
+Two changes cut what it writes:
+
+- a cell whose two halves match the previous frame is skipped, and whole rows
+  are skipped when nothing in them changed;
+- when both halves change, one combined SGR sets foreground and background,
+  and a cell whose halves are equal is drawn as a single-colour full block.
+
+`halfblock_across_terminal_sizes` in `crates/player/tests/benchmark.rs`, demo
+pattern:
+
+| Cells | Full redraw | Unchanged-cell delta |
+|---|---|---|
+| 80x24 | 10.3 kB/frame | 1.3 kB/frame |
+| 160x48 | 31.2 kB/frame | 3.1 kB/frame |
+| 240x72 | 63.5 kB/frame | 4.9 kB/frame |
+| 320x100 | 105.7 kB/frame | 7.1 kB/frame |
+
+The demo moves only a scan line and a progress bar, so the delta path writes
+about a fourteenth of the bytes at 320x100. A full-motion frame still repaints
+every cell, which is inherent to half blocks; the combined SGR is the saving
+there.
+
+`--stats` now reports `write=` as well as `encode=`, and it works for `--demo`,
+so the split between CPU and the terminal is visible:
+
+```sh
+tmplay --demo --stats
+```
+
+### Where the time is not
+
+`measure_the_pipeline_at_several_targets` in `crates/tmplay/tests/measure.rs`
+runs decode, `swscale` and zlib+base64 with no terminal attached, so it
+separates this process from the terminal that consumes the bytes:
+
+| Target | Pixels | Total per frame | Encode per frame |
+|---|---|---|---|
+| 800x480 | 0.38 MP | 5.4 ms | 1.3 ms |
+| 1333x750 | 1.0 MP | 9.9 ms | 3.1 ms |
+| 1920x1080 | 2.07 MP | 6.5 ms | 5.5 ms |
+| 2560x1440 | 3.69 MP | 11.9 ms | 10.0 ms |
+
+The 1920x1080 case is cheaper than the one below it because the 1080p fixture
+needs no scaling to that target. Every target still fits a 33 ms interval with
+room to spare. A large window that drops frames therefore spends its time in
+the terminal's own decode, scale and composite of each frame, not in tmplay.
+
+That is the reason the byte and CPU cuts in this session did not change a
+slow terminal: the terminal's cost tracks the displayed area, which grows with
+the window, and this process was never the limiter. The levers that remain on
+our side are fewer bytes per frame (a smaller `--max-pixels`, or better
+compression) and fewer frames per second; a terminal that cannot draw the
+window at the requested rate cannot be fixed from here.
+
+The trade is sharpness on a very large terminal: a capped frame is upscaled by
+kitty rather than sent pixel-for-pixel. Both knobs are explicit, and the status
+row's `WxH` shows the decoded size, so a capped session is visible.

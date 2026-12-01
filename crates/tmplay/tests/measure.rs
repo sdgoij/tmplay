@@ -155,3 +155,75 @@ fn measure_a_1080p30_file_at_800x480_without_compression() {
 fn measure_a_1080p30_file_at_800x480_with_zlib() {
     report("zlib-1", &measure(Compression::Zlib { level: 1 }));
 }
+
+/// Decode, scale and encode at the sizes a resizing window passes through,
+/// with no terminal attached. If this stays well under a 33 ms interval, the
+/// terminal's own draw is what limits a large window, not this process.
+#[test]
+#[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+fn measure_the_pipeline_at_several_targets() {
+    let targets = [
+        Size::new(800, 480),
+        Size::new(1333, 750),
+        Size::new(1920, 1080),
+        Size::new(2560, 1440),
+    ];
+
+    for target in targets {
+        let started = Instant::now();
+        let mut media = Media::open(fixture()).expect("the fixture opens");
+        media.start(target, false).expect("the decode thread starts");
+
+        let mut encoder = Encoder::new();
+        let image = encoder.allocate();
+        let placement = Placement::new()
+            .with_id(PlacementId::new(1).expect("a placement id"))
+            .cells(80, 24)
+            .stay()
+            .transient();
+
+        let mut frames = 0u64;
+        let mut encode = Duration::ZERO;
+        let mut bytes = 0u64;
+        loop {
+            match media.video(Duration::from_millis(50)) {
+                Poll::Ready(frame) => {
+                    assert_eq!(frame.image.size(), target, "the decoder scaled to the target");
+                    let picture = Frame::new(target.width, target.height, Format::Rgb24, frame.image.data());
+                    let timed = Instant::now();
+                    let encoded = encoder
+                        .transmit_and_display(
+                            image,
+                            picture,
+                            placement,
+                            Compression::Zlib { level: 1 },
+                            Quiet::SuppressAll,
+                        )
+                        .expect("an encoded frame");
+                    encode = encode.saturating_add(timed.elapsed());
+                    frames = frames.saturating_add(1);
+                    bytes = bytes.saturating_add(u64::try_from(encoded.len()).expect("a length"));
+                }
+                Poll::Empty => {
+                    if media.finished() {
+                        break;
+                    }
+                }
+                Poll::Failed(error) => panic!("decode failed: {error}"),
+            }
+        }
+
+        let total = started.elapsed();
+        let count = u32::try_from(frames.max(1)).unwrap_or(u32::MAX);
+        println!(
+            "pipeline {}x{} ({} px): {} frames, {} us/frame total, {} us/frame encode, {} bytes/frame",
+            target.width,
+            target.height,
+            target.area(),
+            frames,
+            (total / count).as_micros(),
+            (encode / count).as_micros(),
+            bytes.checked_div(frames.max(1)).unwrap_or(0),
+        );
+    }
+}
