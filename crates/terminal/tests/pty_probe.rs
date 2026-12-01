@@ -5,6 +5,8 @@
 //! graphics protocol: it consumes the APC probe before the outer terminal can
 //! answer it. A Unix pty is a direct byte pipe, so this case runs there.
 
+// ConPTY consumes the APC probe, so the case exists only on a Unix pty.
+#![cfg(unix)]
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
 
@@ -12,10 +14,6 @@ use std::time::Duration;
 
 use testkit::FakeTerminal;
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn the_probe_reads_a_terminals_answers_through_a_pty() {
     let mut terminal =

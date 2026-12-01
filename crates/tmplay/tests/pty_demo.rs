@@ -5,6 +5,8 @@
 //! and the deletion on exit. As with the probe test, this is a Unix case;
 //! ConPTY consumes the APC probe and has no direct byte pipe.
 
+// ConPTY consumes the APC probe, so the case exists only on a Unix pty.
+#![cfg(unix)]
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
 
@@ -12,10 +14,6 @@ use std::time::Duration;
 
 use testkit::FakeTerminal;
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn the_demo_places_a_frame_and_deletes_it() {
     let mut terminal = FakeTerminal::spawn(
@@ -48,10 +46,6 @@ fn the_demo_places_a_frame_and_deletes_it() {
     assert!(output.contains("> demo 00:00.0"), "no status row: {output}");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn the_demo_can_draw_half_blocks_without_kitty() {
     let mut terminal = FakeTerminal::spawn_plain(
@@ -78,10 +72,6 @@ fn the_demo_can_draw_half_blocks_without_kitty() {
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn q_quits_and_deletes_the_image() {
     let mut terminal =

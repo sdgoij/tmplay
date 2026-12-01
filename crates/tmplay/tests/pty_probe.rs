@@ -3,6 +3,8 @@
 //! As with the other PTY cases, this is a Unix test; ConPTY consumes the APC
 //! probe and has no direct byte pipe.
 
+// ConPTY consumes the APC probe, so the case exists only on a Unix pty.
+#![cfg(unix)]
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
 
@@ -10,10 +12,6 @@ use std::time::Duration;
 
 use testkit::FakeTerminal;
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn the_probe_names_the_codecs_the_audio_and_the_video_area() {
     let mut terminal =

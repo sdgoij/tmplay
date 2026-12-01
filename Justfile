@@ -58,11 +58,18 @@ deny:
 test: _ffmpeg
     {{cargo}} test --workspace
 
-# Release-mode suite with the ignored cases. Not part of `gate`: the decoder and
-# PTY cases need ffmpeg and a terminal host, and CI runs them in a job of their
-# own. A missing tool fails by name; it is never a silent pass.
+# Release-mode suite with the slow cases. Not part of `gate`: the decoder,
+# measurement and benchmark cases need the slower fixtures and a release build,
+# and CI runs it in a job of its own. Host-specific cases are compiled out, not
+# ignored: the PTY files are Unix-only and the device suite needs `device-tests`,
+# so `--include-ignored` never runs a case this host cannot support.
 test-long: _ffmpeg
     {{cargo}} test --workspace --release -- --include-ignored
+
+# The real audio device smoke test. Needs an output device, so it is opt-in and
+# never part of the gate or `test-long`.
+test-device: _ffmpeg
+    {{cargo}} test -p audio --features device-tests --test device
 
 # One crate: `just test-crate kitty`.
 test-crate crate: _ffmpeg

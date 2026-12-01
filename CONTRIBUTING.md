@@ -58,9 +58,11 @@ just test-long  # release mode, the ignored cases included
 - `just test` — the workspace suite.
 - `just doc` — doc tests. There are none yet; the recipe exists so the first
   example that stops compiling fails the gate.
-- `just test-long` — the `#[ignore]`d cases in release mode. Not in `gate`: it
-  needs a PTY-capable host and the slower fixtures, and CI runs it as its own
-  `Full tests` job.
+- `just test-long` — the slow `#[ignore]`d cases in release mode. Not in
+  `gate`: the benchmarks, the measurements and the larger fixtures belong to a
+  job of their own, which CI runs as `Full tests`.
+- `just test-device` — the real audio output device, behind the `device-tests`
+  feature. Needs a desktop with a device; never part of `gate` or `test-long`.
 
 Enable the pre-commit hook once per clone:
 
@@ -84,7 +86,8 @@ rule, and do not leave a protocol command without a conformance case.
 | Property | `proptest` in the owning crate | chunk reassembly, scaling geometry, fit invariants, terminal reply parsing |
 | Integration | `crates/media/tests/` | a real container through the linked decoder; committed fixtures |
 | End-to-end | `crates/<crate>/tests/` under a PTY | the terminal probe, `tmplay --demo`, and playing and pausing the media fixture; seek and audio cases from M4 |
-| Long-running | `#[ignore]` in the owning module | host fonts, audio devices, large fixtures, real terminals |
+| Long-running | `#[ignore]` in the owning module | large fixtures, benchmarks, measurements |
+| Host-gated | `#![cfg(unix)]` or a crate feature | a real pty, a real audio device |
 | Fuzz | `fuzz/fuzz_targets/` | terminal reply parsing, container metadata and timebase mapping, any byte slice from outside the process |
 
 A conformance expectation comes from the specification, never from running this
@@ -97,6 +100,11 @@ parsers.
 - **Every bug fix gets a regression test** that fails before the fix.
 - **Every new error path gets a test** asserting the error, not just `is_err()`.
 - **Every protocol command gets a case** naming its control keys and payload.
+- **A case the host cannot support is compiled out, not ignored.** `ignore` is
+  for slow or expensive cases that still run anywhere; `--include-ignored`
+  would otherwise execute a Unix pty on ConPTY or open an audio device on a
+  headless runner. Use `#![cfg(unix)]` or a crate feature, and give the feature
+  its own recipe (`just test-device`).
 - **No sleeps, no network, no shared state.** Each test owns its fixtures.
 - **No retries to hide flakiness.** A flaky test is a failure to fix.
 - **No vacuous tests.** Prove the test fails without the change.

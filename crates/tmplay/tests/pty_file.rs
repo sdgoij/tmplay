@@ -5,6 +5,8 @@
 //! binary's decode, layout, render and input paths meet. ConPTY consumes the
 //! APC probe and has no direct byte pipe, so the case is Unix-only.
 
+// ConPTY consumes the APC probe, so the case exists only on a Unix pty.
+#![cfg(unix)]
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
 
@@ -15,10 +17,6 @@ use testkit::FakeTerminal;
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/testsrc/testsrc.mp4");
 const AV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn a_file_places_frames_and_deletes_the_image() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
@@ -45,10 +43,6 @@ fn a_file_places_frames_and_deletes_the_image() {
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
     // `--mute` keeps a real device quiet and still lets it be the clock. On a
@@ -79,10 +73,6 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn a_terminal_without_kitty_falls_back_to_half_blocks() {
     let mut terminal = FakeTerminal::spawn_plain(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
@@ -107,10 +97,6 @@ fn a_terminal_without_kitty_falls_back_to_half_blocks() {
     assert!(status.success(), "playback failed: {}", terminal.captured_text());
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn a_resize_recomputes_the_placement() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
@@ -134,10 +120,6 @@ fn a_resize_recomputes_the_placement() {
     assert!(status.success(), "playback failed after resizing");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn a_tmux_pane_gets_every_apc_wrapped() {
     let mut terminal = FakeTerminal::spawn_tmux(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
@@ -163,10 +145,6 @@ fn a_tmux_pane_gets_every_apc_wrapped() {
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn the_help_panel_opens_and_closes() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))
@@ -186,11 +164,6 @@ fn the_help_panel_opens_and_closes() {
     assert!(status.success(), "playback failed after the help panel");
 }
 
-#[cfg(unix)]
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn an_escape_in_a_file_name_cannot_reach_the_terminal() {
     let path = std::env::temp_dir().join("evil\x1b[31m.mp4");
@@ -216,10 +189,6 @@ fn an_escape_in_a_file_name_cannot_reach_the_terminal() {
     assert!(!output.contains("evil\x1b[31m.mp4"), "the escape escaped: {output}");
 }
 
-#[cfg_attr(
-    windows,
-    ignore = "ConPTY consumes the APC probe; the direct byte pipe exists on Unix"
-)]
 #[test]
 fn space_pauses_the_file() {
     let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[FIXTURE, "--loop"], 80, 24, (10, 20))

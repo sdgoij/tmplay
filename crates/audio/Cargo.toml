@@ -11,5 +11,10 @@ description = "Audio device output and playhead clock for tmplay"
 cpal.workspace = true
 ringbuf.workspace = true
 
+[features]
+# The real-device smoke test. It needs a host with an output device, so it is
+# compiled out unless a desktop asks for it: `just test-device`.
+device-tests = []
+
 [lints]
 workspace = true

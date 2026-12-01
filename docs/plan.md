@@ -495,9 +495,12 @@ so the final delete sequence is not lost. It is a dev-dependency only.
 
 ### Long-running
 
-Real audio devices, real terminals, large fixtures and tmux passthrough are
-`#[ignore]`d. They are run in release mode by `just test-long` and by CI's
-`Full tests` job, never by `just gate`.
+Large fixtures, the encoder benchmark and the pipeline measurement are
+`#[ignore]`d and run by `just test-long` and CI's `Full tests` job, never by
+`just gate`. A case the host cannot support is compiled out instead: the PTY
+files are `#![cfg(unix)]` (ConPTY consumes the APC probe), and the real audio
+device test needs the `device-tests` feature (`just test-device`). An
+`--include-ignored` run therefore never executes a case the machine cannot run.
 
 ### Fuzz
 
@@ -645,8 +648,10 @@ passthrough is tested; a tagged release produces archives whose `tmplay
 M6 is in progress. Tmux passthrough, `--stats`, the encoder benchmark, the
 pipeline measurement, the probe's codec/audio/area lines and the release script
 are in. Both harnesses meet the budgets on the development host, and with the
-process limited to four CPUs (recorded in [`perf.md`](perf.md)); the run on the
-physical reference laptop and a tagged CI release remain.
+process limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite
+is host-gated: the PTY files are Unix-only and the device test is behind a
+feature, so `--include-ignored` runs everywhere. The run on the physical
+reference laptop and a tagged CI release remain.
 
 ## Repository layout (target)
 

@@ -66,12 +66,11 @@ jobs:
       - name: Run the gate
         run: just gate
 
-  # The gate leaves out the `#[ignore]`d cases: they need a PTY-capable host and
-  # the slower fixtures, which is the wrong trade for every contributor's `just
-  # gate`. They still have to pass somewhere, so they get a job of their own in
-  # the release profile. Media decoding is linked, so the media milestone adds
-  # the FFmpeg development packages to both jobs; there is no sidecar binary to
-  # install.
+  # The gate leaves out the slow `#[ignore]`d cases: the benchmarks, the
+  # measurements and the larger fixtures. Host-specific cases are compiled out
+  # rather than ignored — the PTY files are Unix-only and the device suite needs
+  # `device-tests` — so this job runs on every platform without asking a runner
+  # for a pty or a speaker it does not have.
   long:
     name: Full tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
