@@ -92,15 +92,22 @@ play file *args: _ffmpeg
 doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
-# Build an archive for this host. The tag must match `tmplay --version`, and
-# the Windows archive carries the pinned FFmpeg DLLs (ADR 003).
-release tag="":
-    sh scripts/release.sh {{quote(tag)}}
+# Build an archive for this host. The tag must match `tmplay --version`.
+# Windows: `just release --static v0.1.0` links FFmpeg statically (no DLLs);
+# without `--static` the archive bundles the pinned DLLs.
+release *args:
+    sh scripts/release.sh {{args}}
+
+# Build the Windows executable with FFmpeg linked statically (ADR 003). Run
+# from an x64 Native Tools Command Prompt: FFmpeg's build needs the MSVC and
+# Windows SDK environment. Linux/macOS use `just vendored` instead.
+static-windows:
+    sh scripts/static-windows.sh
 
 # Build with a static, LGPL-only FFmpeg on the baseline CPU instead of the
 # discovered shared one. Slow and network-dependent; CI runs it as its own job
-# and the gate does not. Linux/macOS: the MSVC path currently fails in FFmpeg's
-# install rule, so Windows releases use the pinned shared build.
+# and the gate does not. Linux/macOS only: Windows uses `just static-windows`,
+# because ffmpeg-sys-next's MSVC install rule fails in FFmpeg's make install.
 vendored:
     {{cargo}} build --release -p tmplay --features vendored
 

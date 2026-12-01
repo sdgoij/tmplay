@@ -239,7 +239,7 @@ writing one.
 | `docs/plan.md` | The implementation plan, milestones and acceptance criteria |
 | `docs/adr/` | Decisions that constrain future code |
 | `.agents/skills/` | Proven procedures, one area per skill |
-| `scripts/` | FFmpeg pin, fetch and discovery for the linked build, used by the Justfile and the pre-commit hook; `release.sh` builds an archive |
+| `scripts/` | FFmpeg pin, fetch and discovery for the linked build, used by the Justfile and the pre-commit hook; `release.sh` builds an archive; `static-windows.sh` builds the DLL-free Windows executable |
 | `packaging/` | Release notices, including the FFmpeg licence terms and relinking statement |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |

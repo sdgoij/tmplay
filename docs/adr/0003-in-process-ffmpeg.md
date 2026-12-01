@@ -188,3 +188,22 @@ Negative:
   The MSVC path builds FFmpeg but fails in FFmpeg's own `make install` rule
   under GNU make and Git's `sh`, so Windows releases keep using the pinned
   shared build and its bundled DLLs; the `vendored` CI job is Linux-only.
+- 2026-12-01: The Windows archive links FFmpeg statically and ships no DLLs;
+  the DLL bundle was rejected as the distribution shape. The sys crate's MSVC
+  build path cannot be used for this: it checks for `lib/libavutil.a` while
+  FFmpeg's MSVC build emits `avutil.lib`, and its `make install` header rule
+  produces a command line Git's `sh` truncates. `scripts/static-windows.sh`
+  therefore clones FFmpeg at the revision in `scripts/ffmpeg-source.pin`,
+  configures it LGPL-only (`--toolchain=msvc --enable-static --disable-shared
+  --disable-programs --disable-doc --disable-avdevice --disable-avfilter
+  --disable-gpl --disable-nonfree --disable-version3`), runs `make`, and stages
+  the `.lib` files and headers itself. Rust is built with `+crt-static` so both
+  sides use the static CRT, and the system import libraries FFmpeg needs are
+  named explicitly. Verified: the executable imports only OS DLLs (`objdump
+  -p` lists kernel32, ole32, oleaut32, combase, mmdevapi, ws2_32, bcrypt,
+  ntdll and API sets; no `av*`), it is 19.6 MB, it runs with `PATH` reduced to
+  `System32;C:\Windows`, and the measurement test built the same way decoded
+  the 1080p30 fixture at 4.7 ms/frame. Static linking carries the LGPL
+  relinking obligation: `packaging/NOTICE.md` names the source revision, the
+  configure line and the build script, and offers the object files and static
+  libraries on request.

@@ -140,11 +140,12 @@ per-machine config if you want the variable without exporting it.
 
 `just play video.mp4` is the same run with the discovery applied. CI installs
 the development packages. `just vendored` builds a self-contained static,
-LGPL-only FFmpeg instead (`--features vendored`; `ffmpeg-next/build` plus
-`build-portable`, so the binary targets the baseline CPU). It is slow and
+LGPL-only FFmpeg on Linux and macOS (`--features vendored`; `ffmpeg-next/build`
+plus `build-portable`, so the binary targets the baseline CPU). It is slow and
 network-dependent, so `.github/workflows/release.yml` runs it in a job of its
-own rather than in the gate; it is verified on Linux, while Windows uses the
-pinned shared build.
+own rather than in the gate. On Windows, `just static-windows` builds FFmpeg
+with MSVC and links it into the executable, so the archive has no DLLs; run it
+from an x64 Native Tools Command Prompt.
 
 Enable the hook once per clone:
 
@@ -169,17 +170,19 @@ built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
 release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
 terms differ by platform:
 
-- **Windows.** The archive ships the pinned `lgpl-shared` FFmpeg DLLs and
-  their licence text. They are replaceable shared libraries, which is the
-  LGPL's relinking condition for a dynamic link.
+- **Windows.** FFmpeg is linked statically into `tmplay.exe`; the archive ships
+  no DLLs. It carries FFmpeg's licence texts and names the source revision and
+  the build script (`scripts/static-windows.sh`), and the project provides the
+  object files and static libraries used for the build on request, so a
+  modified FFmpeg can be relinked.
 - **Linux and macOS.** The archive does not redistribute FFmpeg; it links the
   system's shared libraries, whose licence text and replacement come from the
   distribution or Homebrew.
 - **`vendored`.** `cargo build -p tmplay --features vendored` builds a static,
-  LGPL-only FFmpeg instead. The GPL licence feature stays off. It is verified
-  on Linux; the MSVC path currently stops in FFmpeg's own install rule, so
-  Windows archives use the pinned shared build.
+  LGPL-only FFmpeg on Linux and macOS. The GPL licence feature stays off.
+  Windows uses `scripts/static-windows.sh`, because `ffmpeg-next`'s MSVC build
+  path fails in FFmpeg's own install rule.
 
-`scripts/release.sh` packages the binary, `LICENSE.md`, `README.md` and the
-notices, and refuses to write an archive unless `tmplay --version` matches the
-release tag.
+`scripts/release.sh [--static]` packages the binary, `LICENSE.md`, `README.md`
+and the notices, and refuses to write an archive unless `tmplay --version`
+matches the release tag. `--static` selects the DLL-free Windows build.

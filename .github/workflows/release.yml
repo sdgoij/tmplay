@@ -40,19 +40,29 @@ jobs:
       - name: Install FFmpeg development libraries
         if: runner.os == 'macOS'
         run: brew install ffmpeg
-      - name: Install the pinned FFmpeg
+      # Windows links FFmpeg statically: there is nothing to download, but the
+      # build needs the MSVC/SDK environment, GNU make and nasm. The archive
+      # then has no DLLs at all.
+      - name: Set up the MSVC environment
         if: runner.os == 'Windows'
-        shell: bash
-        env:
-          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-ci
-        run: bash scripts/ffmpeg-fetch.sh
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Windows'
+        run: choco install nasm make -y --no-progress
       - uses: Swatinem/rust-cache@v2
       - name: Build and archive
         shell: bash
         env:
           # An empty value tells the script to expect the workspace version.
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: bash scripts/release.sh "$TAG"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            bash scripts/release.sh "$TAG" --static
+          else
+            bash scripts/release.sh "$TAG"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.os }}
@@ -61,7 +71,8 @@ jobs:
 
   # A static, LGPL-only FFmpeg is the self-contained alternative to the shared
   # libraries the archives use. It is slow and network-dependent, so it has a
-  # job of its own rather than a place in the gate (ADR 003).
+  # job of its own rather than a place in the gate (ADR 003). Windows builds
+  # its static FFmpeg in the archive job above; this checks the Linux path.
   vendored:
     name: Vendored FFmpeg build
     runs-on: ubuntu-latest
