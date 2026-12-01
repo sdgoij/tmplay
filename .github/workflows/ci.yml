@@ -66,12 +66,27 @@ jobs:
           just-version: "1.59.0"
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny@0.20.2, actionlint
+          tool: cargo-deny@0.20.2
       - name: Run the gate
         run: just gate
       # A workflow file GitHub cannot parse fails a run with no jobs at all, so
-      # nothing here would report it. Cheap enough to check every run.
+      # nothing here would report it. One host is enough -- a workflow file is
+      # not platform-specific -- and the version is pinned like the others.
+      # `taiki-e/install-action` has no entry for actionlint and falls back to
+      # cargo-binstall, which has no such crate, so it comes from its release.
+      - name: Install the workflow linter
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          base=https://github.com/rhysd/actionlint/releases/download/v1.7.12
+          asset=actionlint_1.7.12_linux_amd64.tar.gz
+          curl -sSfL --retry 3 "$base/$asset" -o "$RUNNER_TEMP/$asset"
+          curl -sSfL --retry 3 "$base/actionlint_1.7.12_checksums.txt" -o "$RUNNER_TEMP/checksums.txt"
+          (cd "$RUNNER_TEMP" && grep " $asset\$" checksums.txt | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Lint the workflow files
+        if: runner.os == 'Linux'
         run: just workflows
 
   # The gate leaves out the slow `#[ignore]`d cases: the benchmarks, the

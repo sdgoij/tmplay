@@ -11,15 +11,19 @@
 # instead of failing the commit.
 set -eu
 
+# The external checkers would make the verdict depend on which tools a host
+# happens to have -- the Ubuntu runners ship shellcheck, a developer machine
+# usually does not -- so they stay off and the hook and CI agree.
+
 if command -v actionlint >/dev/null 2>&1; then
-    exec actionlint "$@"
+    exec actionlint -shellcheck= -pyflakes= "$@"
 fi
 bin=${GOBIN:-${GOPATH:-${HOME:-/nonexistent}/go}/bin}
 if [ -x "$bin/actionlint" ]; then
-    exec "$bin/actionlint" "$@"
+    exec "$bin/actionlint" -shellcheck= -pyflakes= "$@"
 fi
 if [ -x "$bin/actionlint.exe" ]; then
-    exec "$bin/actionlint.exe" "$@"
+    exec "$bin/actionlint.exe" -shellcheck= -pyflakes= "$@"
 fi
 
 echo "actionlint is not installed; install it with" >&2
