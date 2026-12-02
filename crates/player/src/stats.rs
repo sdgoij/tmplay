@@ -14,6 +14,8 @@ pub struct RenderStats {
     pub encode: Duration,
     /// Time blocked in `write_all`/`flush`: how much the terminal held us up.
     pub write: Duration,
+    /// Frames the renderer actually wrote. A coalesced frame is not counted.
+    pub frames: u64,
 }
 
 /// One playback's totals: the scheduler's counts plus the renderer's.

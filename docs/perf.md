@@ -231,3 +231,11 @@ window at the requested rate cannot be fixed from here.
 The trade is sharpness on a very large terminal: a capped frame is upscaled by
 kitty rather than sent pixel-for-pixel. Both knobs are explicit, and the status
 row's `WxH` shows the decoded size, so a capped session is visible.
+
+## 2026-12-02 — the writer thread
+
+At a 1326x746 pane tmplay spent roughly 15-20 ms encoding and 25-30 ms writing a frame on the player loop, against a 41.7 ms interval at 24 fps. The encode, the blocking write, audio feeding and the pacer were serialized, so a slow terminal stalled the clock instead of dropping a picture and the audio ring underran.
+
+The player now hands each frame to a writer thread and never waits for it. `player::ThreadedSurface` owns the real surface, keeps at most one pending frame (a newer frame replaces an unwritten older one) and a short FIFO for status, overlay, clear and compression. Status text rides with the frame it describes; clear and overlay wait for the worker because exit and the help panel must land after the frame they replace.
+
+`--stats` counts frames the terminal actually received: `frames` is written frames, and `drops` includes the frames a coalesce replaced. `write=` is now the worker's blocked time, which is the number to compare against the interval.

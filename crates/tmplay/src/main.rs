@@ -24,6 +24,7 @@ use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{KittyRenderer, Surface};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
+use player::writer::ThreadedSurface;
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
@@ -446,7 +447,9 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 
     renderer.clear()?;
     if cli.stats {
-        eprintln!("{}", Stats::with_render(index, 0, renderer.stats()).line());
+        let render = renderer.stats();
+        let coalesced = index.saturating_sub(render.frames);
+        eprintln!("{}", Stats::with_render(render.frames, coalesced, render).line());
     }
     Ok(())
 }
@@ -557,10 +560,13 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             Ok(reported) => {
                 cleared?;
                 // Read the renderer after the final clear so the delete is
-                // counted; the input is taken above to end its borrow.
-                let stats = cli
-                    .stats
-                    .then(|| Stats::with_render(frames, drops, renderer.stats()).line());
+                // counted; the input is taken above to end its borrow. Frames
+                // handed to the writer but coalesced are reported as drops.
+                let stats = cli.stats.then(|| {
+                    let render = renderer.stats();
+                    let coalesced = frames.saturating_sub(render.frames);
+                    Stats::with_render(render.frames, drops.saturating_add(coalesced), render).line()
+                });
                 (reported, stats)
             }
             Err(failure) => {
@@ -621,10 +627,13 @@ fn compute_layout(
 }
 
 fn open_surface(kind: Kind, compression: Compression, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
-    Ok(match kind {
+    // The surface owns the terminal writes, so it runs on its own thread and the
+    // player loop never blocks on a slow terminal.
+    let inner: Box<dyn Surface + Send> = match kind {
         Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression, tmux)?),
         Kind::HalfBlock => Box::new(HalfBlockRenderer::new(io::stdout())),
-    })
+    };
+    Ok(Box::new(ThreadedSurface::new(inner)?))
 }
 
 /// Whether this process is a pane inside tmux.

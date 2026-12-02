@@ -45,6 +45,7 @@ pub struct HalfBlockRenderer<W: Write> {
     bytes: u64,
     encode: Duration,
     write: Duration,
+    frames: u64,
 }
 
 impl<W: Write> HalfBlockRenderer<W> {
@@ -57,6 +58,7 @@ impl<W: Write> HalfBlockRenderer<W> {
             bytes: 0,
             encode: Duration::ZERO,
             write: Duration::ZERO,
+            frames: 0,
         }
     }
 }
@@ -185,6 +187,7 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
             self.previous = Some((frame.size(), data.to_vec()));
         }
         self.shown = Some((layout.origin, cells));
+        self.frames = self.frames.saturating_add(1);
         Ok(())
     }
 
@@ -228,6 +231,7 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
             bytes: self.bytes,
             encode: self.encode,
             write: self.write,
+            frames: self.frames,
         }
     }
 }

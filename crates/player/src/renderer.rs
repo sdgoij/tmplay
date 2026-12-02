@@ -44,6 +44,7 @@ pub struct KittyRenderer<W: Write> {
     bytes: u64,
     encode: Duration,
     write: Duration,
+    frames: u64,
     /// The serialized APC run, refilled in place every frame.
     encoded: Vec<u8>,
     /// The tmux-wrapped run, when the renderer is inside tmux.
@@ -70,6 +71,7 @@ impl<W: Write> KittyRenderer<W> {
             bytes: 0,
             encode: Duration::ZERO,
             write: Duration::ZERO,
+            frames: 0,
             encoded: Vec::new(),
             wrapped: Vec::new(),
             cursor: String::new(),
@@ -138,6 +140,7 @@ impl<W: Write> KittyRenderer<W> {
             .bytes
             .saturating_add(count(self.cursor.len()).saturating_add(count(payload.len())));
         self.shown = true;
+        self.frames = self.frames.saturating_add(1);
         Ok(())
     }
 
@@ -201,6 +204,7 @@ impl<W: Write> Surface for KittyRenderer<W> {
             bytes: self.bytes,
             encode: self.encode,
             write: self.write,
+            frames: self.frames,
         }
     }
 }
@@ -409,6 +413,7 @@ mod tests {
         renderer.render(&frame(&layout), &layout).expect("a frame");
         let after_render = Surface::stats(&renderer).bytes;
         assert!(after_render > 0, "a frame writes bytes");
+        assert_eq!(Surface::stats(&renderer).frames, 1, "the frame is counted");
 
         renderer.clear().expect("a clear");
         assert!(Surface::stats(&renderer).bytes > after_render, "the delete is counted");
