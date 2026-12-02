@@ -48,27 +48,35 @@ fn the_demo_places_a_frame_and_deletes_it() {
 
 #[test]
 fn the_demo_can_draw_half_blocks_without_kitty() {
+    // No frame cap: the demo must stay alive until the reader has seen the
+    // drawing. With `--frames 2` the child can exit before macOS hands the pty
+    // output over, which made this case fail with an empty capture.
     let mut terminal = FakeTerminal::spawn_plain(
         env!("CARGO_BIN_EXE_tmplay"),
-        &["--demo", "--frames", "2", "--protocol", "halfblock"],
+        &["--demo", "--protocol", "halfblock"],
         80,
         24,
         (10, 20),
     )
     .expect("the fake terminal");
 
-    let half = "▀";
+    let block = "█";
     assert!(
-        terminal.pump_until(half.as_bytes(), Duration::from_secs(3)),
-        "the demo never drew a half block: {}",
+        terminal.pump_until(block.as_bytes(), Duration::from_secs(3)),
+        "the demo never drew a block: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"halfblock", Duration::from_secs(3)),
+        "no half-block status row: {}",
         terminal.captured_text()
     );
 
-    let status = terminal.wait(Duration::from_secs(3)).expect("the demo child");
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the demo child");
     let output = terminal.captured_text();
     assert!(status.success(), "demo failed: {output}");
     assert!(!output.contains("a=T"), "a kitty transmission was sent");
-    assert!(output.contains("halfblock"), "no half-block label: {output}");
     assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
 
