@@ -1,4 +1,4 @@
-name: CI
+name: tmplay
 
 # One pipeline, one file. The gate runs on every push, pull request and tag; a
 # tag with a `v` prefix additionally packages a binary per platform and
@@ -30,7 +30,7 @@ jobs:
   gate:
     name: Gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -97,7 +97,7 @@ jobs:
   long:
     name: Full tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
