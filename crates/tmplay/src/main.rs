@@ -24,7 +24,7 @@ use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{KittyRenderer, Surface};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
-use player::writer::ThreadedSurface;
+use player::writer::{ThreadedSurface, spawn_output};
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
@@ -627,13 +627,21 @@ fn compute_layout(
 }
 
 fn open_surface(kind: Kind, compression: Compression, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
-    // The surface owns the terminal writes, so it runs on its own thread and the
-    // player loop never blocks on a slow terminal.
-    let inner: Box<dyn Surface + Send> = match kind {
-        Kind::Kitty => Box::new(KittyRenderer::new(io::stdout(), compression, tmux)?),
-        Kind::HalfBlock => Box::new(HalfBlockRenderer::new(io::stdout())),
+    // The kitty renderer writes through a drain thread, so encoding the next
+    // frame overlaps writing the previous one. The half-block encode is cheap
+    // enough that its writer thread owns the terminal directly.
+    let surface: Box<dyn Surface> = match kind {
+        Kind::Kitty => {
+            let (writer, control, output) = spawn_output()?;
+            let renderer: Box<dyn Surface + Send> = Box::new(KittyRenderer::new(writer, compression, tmux)?);
+            Box::new(ThreadedSurface::with_output(renderer, control, output)?)
+        }
+        Kind::HalfBlock => {
+            let renderer: Box<dyn Surface + Send> = Box::new(HalfBlockRenderer::new(io::stdout()));
+            Box::new(ThreadedSurface::new(renderer)?)
+        }
     };
-    Ok(Box::new(ThreadedSurface::new(inner)?))
+    Ok(surface)
 }
 
 /// Whether this process is a pane inside tmux.

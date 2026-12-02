@@ -10,9 +10,15 @@
 //! Status text rides with the frame it describes. Clear and overlay wait for
 //! the worker, because exit and the help panel must be ordered after the frame
 //! they replace.
+//!
+//! The surface can also write through a [`ChannelWriter`] whose drain thread
+//! owns the terminal. Then the encoder thread builds the next frame while the
+//! drain writes the previous one: encode and write overlap instead of being
+//! serialized, and the channel's fixed capacity is the backpressure.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
@@ -26,6 +32,8 @@ use crate::stats::RenderStats;
 pub struct ThreadedSurface {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
+    /// The terminal drain, when the surface writes through a channel.
+    output: Option<(ChannelWriter, JoinHandle<()>)>,
 }
 
 struct Shared {
@@ -70,22 +78,39 @@ impl State {
 }
 
 impl ThreadedSurface {
-    /// Starts a writer thread that owns `inner`.
+    /// Starts a writer thread that owns `inner` and writes to the terminal
+    /// itself.
     pub fn new(inner: Box<dyn Surface + Send>) -> io::Result<Self> {
+        Self::spawn(inner, None)
+    }
+
+    /// Starts the writer thread for a surface whose writer is a
+    /// [`ChannelWriter`], and takes the drain that owns the terminal.
+    pub fn with_output(
+        inner: Box<dyn Surface + Send>,
+        control: ChannelWriter,
+        output: JoinHandle<()>,
+    ) -> io::Result<Self> {
+        Self::spawn(inner, Some((control, output)))
+    }
+
+    fn spawn(inner: Box<dyn Surface + Send>, output: Option<(ChannelWriter, JoinHandle<()>)>) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             ready: Condvar::new(),
             stats: Mutex::new(RenderStats::default()),
         });
+        let control = output.as_ref().map(|(control, _)| control.clone());
         let worker = {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("tmplay-writer".to_owned())
-                .spawn(move || run(inner, shared))?
+                .spawn(move || run(inner, shared, control))?
         };
         Ok(Self {
             shared,
             worker: Some(worker),
+            output,
         })
     }
 
@@ -176,6 +201,101 @@ impl Drop for ThreadedSurface {
             // out, so the terminal is restored before the session guard runs.
             let _ = worker.join();
         }
+        if let Some((control, worker)) = self.output.take() {
+            // The drain writes what the encoder queued, then stops.
+            control.stop();
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Messages the drain thread turns into terminal writes.
+enum OutputMessage {
+    Bytes(Vec<u8>),
+    Flush,
+    /// Flush everything queued so far, then confirm.
+    Barrier(Sender<()>),
+    Stop,
+}
+
+/// How many queued writes bound the pipeline. One frame is a cursor message, a
+/// payload message and a flush; eight messages hold a little over two frames,
+/// which is enough to overlap one encode with one write and bounds memory.
+const OUTPUT_QUEUE: usize = 8;
+
+/// A `Write` that hands buffers to a drain thread instead of the terminal.
+///
+/// `write` copies because the caller reuses its buffer; the copy is far cheaper
+/// than the terminal write it lets the encoder overlap.
+#[derive(Clone)]
+pub struct ChannelWriter {
+    sender: SyncSender<OutputMessage>,
+}
+
+impl ChannelWriter {
+    /// Waits until the drain has flushed every write queued before this call.
+    pub fn barrier(&self) -> io::Result<()> {
+        let (acknowledge, wait) = mpsc::channel();
+        self.sender.send(OutputMessage::Barrier(acknowledge)).map_err(stopped)?;
+        wait.recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the terminal writer stopped"))
+    }
+
+    /// Asks the drain to write what is queued and stop.
+    pub fn stop(&self) {
+        let _ = self.sender.send(OutputMessage::Stop);
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.sender
+            .send(OutputMessage::Bytes(buffer.to_vec()))
+            .map_err(stopped)?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sender.send(OutputMessage::Flush).map_err(stopped)
+    }
+}
+
+fn stopped<T>(_: mpsc::SendError<T>) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "the terminal writer stopped")
+}
+
+/// Starts the drain that owns `output`; returns the writer for a renderer, a
+/// handle for barriers and shutdown, and the thread.
+pub fn spawn_output() -> io::Result<(ChannelWriter, ChannelWriter, JoinHandle<()>)> {
+    let (sender, receiver) = mpsc::sync_channel(OUTPUT_QUEUE);
+    let writer = ChannelWriter { sender: sender.clone() };
+    let control = ChannelWriter { sender };
+    let worker = thread::Builder::new()
+        .name("tmplay-stdout".to_owned())
+        .spawn(move || drain(io::stdout(), receiver))?;
+    Ok((writer, control, worker))
+}
+
+fn drain<W: Write>(mut output: W, receiver: Receiver<OutputMessage>) {
+    while let Ok(message) = receiver.recv() {
+        match message {
+            OutputMessage::Bytes(buffer) => {
+                if output.write_all(&buffer).is_err() {
+                    return;
+                }
+            }
+            OutputMessage::Flush => {
+                let _ = output.flush();
+            }
+            OutputMessage::Barrier(acknowledge) => {
+                let _ = output.flush();
+                let _ = acknowledge.send(());
+            }
+            OutputMessage::Stop => {
+                let _ = output.flush();
+                return;
+            }
+        }
     }
 }
 
@@ -184,7 +304,7 @@ fn next(state: &mut State) -> Option<Job> {
     state.queue.pop_front().or_else(|| state.frame.take().map(Job::Frame))
 }
 
-fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>) {
+fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>, control: Option<ChannelWriter>) {
     loop {
         let job = {
             let mut state = shared.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -217,10 +337,17 @@ fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>) {
             Job::Overlay { layout, lines } => {
                 let references: Vec<&str> = lines.iter().map(String::as_str).collect();
                 let _ = inner.overlay(&layout, &references);
+                // Wait for the drain too: the player must observe the panel.
+                if let Some(control) = &control {
+                    let _ = control.barrier();
+                }
                 true
             }
             Job::Clear => {
                 let _ = inner.clear();
+                if let Some(control) = &control {
+                    let _ = control.barrier();
+                }
                 true
             }
             Job::SetCompression(compression) => {
@@ -357,6 +484,44 @@ mod tests {
         fn stats(&self) -> RenderStats {
             RenderStats::default()
         }
+    }
+
+    #[test]
+    fn the_drain_writes_queued_bytes_in_order_and_barriers() {
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Shared {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let output = Shared::default();
+        let sink = output.clone();
+        let worker = thread::spawn(move || drain(output, receiver));
+
+        let mut writer = ChannelWriter { sender };
+        writer.write_all(b"first").expect("a write");
+        writer.write_all(b"second").expect("a write");
+        writer.barrier().expect("a barrier");
+        assert_eq!(
+            &*sink.0.lock().unwrap_or_else(|error| error.into_inner()),
+            b"firstsecond",
+            "the drain wrote the queued bytes in order"
+        );
+
+        writer.stop();
+        worker.join().expect("the drain");
     }
 
     #[test]

@@ -238,4 +238,6 @@ At a 1326x746 pane tmplay spent roughly 15-20 ms encoding and 25-30 ms writing a
 
 The player now hands each frame to a writer thread and never waits for it. `player::ThreadedSurface` owns the real surface, keeps at most one pending frame (a newer frame replaces an unwritten older one) and a short FIFO for status, overlay, clear and compression. Status text rides with the frame it describes; clear and overlay wait for the worker because exit and the help panel must land after the frame they replace.
 
-`--stats` counts frames the terminal actually received: `frames` is written frames, and `drops` includes the frames a coalesce replaced. `write=` is now the worker's blocked time, which is the number to compare against the interval.
+The kitty surface writes through a drain thread as well. The encoder sends cursor/payload/flush messages into an eight-message channel and the drain owns the terminal, so encoding frame N+1 overlaps writing frame N instead of adding to it. Throughput therefore approaches max(encode, write) rather than their sum, and the channel's capacity is the backpressure.
+
+`--stats` counts frames the terminal actually received: `frames` is written frames, and `drops` includes the frames a coalesce replaced. `write=` is the time the encoder blocked handing bytes to the drain, which grows when the terminal falls behind; that is the number to compare against the interval.
