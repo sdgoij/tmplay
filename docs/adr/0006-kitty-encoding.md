@@ -21,9 +21,13 @@ v1 encodes:
 
 - **Direct transmission only** (`t=d`, the default). One process, one pipe, no
   shared-memory name to negotiate and no file to delete.
-- **RGB24 for video** (`f=24`). A video frame has no alpha; RGB saves a quarter
-  of the payload over RGBA. PNG (`f=100`) is available in the encoder for a
-  still image or a future screenshot, not for the playback path.
+- **RGB24 for video** (`f=24`), with opt-in PNG (`f=100`) through
+  `--encode png`. A video frame has no alpha, so RGB saves a quarter of the
+  payload over RGBA. PNG is a complete file the terminal decodes itself; it
+  encodes faster than zlib level 1 through `fdeflate` and filters interleaved
+  RGB below what raw zlib sees, but it needs a terminal that implements
+  `f=100`. The default stays RGB24 until the consumer is measured to decode it
+  well; see the amendment below.
 - **Optional zlib** (`o=z`). `--compress auto` (the default) uses level 1 at or
   below 1 000 000 pixels and sends a larger frame raw; `fast` forces level 1,
   `best` level 9 and `off` sends raw. A compressed PNG also carries
@@ -80,17 +84,31 @@ Negative:
   over it.
 - A terminal that only implements parts of the protocol is detected by feature
   queries, not worked around silently.
-- PNG is not used for video even when it might compress better; the encoder
-  supports it for other callers, but the playback path does not pay its CPU.
+- PNG is not the default for video. It is a win when the terminal decodes
+  `f=100` well, but a terminal without it drops the frame, so it stays opt-in
+  until measured end to end.
 
 ## Alternatives considered
 
 | Alternative | Why not |
 |---|---|
 | RGBA for video | 33% more bytes and a conversion for an always-opaque channel |
-| PNG frames | Encoding cost dominates at 30 fps; zlib on RGB is the cheaper compression |
+| PNG frames as the default | A terminal without `f=100` drops every frame; opt-in only until the consumer is measured |
 | Shared memory (`t=s`) | A platform-specific name and lifetime protocol for a local optimisation; measure first |
 | Animation frames (`a=f`, `a=a`) | Terminal quota and seek renumbering; good for a short loop, not a video |
 | Unicode placeholders | Useful inside a host application; the player owns the screen |
 | Omit `N=1` | The terminal can evict an old frame first instead of a valuable one |
 | Omit `q=2` | Every frame's reply competes with the user's input and fills the reader buffer |
+
+## Amendment — 2026-12-02: PNG is opt-in for playback
+
+The original decision kept PNG out of the playback path on the assumption that
+its encode cost dominates at 30 fps. The measurement in
+[`docs/perf.md`](../perf.md) inverted that: the `png` crate's `Compression::Fast`
+(fdeflate plus adaptive filtering) encodes a 1326x746 frame in about 6.2 ms
+versus 16.8 ms for RGB24 + zlib level 1, and its filters cut the wire by 21-23%
+on smooth content. The playback path therefore accepts PNG, selected with
+`--encode png`, and `--compress` does not apply to it (a PNG is already
+deflated, so the renderer never adds `o=z`). The default remains RGB24 because a
+terminal that does not implement `f=100` drops the frame, and because the
+terminal-side decode cost is out of this project's measurement.

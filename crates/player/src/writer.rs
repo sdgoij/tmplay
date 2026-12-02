@@ -26,7 +26,7 @@ use frame::Frame as PixelFrame;
 use kitty::Compression;
 
 use crate::layout::Layout;
-use crate::renderer::Surface;
+use crate::renderer::{ImageEncoding, Surface};
 use crate::stats::RenderStats;
 
 pub struct ThreadedSurface {
@@ -65,6 +65,7 @@ enum Job {
     Overlay { layout: Layout, lines: Vec<String> },
     Clear,
     SetCompression(Compression),
+    SetEncoding(ImageEncoding),
 }
 
 impl State {
@@ -180,6 +181,13 @@ impl Surface for ThreadedSurface {
     fn set_compression(&mut self, compression: Compression) {
         let mut state = self.lock();
         state.queue.push_back(Job::SetCompression(compression));
+        drop(state);
+        self.shared.ready.notify_one();
+    }
+
+    fn set_encoding(&mut self, encoding: ImageEncoding) {
+        let mut state = self.lock();
+        state.queue.push_back(Job::SetEncoding(encoding));
         drop(state);
         self.shared.ready.notify_one();
     }
@@ -352,6 +360,10 @@ fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>, control: Option<
             }
             Job::SetCompression(compression) => {
                 inner.set_compression(compression);
+                false
+            }
+            Job::SetEncoding(encoding) => {
+                inner.set_encoding(encoding);
                 false
             }
         };

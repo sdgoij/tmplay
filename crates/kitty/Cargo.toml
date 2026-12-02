@@ -10,6 +10,7 @@ description = "Client-side encoder for the kitty terminal graphics protocol"
 [dependencies]
 base64.workspace = true
 miniz_oxide.workspace = true
+png.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

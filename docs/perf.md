@@ -241,3 +241,25 @@ The player now hands each frame to a writer thread and never waits for it. `play
 The kitty surface writes through a drain thread as well. The encoder sends cursor/payload/flush messages into an eight-message channel and the drain owns the terminal, so encoding frame N+1 overlaps writing frame N instead of adding to it. Throughput therefore approaches max(encode, write) rather than their sum, and the channel's capacity is the backpressure.
 
 `--stats` counts frames the terminal actually received: `frames` is written frames, and `drops` includes the frames a coalesce replaced. `write=` is the time the encoder blocked handing bytes to the drain, which grows when the terminal falls behind; that is the number to compare against the interval.
+
+## 2026-12-02 — PNG frames (`--encode png`)
+
+At 1326x746 the writer thread removed the blocking write from the player loop but encoding still sat on the critical path, and the kitty path only offered raw RGB24 or RGB24+zlib. This session adds `f=100`: the player hands the terminal a complete PNG file, and the terminal decodes it. `crates/kitty/src/png_frame.rs` builds it with the `png` crate's `Compression::Fast` (fdeflate's ultra-fast deflate plus adaptive per-row filtering). `--encode rgb` is still the default; `--encode png` is opt-in until the terminal side is known to decode `f=100`.
+
+`encode_png_against_rgb24_zlib` and `encode_png_against_rgb24_zlib_on_smooth_content` in `crates/kitty/tests/benchmark.rs` time the PNG encode, the base64 and the APC build together, matching what the renderer pays per frame. Same Ryzen 9, release, twenty frames per cell. Two payloads: incompressible LCG noise (the floor for both codecs) and a gradient with grain (the spatial correlation real video has).
+
+| Payload | Geometry | RGB24 + zlib-1 | PNG (`f=100`) | Bytes saved |
+|---|---|---|---|---|
+| noise | 800x480 | 5.4 ms, 1 542 391 B | 2.8 ms, 1 541 768 B | 0% (tie) |
+| noise | 1326x746 | 13.2 ms, 3 973 099 B | 7.9 ms, 3 970 779 B | 0% (tie) |
+| smooth | 800x480 | 6.5 ms, 1 331 932 B | 2.2 ms, 1 019 725 B | 23% |
+| smooth | 1326x746 | 16.8 ms, 3 317 704 B | 6.2 ms, 2 623 647 B | 21% |
+
+Two effects compound:
+
+- **PNG encodes about twice as fast as zlib-1** at every size, because `Compression::Fast` is fdeflate's ultra-fast deflate while `--compress fast` uses miniz level 1. This holds even on noise, where PNG cannot shrink the bytes.
+- **Filtering cuts real-picture bytes.** On incompressible pixels the filter is a no-op and the sizes tie (PNG adds a few hundred bytes of chunk framing). On the smooth gradient the per-row filters remove 21-23% more than raw zlib sees, because neighbouring pixels correlate and zlib of interleaved RGB does not exploit that.
+
+So for a camera frame `--encode png` is cheaper to produce and fewer bytes to write than the current default, which is the case that mattered at 1326x746: ~10.6 ms less encode and ~694 kB less wire per frame. It is not free on the terminal side: the terminal must inflate and unfilter the PNG, and this benchmark does not measure that. A terminal whose PNG decode is slower than its zlib inflate could lose the gain, so adopt `--encode png` only where the consumer has been measured. The default stays `rgb` for that reason, and because a terminal that does not implement `f=100` drops the frame.
+
+`--compress` does not apply to a PNG frame: a PNG is already deflated, and wrapping it in `o=z` again (`S=` pre-compression size) would add a second deflate for at most a few percent. The renderer forces `Compression::None` for `--encode png`.

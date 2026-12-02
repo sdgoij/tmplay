@@ -20,6 +20,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
+mod png_frame;
+
+pub use png_frame::{encode as encode_png, encode_into as encode_png_into};
+
 /// The protocol's maximum payload chunk, in base64 bytes.
 pub const MAX_CHUNK: usize = 4096;
 
@@ -612,7 +616,7 @@ pub fn passthrough_into(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// An encoder refuses input it cannot describe faithfully.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
     /// Image and placement ids are `1..=u32::MAX`; zero is "no id".
     ZeroId,
@@ -620,6 +624,8 @@ pub enum EncodeError {
     DataLength { expected: usize, actual: usize },
     /// `f=100` was named, but the payload is not a PNG file.
     NotPng,
+    /// The PNG encoder refused the frame.
+    Png { message: String },
 }
 
 impl fmt::Display for EncodeError {
@@ -630,6 +636,7 @@ impl fmt::Display for EncodeError {
                 write!(formatter, "payload is {actual} bytes, expected {expected}")
             }
             Self::NotPng => write!(formatter, "an f=100 payload must start with the PNG signature"),
+            Self::Png { message } => write!(formatter, "the PNG encoder refused the frame: {message}"),
         }
     }
 }

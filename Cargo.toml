@@ -51,6 +51,11 @@ testkit = { path = "crates/testkit" }
 base64 = "0.22"
 miniz_oxide = "0.9"
 
+# `f=100` payloads. `png` is MIT OR Apache-2.0 and brings flate2/fdeflate and
+# crc32fast; it is the same crate the terminal side decodes with, and its fast
+# path is cheaper than hand-writing the filters and chunk CRCs.
+png = "0.18"
+
 # The CLI, with derive and value parsers.
 clap = { version = "4", features = ["derive"] }
 

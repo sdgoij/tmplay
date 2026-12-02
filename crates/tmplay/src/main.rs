@@ -21,7 +21,7 @@ use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{Layout, LayoutOptions, Scale};
 use player::pacer::{Decision, decide, frame_time};
-use player::renderer::{KittyRenderer, Surface};
+use player::renderer::{ImageEncoding, KittyRenderer, Surface};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
 use player::writer::{ThreadedSurface, spawn_output};
@@ -107,6 +107,14 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
     compress: CompressionArg,
 
+    /// How the frame's pixels are encoded on the wire.
+    ///
+    /// `png` needs a terminal that decodes `f=100`; the terminal then filters,
+    /// deflates and decodes in one pass, usually for fewer bytes than raw
+    /// RGB24 with zlib.
+    #[arg(long, value_enum, default_value_t = EncodeArg::Rgb)]
+    encode: EncodeArg,
+
     /// The most pixels a frame may have; `0` removes the limit.
     ///
     /// The terminal scales the image to the cell rectangle, so a cap trades
@@ -147,6 +155,32 @@ enum CompressionArg {
     Off,
     Fast,
     Best,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EncodeArg {
+    /// Raw RGB24, deflated when `--compress` asks for it.
+    Rgb,
+    /// A complete PNG file (`f=100`); the terminal decodes it.
+    Png,
+}
+
+impl EncodeArg {
+    fn encoding(self) -> ImageEncoding {
+        match self {
+            Self::Rgb => ImageEncoding::Rgb,
+            Self::Png => ImageEncoding::Png,
+        }
+    }
+
+    /// The status-row name of the payload actually sent. A PNG is always
+    /// deflated by the PNG encoder itself, so `--compress` does not name it.
+    fn label(self, compression: CompressionArg, pixels: Size) -> &'static str {
+        match self {
+            Self::Rgb => compression.label(pixels),
+            Self::Png => "png",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -381,7 +415,12 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), tmux)?;
+    let mut renderer = open_surface(
+        kind,
+        cli.compress.compression(layout.image_pixels),
+        cli.encode.encoding(),
+        tmux,
+    )?;
     let protocol = match kind {
         Kind::Kitty => "kitty",
         Kind::HalfBlock => "halfblock",
@@ -416,6 +455,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
                 renderer.clear()?;
                 layout = new_layout;
                 renderer.set_compression(cli.compress.compression(layout.image_pixels));
+                renderer.set_encoding(cli.encode.encoding());
             }
         }
 
@@ -423,7 +463,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
         renderer.render(&frame, &layout)?;
 
         let compression = match kind {
-            Kind::Kitty => cli.compress.label(layout.image_pixels),
+            Kind::Kitty => cli.encode.label(cli.compress, layout.image_pixels),
             Kind::HalfBlock => "sgr",
         };
         let status = Status {
@@ -543,7 +583,12 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         })?;
         install_panic_hook();
 
-        let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), tmux)?;
+        let mut renderer = open_surface(
+            kind,
+            cli.compress.compression(layout.image_pixels),
+            cli.encode.encoding(),
+            tmux,
+        )?;
         let mut player = Player::new(
             cli,
             &mut media,
@@ -626,14 +671,21 @@ fn compute_layout(
     }
 }
 
-fn open_surface(kind: Kind, compression: Compression, tmux: bool) -> Result<Box<dyn Surface>, Failure> {
+fn open_surface(
+    kind: Kind,
+    compression: Compression,
+    encoding: ImageEncoding,
+    tmux: bool,
+) -> Result<Box<dyn Surface>, Failure> {
     // The kitty renderer writes through a drain thread, so encoding the next
     // frame overlaps writing the previous one. The half-block encode is cheap
     // enough that its writer thread owns the terminal directly.
     let surface: Box<dyn Surface> = match kind {
         Kind::Kitty => {
             let (writer, control, output) = spawn_output()?;
-            let renderer: Box<dyn Surface + Send> = Box::new(KittyRenderer::new(writer, compression, tmux)?);
+            let mut renderer = KittyRenderer::new(writer, compression, tmux)?;
+            renderer.set_encoding(encoding);
+            let renderer: Box<dyn Surface + Send> = Box::new(renderer);
             Box::new(ThreadedSurface::with_output(renderer, control, output)?)
         }
         Kind::HalfBlock => {
@@ -1002,6 +1054,7 @@ impl<'a> Player<'a> {
         self.presentation.layout = layout;
         self.renderer
             .set_compression(self.cli.compress.compression(layout.image_pixels));
+        self.renderer.set_encoding(self.cli.encode.encoding());
         self.pending = None;
         self.last_shown = None;
         self.write_status()?;
@@ -1097,7 +1150,12 @@ impl<'a> Player<'a> {
 
     fn write_status(&mut self) -> Result<(), Failure> {
         let (protocol, compression) = match self.presentation.kind {
-            Kind::Kitty => ("kitty", self.cli.compress.label(self.presentation.layout.image_pixels)),
+            Kind::Kitty => (
+                "kitty",
+                self.cli
+                    .encode
+                    .label(self.cli.compress, self.presentation.layout.image_pixels),
+            ),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
         let status = Status {
@@ -1514,5 +1572,26 @@ mod tests {
         assert_eq!(default.max_pixels, 1_000_000);
         let unlimited = Cli::try_parse_from(["tmplay", "--demo", "--max-pixels", "0"]).expect("a demo cli");
         assert_eq!(unlimited.max_pixels, 0);
+    }
+
+    #[test]
+    fn the_pixel_encoding_defaults_to_rgb_and_can_be_png() {
+        let default = Cli::try_parse_from(["tmplay", "clip.mp4"]).expect("a file cli");
+        assert_eq!(default.encode, EncodeArg::Rgb);
+        assert_eq!(default.encode.encoding(), ImageEncoding::Rgb);
+
+        let png = Cli::try_parse_from(["tmplay", "clip.mp4", "--encode", "png"]).expect("a png cli");
+        assert_eq!(png.encode, EncodeArg::Png);
+        assert_eq!(png.encode.encoding(), ImageEncoding::Png);
+
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--encode", "jpeg"]).is_err());
+    }
+
+    #[test]
+    fn the_status_row_names_the_actual_payload() {
+        let pixels = Size::new(800, 450);
+        assert_eq!(EncodeArg::Rgb.label(CompressionArg::Fast, pixels), "zlib-1");
+        assert_eq!(EncodeArg::Png.label(CompressionArg::Fast, pixels), "png");
+        assert_eq!(EncodeArg::Png.label(CompressionArg::Off, pixels), "png");
     }
 }

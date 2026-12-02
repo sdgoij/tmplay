@@ -18,7 +18,7 @@ pub use clock::Clock;
 pub use halfblock::HalfBlockRenderer;
 pub use layout::{Layout, LayoutOptions, Scale};
 pub use pacer::{Decision, decide, frame_time};
-pub use renderer::{KittyRenderer, Surface};
+pub use renderer::{ImageEncoding, KittyRenderer, Surface};
 pub use stats::{RenderStats, Stats};
 pub use status::Status;
 pub use writer::ThreadedSurface;

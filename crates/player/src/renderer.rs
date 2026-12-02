@@ -15,6 +15,19 @@ use kitty::{Compression, Encoder, Format, Frame, ImageId, Placement, PlacementId
 use crate::layout::Layout;
 use crate::stats::RenderStats;
 
+/// How a frame's pixels are put on the wire.
+///
+/// `Rgb` is the default: raw RGB24, optionally deflated. `Png` hands the
+/// terminal a complete PNG file (`f=100`); the client pays for a deflate, but
+/// adaptive filtering usually removes more bytes than plain zlib of the same
+/// pixels and the terminal decodes it in one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageEncoding {
+    #[default]
+    Rgb,
+    Png,
+}
+
 /// What the playback loop asks a renderer to do.
 pub trait Surface {
     /// Places one RGB24 frame at the layout's geometry.
@@ -29,6 +42,9 @@ pub trait Surface {
     /// Changes the payload encoding, if the surface has one. The half-block
     /// renderer has none and ignores it.
     fn set_compression(&mut self, _compression: Compression) {}
+    /// Changes the pixel encoding (`rgb` or `png`), if the surface has one.
+    /// The half-block renderer has none and ignores it.
+    fn set_encoding(&mut self, _encoding: ImageEncoding) {}
     /// Frame and delete bytes written, and frame encoding time.
     fn stats(&self) -> RenderStats;
 }
@@ -39,6 +55,7 @@ pub struct KittyRenderer<W: Write> {
     image: ImageId,
     placement: PlacementId,
     compression: Compression,
+    encoding: ImageEncoding,
     tmux: bool,
     shown: bool,
     bytes: u64,
@@ -47,6 +64,8 @@ pub struct KittyRenderer<W: Write> {
     frames: u64,
     /// The serialized APC run, refilled in place every frame.
     encoded: Vec<u8>,
+    /// The PNG file for a `Png` frame, refilled in place every frame.
+    png: Vec<u8>,
     /// The tmux-wrapped run, when the renderer is inside tmux.
     wrapped: Vec<u8>,
     /// The cursor-move sequence, formatted once per geometry.
@@ -66,6 +85,7 @@ impl<W: Write> KittyRenderer<W> {
             image,
             placement,
             compression,
+            encoding: ImageEncoding::Rgb,
             tmux,
             shown: false,
             bytes: 0,
@@ -73,6 +93,7 @@ impl<W: Write> KittyRenderer<W> {
             write: Duration::ZERO,
             frames: 0,
             encoded: Vec::new(),
+            png: Vec::new(),
             wrapped: Vec::new(),
             cursor: String::new(),
         })
@@ -102,12 +123,24 @@ impl<W: Write> KittyRenderer<W> {
         let (row, column) = layout.cursor();
 
         let started = Instant::now();
-        let image = Frame::new(frame.size().width, frame.size().height, Format::Rgb24, frame.data());
+        let width = frame.size().width;
+        let height = frame.size().height;
         let placement = Placement::new()
             .with_id(self.placement)
             .cells(layout.image_cells.columns, layout.image_cells.rows)
             .stay()
             .transient();
+
+        // PNG carries its own geometry in IHDR, so the frame's width and height
+        // are informational there. A PNG is already deflated, so it is never
+        // wrapped in `o=z` again.
+        let (image, compression) = match self.encoding {
+            ImageEncoding::Rgb => (Frame::new(width, height, Format::Rgb24, frame.data()), self.compression),
+            ImageEncoding::Png => {
+                kitty::encode_png_into(&mut self.png, width, height, frame.data()).map_err(io::Error::other)?;
+                (Frame::new(width, height, Format::Png, &self.png), Compression::None)
+            }
+        };
 
         self.encoder
             .encode_transmit_and_display(
@@ -115,7 +148,7 @@ impl<W: Write> KittyRenderer<W> {
                 self.image,
                 image,
                 placement,
-                self.compression,
+                compression,
                 Quiet::SuppressAll,
             )
             .map_err(io::Error::other)?;
@@ -152,6 +185,11 @@ impl<W: Write> KittyRenderer<W> {
     /// Changes the payload encoding from the next frame on.
     pub fn set_compression(&mut self, compression: Compression) {
         self.compression = compression;
+    }
+
+    /// Changes the pixel encoding from the next frame on.
+    pub fn set_encoding(&mut self, encoding: ImageEncoding) {
+        self.encoding = encoding;
     }
 
     /// Deletes the image and frees its data. Safe to call more than once.q
@@ -197,6 +235,10 @@ impl<W: Write> Surface for KittyRenderer<W> {
 
     fn set_compression(&mut self, compression: Compression) {
         KittyRenderer::set_compression(self, compression);
+    }
+
+    fn set_encoding(&mut self, encoding: ImageEncoding) {
+        KittyRenderer::set_encoding(self, encoding);
     }
 
     fn stats(&self) -> RenderStats {
@@ -402,6 +444,40 @@ mod tests {
         let text = String::from_utf8_lossy(&writer);
         assert_eq!(text.matches("o=z").count(), 1, "only the second frame is deflated");
         assert_eq!(text.matches("a=T").count(), 2);
+    }
+
+    #[test]
+    fn switching_to_png_emits_an_f_100_payload() {
+        let layout = layout();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
+            renderer.set_encoding(ImageEncoding::Png);
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("a=T,f=100"), "the format key names PNG");
+        // A PNG carries its size in IHDR, so s/v are omitted.
+        assert!(!text.contains(",s="), "no width key for PNG");
+        assert!(!text.contains(",v="), "no height key for PNG");
+        // The payload is base64 of the PNG signature.
+        assert!(text.contains("iVBORw0KGgo"), "the PNG signature in the payload");
+    }
+
+    #[test]
+    fn png_ignores_the_compression_setting() {
+        let layout = layout();
+        let mut writer = Vec::new();
+        {
+            let mut renderer =
+                KittyRenderer::new(&mut writer, Compression::Zlib { level: 1 }, false).expect("a renderer");
+            renderer.set_encoding(ImageEncoding::Png);
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+        }
+
+        // An already-deflated PNG is never wrapped in `o=z` again.
+        assert!(!String::from_utf8_lossy(&writer).contains("o=z"));
     }
 
     #[test]
