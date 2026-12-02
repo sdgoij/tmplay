@@ -47,15 +47,17 @@ just play crates/media/fixtures/av/av.mp4
 During playback, `q` or Escape quits, Space pauses, `m` mutes, the left and
 right arrows seek by five seconds, and `?` shows the key help. `--start`,
 `--loop`, `--fps`, `--mute`, `--stats`, `--scale`,
-`--compress auto|off|fast|best`, `--encode rgb|png`, `--max-pixels` and
+`--compress auto|off|fast|best`, `--encode auto|rgb|png`, `--max-pixels` and
 `--protocol auto|kitty|halfblock` are `tmplay --help` options. `--compress auto`
 deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
 (default one megapixel) caps the decoded picture and lets the terminal upscale
-it. `--encode png` sends a PNG (`f=100`) instead of raw RGB24; it usually
-produces fewer bytes and encodes faster on photographic content, but it needs a
-terminal that decodes `f=100`, so the default is `rgb`. A `--stats` run (for a
-file or `--demo`) prints one counters line to stderr after the screen is
-restored: frames shown, frames dropped, bytes written, and encode and write time.
+it. `--encode auto` (the default) sends a PNG (`f=100`) when the probe confirms
+the terminal decodes one, and raw RGB24 otherwise; `rgb` and `png` force either.
+A PNG is usually fewer bytes and encodes faster on photographic content, and a
+terminal that does not implement `f=100` is detected by the feature query rather
+than guessed. A `--stats` run (for a file or `--demo`) prints one counters line
+to stderr after the screen is restored: frames shown, frames dropped, bytes
+written, and encode and write time.
 
 The probe prints the detected protocol, the confirmed features, the cell and
 pixel sizes, which query supplied them, the linked FFmpeg versions, which
@@ -89,9 +91,9 @@ test layers, the milestones and their acceptance criteria.
 
 The short version:
 
-- **Protocol**: direct transmission (`t=d`), RGB24 (`f=24`) or opt-in PNG
-  (`f=100`, `--encode png`), 4096-byte base64 chunks, zlib when the frame fits
-  the budget (`--compress auto`), one placement per frame
+- **Protocol**: direct transmission (`t=d`), RGB24 (`f=24`) or PNG (`f=100`)
+  when the terminal confirms it (`--encode auto`), 4096-byte base64 chunks, zlib
+  when the frame fits the budget (`--compress auto`), one placement per frame
   (`a=T,i=…,p=1,C=1,q=2`), deletion on every exit path.
 - **Decode**: linked FFmpeg through the safe `ffmpeg-next` wrapper, in the
   player's own process. No `ffmpeg`/`ffprobe` sidecar, no rawvideo pipe: the

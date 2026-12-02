@@ -21,13 +21,13 @@ v1 encodes:
 
 - **Direct transmission only** (`t=d`, the default). One process, one pipe, no
   shared-memory name to negotiate and no file to delete.
-- **RGB24 for video** (`f=24`), with opt-in PNG (`f=100`) through
-  `--encode png`. A video frame has no alpha, so RGB saves a quarter of the
-  payload over RGBA. PNG is a complete file the terminal decodes itself; it
-  encodes faster than zlib level 1 through `fdeflate` and filters interleaved
-  RGB below what raw zlib sees, but it needs a terminal that implements
-  `f=100`. The default stays RGB24 until the consumer is measured to decode it
-  well; see the amendment below.
+- **RGB24 for video** (`f=24`), with PNG (`f=100`) when the feature probe
+  confirms the terminal decodes it (`--encode auto`, the default), and forced
+  either way with `--encode rgb|png`. A video frame has no alpha, so RGB saves a
+  quarter of the payload over RGBA. PNG is a complete file the terminal decodes
+  itself; it encodes faster than zlib level 1 through `fdeflate` and its filters
+  shrink interleaved RGB below what raw zlib sees. The format is negotiated with
+  `a=q,e=T,f=100`, never guessed from the terminal name; see the amendment.
 - **Optional zlib** (`o=z`). `--compress auto` (the default) uses level 1 at or
   below 1 000 000 pixels and sends a larger frame raw; `fast` forces level 1,
   `best` level 9 and `off` sends raw. A compressed PNG also carries
@@ -84,31 +84,35 @@ Negative:
   over it.
 - A terminal that only implements parts of the protocol is detected by feature
   queries, not worked around silently.
-- PNG is not the default for video. It is a win when the terminal decodes
-  `f=100` well, but a terminal without it drops the frame, so it stays opt-in
-  until measured end to end.
+- PNG is not forced. It is selected automatically only when the feature query
+  confirms `f=100`; a terminal that does not answer it gets RGB24.
 
 ## Alternatives considered
 
 | Alternative | Why not |
 |---|---|
 | RGBA for video | 33% more bytes and a conversion for an always-opaque channel |
-| PNG frames as the default | A terminal without `f=100` drops every frame; opt-in only until the consumer is measured |
+| PNG frames unconditionally | A terminal without `f=100` drops every frame, so it is gated behind the feature probe |
 | Shared memory (`t=s`) | A platform-specific name and lifetime protocol for a local optimisation; measure first |
 | Animation frames (`a=f`, `a=a`) | Terminal quota and seek renumbering; good for a short loop, not a video |
 | Unicode placeholders | Useful inside a host application; the player owns the screen |
 | Omit `N=1` | The terminal can evict an old frame first instead of a valuable one |
 | Omit `q=2` | Every frame's reply competes with the user's input and fills the reader buffer |
 
-## Amendment — 2026-12-02: PNG is opt-in for playback
+## Amendment — 2026-12-02: PNG is negotiated, and cheaper on both sides
 
 The original decision kept PNG out of the playback path on the assumption that
 its encode cost dominates at 30 fps. The measurement in
 [`docs/perf.md`](../perf.md) inverted that: the `png` crate's `Compression::Fast`
 (fdeflate plus adaptive filtering) encodes a 1326x746 frame in about 6.2 ms
 versus 16.8 ms for RGB24 + zlib level 1, and its filters cut the wire by 21-23%
-on smooth content. The playback path therefore accepts PNG, selected with
-`--encode png`, and `--compress` does not apply to it (a PNG is already
-deflated, so the renderer never adds `o=z`). The default remains RGB24 because a
-terminal that does not implement `f=100` drops the frame, and because the
-terminal-side decode cost is out of this project's measurement.
+on smooth content. A terminal that decodes `f=100` also spends less on the
+frame: in winterm's `place_a_png_frame` versus `place_a_tmplay_frame`, the
+consumer-side decode is about 7 ns/pixel for PNG against 12 ns/pixel for
+base64 plus inflate of RGB24.
+
+The playback path therefore accepts PNG, and `--encode auto` (the default)
+selects it when the probe's `a=q,e=T,f=100` query is answered `OK`, exactly the
+way placeholders and the cursor policy are negotiated. `--encode rgb` and
+`--encode png` force the choice. `--compress` does not apply to a PNG: it is
+already deflated, so the renderer never adds `o=z`.

@@ -16,6 +16,8 @@ pub const FEATURE_FRAMES_ID: u32 = 33;
 pub const FEATURE_CONTROL_ID: u32 = 34;
 /// The feature query for frame composition (`e=c`).
 pub const FEATURE_COMPOSE_ID: u32 = 35;
+/// The feature query for PNG transmission (`f=100`).
+pub const FEATURE_PNG_ID: u32 = 36;
 
 /// The renderer the terminal can host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +49,8 @@ pub struct Features {
     pub animation_frames: bool,
     pub animation_control: bool,
     pub animation_compose: bool,
+    /// `f=100`: the terminal decodes a PNG payload.
+    pub png_frames: bool,
 }
 
 /// Where the cell and pixel sizes came from.
@@ -110,6 +114,9 @@ impl Capabilities {
                     }
                     FEATURE_COMPOSE_ID => {
                         capabilities.features.animation_compose = kitty.status == "OK" && has(kitty, 'e', "c");
+                    }
+                    FEATURE_PNG_ID => {
+                        capabilities.features.png_frames = kitty.status == "OK" && has(kitty, 'f', "100");
                     }
                     _ => {}
                 },
@@ -222,6 +229,17 @@ mod tests {
         let replies = [kitty(FEATURE_TRANSMIT_ID, "EINVAL:no", &[('e', "T")])];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert!(!capabilities.features.transmit_and_display);
+    }
+
+    #[test]
+    fn the_png_feature_reports_f_100_support() {
+        let replies = [kitty(FEATURE_PNG_ID, "OK", &[('e', "T"), ('f', "100")])];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert!(capabilities.features.png_frames);
+
+        let unsupported = [kitty(FEATURE_PNG_ID, "EINVAL:no", &[('e', "T"), ('f', "100")])];
+        let capabilities = Capabilities::from_replies(&unsupported, fallback());
+        assert!(!capabilities.features.png_frames);
     }
 
     #[test]

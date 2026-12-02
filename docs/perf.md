@@ -260,6 +260,17 @@ Two effects compound:
 - **PNG encodes about twice as fast as zlib-1** at every size, because `Compression::Fast` is fdeflate's ultra-fast deflate while `--compress fast` uses miniz level 1. This holds even on noise, where PNG cannot shrink the bytes.
 - **Filtering cuts real-picture bytes.** On incompressible pixels the filter is a no-op and the sizes tie (PNG adds a few hundred bytes of chunk framing). On the smooth gradient the per-row filters remove 21-23% more than raw zlib sees, because neighbouring pixels correlate and zlib of interleaved RGB does not exploit that.
 
-So for a camera frame `--encode png` is cheaper to produce and fewer bytes to write than the current default, which is the case that mattered at 1326x746: ~10.6 ms less encode and ~694 kB less wire per frame. It is not free on the terminal side: the terminal must inflate and unfilter the PNG, and this benchmark does not measure that. A terminal whose PNG decode is slower than its zlib inflate could lose the gain, so adopt `--encode png` only where the consumer has been measured. The default stays `rgb` for that reason, and because a terminal that does not implement `f=100` drops the frame.
+So for a camera frame PNG is cheaper to produce and fewer bytes to write than the current default, which is the case that mattered at 1326x746: ~10.6 ms less encode and ~694 kB less wire per frame.
 
-`--compress` does not apply to a PNG frame: a PNG is already deflated, and wrapping it in `o=z` again (`S=` pre-compression size) would add a second deflate for at most a few percent. The renderer forces `Compression::None` for `--encode png`.
+The consumer side is measured too. winterm's `crates/adapter/src/kitty_graphics.rs` has `place_a_png_frame` beside the existing `place_a_tmplay_frame`, and both decode and place a frame through the path the terminal uses:
+
+| Geometry | Path | Decode | Place |
+|---|---|---|---|
+| 1280x720 (0.92 MP) | RGB24 + zlib-1 | 11.1 ms (base64 4.4, inflate 5.8) | 1.2 ms |
+| 1326x746 (0.99 MP) | PNG | 6.9 ms | 2.7 ms |
+
+Decode is per pixel, so it is the comparable number: about 12 ns/pixel for base64 plus inflate of RGB24 and about 7 ns/pixel for PNG. Place cost does not depend on the payload format, and the two rows use different cell grids, so it is not compared across them. winterm's benchmark builds its PNG with `Compression::Fastest` (no adaptive filter), so its byte count overstates tmplay's `Fast` on real content; the decode cost is representative.
+
+Both sides now favour PNG for photographic content, so `--encode auto` (the default) uses it when the probe's `a=q,e=T,f=100` query is answered `OK`, and RGB24 otherwise. A terminal that does not implement `f=100` is detected by the query rather than guessed from its name, the same rule as placeholders and the cursor policy. `--encode rgb` and `--encode png` force either choice.
+
+`--compress` does not apply to a PNG frame: a PNG is already deflated, and wrapping it in `o=z` again (`S=` pre-compression size) would add a second deflate for at most a few percent. The renderer forces `Compression::None` for a PNG frame.

@@ -25,6 +25,7 @@ use player::renderer::{ImageEncoding, KittyRenderer, Surface};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
 use player::writer::{ThreadedSurface, spawn_output};
+use terminal::Features;
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
@@ -109,10 +110,10 @@ struct Cli {
 
     /// How the frame's pixels are encoded on the wire.
     ///
-    /// `png` needs a terminal that decodes `f=100`; the terminal then filters,
-    /// deflates and decodes in one pass, usually for fewer bytes than raw
-    /// RGB24 with zlib.
-    #[arg(long, value_enum, default_value_t = EncodeArg::Rgb)]
+    /// `auto` uses PNG when the terminal confirms `f=100` (fewer bytes and a
+    /// cheaper decode), otherwise raw RGB24. `png` needs such a terminal; a
+    /// terminal without `f=100` drops the frame.
+    #[arg(long, value_enum, default_value_t = EncodeArg::Auto)]
     encode: EncodeArg,
 
     /// The most pixels a frame may have; `0` removes the limit.
@@ -159,6 +160,8 @@ enum CompressionArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum EncodeArg {
+    /// PNG when the terminal confirms `f=100`, otherwise RGB24.
+    Auto,
     /// Raw RGB24, deflated when `--compress` asks for it.
     Rgb,
     /// A complete PNG file (`f=100`); the terminal decodes it.
@@ -166,20 +169,23 @@ enum EncodeArg {
 }
 
 impl EncodeArg {
-    fn encoding(self) -> ImageEncoding {
+    /// Resolves `auto` against what the probe confirmed. A forced choice is
+    /// honoured even if the terminal did not claim support, like `--protocol`.
+    fn resolve(self, features: &Features) -> ImageEncoding {
         match self {
-            Self::Rgb => ImageEncoding::Rgb,
+            Self::Auto if features.png_frames => ImageEncoding::Png,
+            Self::Auto | Self::Rgb => ImageEncoding::Rgb,
             Self::Png => ImageEncoding::Png,
         }
     }
+}
 
-    /// The status-row name of the payload actually sent. A PNG is always
-    /// deflated by the PNG encoder itself, so `--compress` does not name it.
-    fn label(self, compression: CompressionArg, pixels: Size) -> &'static str {
-        match self {
-            Self::Rgb => compression.label(pixels),
-            Self::Png => "png",
-        }
+/// The status-row name of the payload actually sent. A PNG is always deflated
+/// by the PNG encoder itself, so `--compress` does not name it.
+fn encoding_label(encoding: ImageEncoding, compression: CompressionArg, pixels: Size) -> &'static str {
+    match encoding {
+        ImageEncoding::Png => "png",
+        ImageEncoding::Rgb => compression.label(pixels),
     }
 }
 
@@ -394,6 +400,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
     tmux_note(tmux, cli.protocol, kind);
+    let encoding = cli.encode.resolve(&probed.capabilities.features);
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -415,12 +422,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let mut renderer = open_surface(
-        kind,
-        cli.compress.compression(layout.image_pixels),
-        cli.encode.encoding(),
-        tmux,
-    )?;
+    let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), encoding, tmux)?;
     let protocol = match kind {
         Kind::Kitty => "kitty",
         Kind::HalfBlock => "halfblock",
@@ -455,7 +457,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
                 renderer.clear()?;
                 layout = new_layout;
                 renderer.set_compression(cli.compress.compression(layout.image_pixels));
-                renderer.set_encoding(cli.encode.encoding());
+                renderer.set_encoding(encoding);
             }
         }
 
@@ -463,7 +465,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
         renderer.render(&frame, &layout)?;
 
         let compression = match kind {
-            Kind::Kitty => cli.encode.label(cli.compress, layout.image_pixels),
+            Kind::Kitty => encoding_label(encoding, cli.compress, layout.image_pixels),
             Kind::HalfBlock => "sgr",
         };
         let status = Status {
@@ -527,6 +529,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
 
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
     tmux_note(tmux, cli.protocol, kind);
+    let encoding = cli.encode.resolve(&probed.capabilities.features);
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -575,6 +578,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         source,
         options,
         layout,
+        encoding,
     };
 
     let (warning, stats) = {
@@ -583,12 +587,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         })?;
         install_panic_hook();
 
-        let mut renderer = open_surface(
-            kind,
-            cli.compress.compression(layout.image_pixels),
-            cli.encode.encoding(),
-            tmux,
-        )?;
+        let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), encoding, tmux)?;
         let mut player = Player::new(
             cli,
             &mut media,
@@ -730,6 +729,8 @@ struct Presentation {
     source: frame::Size,
     options: LayoutOptions,
     layout: Layout,
+    /// Resolved once from the probe; a resize keeps it.
+    encoding: ImageEncoding,
 }
 
 impl Presentation {
@@ -1054,7 +1055,7 @@ impl<'a> Player<'a> {
         self.presentation.layout = layout;
         self.renderer
             .set_compression(self.cli.compress.compression(layout.image_pixels));
-        self.renderer.set_encoding(self.cli.encode.encoding());
+        self.renderer.set_encoding(self.presentation.encoding);
         self.pending = None;
         self.last_shown = None;
         self.write_status()?;
@@ -1152,9 +1153,11 @@ impl<'a> Player<'a> {
         let (protocol, compression) = match self.presentation.kind {
             Kind::Kitty => (
                 "kitty",
-                self.cli
-                    .encode
-                    .label(self.cli.compress, self.presentation.layout.image_pixels),
+                encoding_label(
+                    self.presentation.encoding,
+                    self.cli.compress,
+                    self.presentation.layout.image_pixels,
+                ),
             ),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
@@ -1575,23 +1578,33 @@ mod tests {
     }
 
     #[test]
-    fn the_pixel_encoding_defaults_to_rgb_and_can_be_png() {
+    fn the_pixel_encoding_defaults_to_auto_and_resolves_against_the_probe() {
         let default = Cli::try_parse_from(["tmplay", "clip.mp4"]).expect("a file cli");
-        assert_eq!(default.encode, EncodeArg::Rgb);
-        assert_eq!(default.encode.encoding(), ImageEncoding::Rgb);
+        assert_eq!(default.encode, EncodeArg::Auto);
 
-        let png = Cli::try_parse_from(["tmplay", "clip.mp4", "--encode", "png"]).expect("a png cli");
-        assert_eq!(png.encode, EncodeArg::Png);
-        assert_eq!(png.encode.encoding(), ImageEncoding::Png);
+        let no_png = Features::default();
+        let with_png = Features {
+            png_frames: true,
+            ..Features::default()
+        };
+        assert_eq!(EncodeArg::Auto.resolve(&no_png), ImageEncoding::Rgb);
+        assert_eq!(EncodeArg::Auto.resolve(&with_png), ImageEncoding::Png);
+        assert_eq!(EncodeArg::Rgb.resolve(&with_png), ImageEncoding::Rgb);
+        assert_eq!(EncodeArg::Png.resolve(&no_png), ImageEncoding::Png);
 
+        let forced = Cli::try_parse_from(["tmplay", "clip.mp4", "--encode", "png"]).expect("a png cli");
+        assert_eq!(forced.encode, EncodeArg::Png);
         assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--encode", "jpeg"]).is_err());
     }
 
     #[test]
     fn the_status_row_names_the_actual_payload() {
         let pixels = Size::new(800, 450);
-        assert_eq!(EncodeArg::Rgb.label(CompressionArg::Fast, pixels), "zlib-1");
-        assert_eq!(EncodeArg::Png.label(CompressionArg::Fast, pixels), "png");
-        assert_eq!(EncodeArg::Png.label(CompressionArg::Off, pixels), "png");
+        assert_eq!(
+            encoding_label(ImageEncoding::Rgb, CompressionArg::Fast, pixels),
+            "zlib-1"
+        );
+        assert_eq!(encoding_label(ImageEncoding::Png, CompressionArg::Fast, pixels), "png");
+        assert_eq!(encoding_label(ImageEncoding::Png, CompressionArg::Off, pixels), "png");
     }
 }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use kitty::{EncodeError, Encoder, ImageId};
 
 use crate::capabilities::{
-    Capabilities, FEATURE_COMPOSE_ID, FEATURE_CONTROL_ID, FEATURE_FRAMES_ID, FEATURE_TRANSMIT_ID,
+    Capabilities, FEATURE_COMPOSE_ID, FEATURE_CONTROL_ID, FEATURE_FRAMES_ID, FEATURE_PNG_ID, FEATURE_TRANSMIT_ID,
 };
 use crate::reply::{Reply, ReplyParser};
 use crate::size::TerminalSize;
@@ -17,7 +17,7 @@ use crate::size::TerminalSize;
 /// multiplexer, short enough that startup does not feel stalled.
 pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// The bytes to write: the kitty support query, four feature queries, the three
+/// The bytes to write: the kitty support query, five feature queries, the three
 /// size queries and primary device attributes.
 ///
 /// The device-attributes request is last on purpose. Its reply is the full
@@ -35,6 +35,7 @@ pub fn probe_sequence(tmux: bool) -> Result<Vec<u8>, EncodeError> {
         (FEATURE_FRAMES_ID, 'f', ""),
         (FEATURE_CONTROL_ID, 'a', ""),
         (FEATURE_COMPOSE_ID, 'c', ""),
+        (FEATURE_PNG_ID, 'T', "f=100"),
     ] {
         push_apc(&mut out, &Encoder::feature_query(ImageId::new(id)?, action, keys), tmux);
     }
@@ -76,10 +77,11 @@ impl ProbeResult {
         let _ = writeln!(out, "protocol: {}", capabilities.protocol);
         let _ = writeln!(
             out,
-            "features: transmit={} placeholders={} no-cursor-move={} animation={}/{}/{}",
+            "features: transmit={} placeholders={} no-cursor-move={} png={} animation={}/{}/{}",
             features.transmit_and_display,
             features.placeholders,
             features.no_cursor_move,
+            features.png_frames,
             features.animation_frames,
             features.animation_control,
             features.animation_compose,
@@ -215,6 +217,7 @@ mod tests {
         assert!(sequence.contains("\x1b_Ga=q,i=33,e=f\x1b\\"));
         assert!(sequence.contains("\x1b_Ga=q,i=34,e=a\x1b\\"));
         assert!(sequence.contains("\x1b_Ga=q,i=35,e=c\x1b\\"));
+        assert!(sequence.contains("\x1b_Ga=q,i=36,e=T,f=100\x1b\\"));
         assert!(sequence.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
     }
 
@@ -225,7 +228,7 @@ mod tests {
         assert!(text.starts_with("\x1bPtmux;\x1b\x1b_Gi=31,"));
         assert!(text.contains("\x1bPtmux;\x1b\x1b_Ga=q,i=32,"));
         assert!(text.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
-        assert_eq!(text.matches("\x1bPtmux;").count(), 5);
+        assert_eq!(text.matches("\x1bPtmux;").count(), 6);
     }
 
     #[test]
@@ -233,6 +236,7 @@ mod tests {
         let replies = VecDeque::from(vec![
             b"\x1b_Gi=31;OK\x1b\\".to_vec(),
             b"\x1b_Gi=32,e=T,U=1,C=1;OK\x1b\\".to_vec(),
+            b"\x1b_Gi=36,e=T,f=100;OK\x1b\\".to_vec(),
             b"\x1b[8;24;80t".to_vec(),
             b"\x1b[4;480;800t".to_vec(),
             b"\x1b[?62;c".to_vec(),
@@ -257,6 +261,7 @@ mod tests {
                 transmit_and_display: true,
                 placeholders: true,
                 no_cursor_move: true,
+                png_frames: true,
                 ..Features::default()
             }
         );

@@ -141,10 +141,11 @@ ESC _ G m=<more>,q=2;<base64 chunk>ESC \
 ESC _ G m=0,q=2;<base64 chunk>ESC \
 ```
 
-- `f=24` RGB24 by default. Video has no alpha, and 24-bit saves a quarter of the
-  payload. `--encode png` sends `f=100` instead: the terminal decodes a complete
-  PNG, which encodes faster and is usually smaller on photographic content, but
-  it is opt-in because a terminal without `f=100` drops the frame.
+- `f=24` RGB24, or `f=100` PNG when the terminal confirms it. Video has no
+  alpha, and 24-bit saves a quarter of the payload. `--encode auto` (the default)
+  picks `f=100` when the `a=q,e=T,f=100` feature query is answered `OK`; the
+  terminal then decodes a complete PNG, which encodes faster and is usually
+  smaller on photographic content. `--encode rgb|png` force the choice.
 - `i=<id>` is allocated once per image. `p=1` gives the placement an id so a
   retransmission replaces the same placement.
 - `c`, `r` are the cell rectangle from the layout; the terminal scales the
