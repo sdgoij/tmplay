@@ -16,6 +16,9 @@ use testkit::FakeTerminal;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/testsrc/testsrc.mp4");
 const AV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
+// Five seconds long, so the queue case has time to send its keys before an item
+// ends on its own.
+const LONG_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/testsrc/1080p30.mp4");
 const AUDIO_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
 const COVER_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone-cover.mp3");
 
@@ -327,6 +330,51 @@ fn the_help_panel_opens_and_closes() {
     terminal.send(b"q").expect("the quit key");
     let status = terminal.wait(Duration::from_secs(5)).expect("the player");
     assert!(status.success(), "playback failed after the help panel");
+}
+
+#[test]
+fn a_directory_queues_its_files_and_the_keys_move_between_them() {
+    let directory = std::env::temp_dir().join(format!("tmplay-queue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a queue directory");
+    std::fs::copy(LONG_FIXTURE, directory.join("a.mp4")).expect("the first copy");
+    std::fs::copy(LONG_FIXTURE, directory.join("b.mp4")).expect("the second copy");
+
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[directory.to_str().expect("a UTF-8 path"), "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"> 1/2 a.mp4 ", Duration::from_secs(10)),
+        "the directory did not queue its first file: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b">").expect("the next key");
+    assert!(
+        terminal.pump_until(b"> 2/2 b.mp4 ", Duration::from_secs(10)),
+        "the next key did not move to the second file: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"<").expect("the previous key");
+    assert!(
+        terminal.pump_until(b"> 1/2 a.mp4 ", Duration::from_secs(10)),
+        "the previous key did not move back: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+    let _ = std::fs::remove_dir_all(&directory);
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
 }
 
 #[test]

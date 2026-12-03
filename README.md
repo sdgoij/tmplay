@@ -5,13 +5,16 @@ A terminal media player for the kitty graphics protocol.
 ```sh
 tmplay my-amazing-video.mp4
 tmplay my-favourite-song.mp3
+tmplay ~/Videos
 ```
 
 The file plays in the terminal you are already in: video is scaled to the
 terminal's cell grid, encoded as RGBA/RGB frames and placed with the kitty
 graphics protocol; audio goes to the default output device; `q` quits and
-restores the screen. A file with only an audio stream plays with a retro
-visualisation instead of a video rectangle.
+restores the screen. A directory becomes a queue: the playable files below it
+play in name order, and `<` and `>` move to the previous or next one. A file
+with only an audio stream plays with a retro visualisation instead of a video
+rectangle.
 
 ## Status
 
@@ -55,11 +58,17 @@ just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
 
 During playback, `q` or Escape quits, Space pauses, `m` mutes, `v` cycles the
-audio visualisation, the left and right arrows seek by five seconds, and `?`
-shows the key help. `--start`,
-`--loop`, `--fps`, `--mute`, `--stats`, `--scale`,
-`--compress auto|off|fast|best`, `--encode auto|rgb|png`, `--max-pixels`,
-`--viz spectrum|scope|starfield|cover` and
+audio visualisation, the left and right arrows seek by five seconds, and `<`
+and `>` move to the previous or next file in the queue. A directory argument
+is walked for the containers a player expects, to the bottom unless `--depth N`
+stops after N levels (`--depth 0` plays only the named directory), and
+`--shuffle` randomises the order (drawn again on each `--loop` cycle). The
+status row names the position as
+`2/5 song.mp3`. A finished item advances to the next one, and the last item
+ends the run unless `--loop` cycles the queue. `?` shows the key help.
+`--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
+`--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
+`--max-pixels`, `--viz spectrum|scope|starfield|cover` and
 `--protocol auto|kitty|halfblock` are `tmplay --help` options. `--compress auto`
 deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
 (default one megapixel) caps the decoded picture and lets the terminal upscale

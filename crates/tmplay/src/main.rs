@@ -1,9 +1,12 @@
 //! The `tmplay` binary.
 //!
 //! `tmplay file.mp4` plays a file: video through the kitty protocol, audio
-//! through the default output device. `--demo` renders the test pattern and
-//! `--probe` prints the terminal's answers; all three share the same session,
-//! capability query and renderer.
+//! through the default output device. A directory becomes a queue of its
+//! playable files, and `<` and `>` move between them. `--demo` renders the test
+//! pattern and `--probe` prints the terminal's answers; all three share the
+//! same session, capability query and renderer.
+
+mod playlist;
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -41,7 +44,8 @@ use terminal::session::{Options as SessionOptions, RawMode, Session, install_pan
     group = clap::ArgGroup::new("mode").required(true).args(["demo", "probe", "file"])
 )]
 struct Cli {
-    /// The media file to play.
+    /// The media file to play, or a directory to queue. One file, or every
+    /// playable file below a directory.
     #[arg(value_name = "FILE", conflicts_with_all = ["demo", "probe"])]
     file: Option<PathBuf>,
 
@@ -73,9 +77,18 @@ struct Cli {
     )]
     start: Option<Duration>,
 
-    /// Restart at the beginning when the file ends.
+    /// Restart the queue when its last item ends.
     #[arg(long = "loop", conflicts_with_all = ["demo", "probe"])]
     r#loop: bool,
+
+    /// Walk this many levels below a named directory; 0 plays only its own
+    /// files. Without it the walk goes to the bottom.
+    #[arg(long, value_name = "LEVELS", conflicts_with_all = ["demo", "probe"])]
+    depth: Option<usize>,
+
+    /// Shuffle a directory's queue; a looped queue is drawn again each cycle.
+    #[arg(long, conflicts_with_all = ["demo", "probe"])]
+    shuffle: bool,
 
     /// Stop the demo after this many frames.
     #[arg(
@@ -539,20 +552,31 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let fallback = terminal_size()?;
     let tmux = in_tmux();
 
-    // Opening the file and building the decoders happens before raw mode, so
-    // a missing file (5) or a missing codec (4) is reported on a clean screen.
-    let mut media = Media::open(path)?;
-    let info = media.info().clone();
-    if info.video.is_none() && cli.viz == VizArg::Cover && !media.has_cover() {
-        eprintln!("tmplay: this file has no embedded cover; using the spectrum visualisation");
+    let mut queue = playlist::queue(
+        path,
+        playlist::Options {
+            depth: cli.depth,
+            shuffle: cli.shuffle,
+        },
+    )?;
+    let total = queue.len();
+
+    // Opening the first item and building its decoders happens before raw
+    // mode, so a missing file (5) or a missing codec (4) is reported on a
+    // clean screen. Later items open as their turn arrives: the queue only
+    // exists once the first one plays.
+    let mut item = Item::open(&queue[0])?;
+    let mut warnings = Vec::new();
+    note_missing_cover(cli, &item, &mut warnings);
+
+    // The device is opened before the alternate screen so a missing one is one
+    // line on the normal screen, never a mid-playback surprise (ADR 004). A
+    // video-only queue never touches the device at all.
+    let mut device = Device::new();
+    device.prepare(item.info.audio.is_some(), cli.mute, &mut warnings);
+    for warning in warnings.drain(..) {
+        eprintln!("tmplay: {warning}");
     }
-    // A file with no video has no source aspect to preserve: the visualisation
-    // fills the whole video area, and a resize recomputes that area.
-    let video = info.video.is_some();
-    let source = match &info.video {
-        Some(video) => frame::Size::new(video.width, video.height),
-        None => frame::Size::new(16, 9),
-    };
 
     let raw = RawMode::enable()?;
     let reader = InputReader::spawn()?;
@@ -578,99 +602,259 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         .cell_size
         .or_else(|| probed.capabilities.cell_metrics())
         .unwrap_or(CellMetrics::FALLBACK);
-    let options = LayoutOptions::new(!cli.no_status, if video { cli.scale.into() } else { Scale::Stretch })
-        .with_max_pixels(cli.max_pixels);
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
-    let layout = compute_layout(kind, terminal, cell, source, options)
-        .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
-
-    // The device is opened before the alternate screen so a missing one is one
-    // line on the normal screen, never a mid-playback surprise (ADR 004). A
-    // video-only file never touches the device at all.
-    let audio = if info.audio.is_some() {
-        match Output::open() {
-            Ok(output) => Some(output),
-            Err(error) => {
-                eprintln!("tmplay: {error}; continuing without sound");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if cli.mute
-        && let Some(output) = &audio
-    {
-        output.set_muted(true);
-    }
-    // An audio-only file keeps decoding even with no device: the analyser is
-    // what draws the screen, and a silent visualisation is still a playback.
-    let with_audio = info.audio.is_some() && (audio.is_some() || !video);
-    media.start(layout.image_pixels, with_audio)?;
-
-    let label = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| path.to_string_lossy());
-    let presentation = Presentation {
-        info,
-        label: sanitise(&label),
+    let mut presentation = prepare(
+        cli,
         kind,
+        &item.info,
+        item_label(&queue[0], 0, total),
         cell,
-        source,
-        options,
-        layout,
+        terminal,
         encoding,
-    };
+    )?;
 
-    let (warning, stats) = {
+    let mut index = 0;
+    let mut first_item = true;
+    let mut frames = 0u64;
+    let mut drops = 0u64;
+
+    let stats = {
         let _session = Session::enter(SessionOptions {
             alternate_screen: !cli.no_alt_screen,
         })?;
         install_panic_hook();
 
-        let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), encoding, tmux)?;
-        let mut player = Player::new(
-            cli,
-            &mut media,
-            audio,
-            presentation,
-            &reader,
-            &mut parser,
-            &mut *renderer,
-        );
-        let played = player.run();
-        let (frames, drops) = (player.frames(), player.drops());
-        let cleared = renderer.clear();
-        match played {
-            Ok(reported) => {
-                cleared?;
-                // Read the renderer after the final clear so the delete is
-                // counted; the input is taken above to end its borrow. Frames
-                // handed to the writer but coalesced are reported as drops.
-                let stats = cli.stats.then(|| {
-                    let render = renderer.stats();
-                    let coalesced = frames.saturating_sub(render.frames);
-                    Stats::with_render(render.frames, drops.saturating_add(coalesced), render).line()
-                });
-                (reported, stats)
+        let mut renderer = open_surface(
+            kind,
+            cli.compress.compression(presentation.layout.image_pixels),
+            encoding,
+            tmux,
+        )?;
+
+        loop {
+            let audio = device.take(item.info.audio.is_some(), cli.mute, &mut warnings);
+            // An audio-only file keeps decoding even with no device: the
+            // analyser is what draws the screen, and a silent visualisation is
+            // still a playback.
+            let with_audio = item.info.audio.is_some() && (audio.is_some() || item.info.video.is_none());
+            item.media.start(presentation.layout.image_pixels, with_audio)?;
+
+            // `--start` names the first position to play; the next item in a
+            // queue, and a later pass of a looped queue, starts at the item's
+            // own beginning.
+            let start = first_item.then_some(cli.start).flatten();
+            first_item = false;
+            let mut player = Player::new(
+                cli,
+                &mut item.media,
+                audio,
+                presentation,
+                &reader,
+                &mut parser,
+                &mut *renderer,
+            );
+            player.seek_to = start.filter(|start| !start.is_zero());
+            // A queue of one loops by seeking, which keeps the visualisation
+            // mode and the decoded stream; a longer queue ends each item so the
+            // next one can open.
+            player.restart_at_end = cli.r#loop && total == 1;
+            let played = player.run();
+            let departure = player.departure();
+            frames = frames.saturating_add(player.frames());
+            drops = drops.saturating_add(player.drops());
+            device.restore(player.into_audio());
+            let cleared = renderer.clear();
+
+            match played {
+                Ok(warning) => {
+                    cleared?;
+                    if let Some(warning) = warning {
+                        warnings.push(warning);
+                    }
+                }
+                Err(failure) => {
+                    // The session guard restores the screen on the way out; a
+                    // failed clear must not hide the playback failure.
+                    let _ = cleared;
+                    return Err(failure);
+                }
             }
-            Err(failure) => {
-                // The session guard restores the screen on the way out; a
-                // failed clear must not hide the playback failure.
-                let _ = cleared;
-                return Err(failure);
+
+            let reshuffle = starts_new_cycle(departure, index, total, cli.r#loop);
+            let Some(next) = advance(departure, index, total, cli.r#loop) else {
+                break;
+            };
+            index = next;
+            if reshuffle && cli.shuffle {
+                playlist::shuffle(&mut queue);
             }
+
+            item = Item::open(&queue[index])?;
+            note_missing_cover(cli, &item, &mut warnings);
+            presentation = prepare(
+                cli,
+                kind,
+                &item.info,
+                item_label(&queue[index], index, total),
+                cell,
+                terminal,
+                encoding,
+            )?;
+            renderer.set_compression(cli.compress.compression(presentation.layout.image_pixels));
+            renderer.set_encoding(encoding);
         }
+
+        // Read the renderer after the final clear so the delete is counted;
+        // the input is taken above to end its borrow. Frames handed to the
+        // writer but coalesced are reported as drops.
+        cli.stats.then(|| {
+            let render = renderer.stats();
+            let coalesced = frames.saturating_sub(render.frames);
+            Stats::with_render(render.frames, drops.saturating_add(coalesced), render).line()
+        })
     };
 
-    if let Some(warning) = warning {
+    for warning in warnings {
         eprintln!("tmplay: {warning}");
     }
     if let Some(stats) = stats {
         eprintln!("{stats}");
     }
     Ok(())
+}
+
+/// The next item, or `None` when the run is over.
+fn advance(departure: Departure, index: usize, total: usize, looping: bool) -> Option<usize> {
+    match departure {
+        Departure::Quit => None,
+        // An explicit key wraps; reaching the end of a queue wraps only when
+        // the queue itself was asked to loop.
+        Departure::Previous => Some((index + total - 1) % total),
+        Departure::Next => Some((index + 1) % total),
+        Departure::End if index + 1 >= total => looping.then_some(0),
+        Departure::End => Some(index + 1),
+    }
+}
+
+/// Whether this departure begins another pass over the queue. Only an
+/// automatic end-of-queue wrap counts; an explicit `>` is navigation, not a
+/// new cycle, so a shuffled queue keeps the order that key was pressed in.
+fn starts_new_cycle(departure: Departure, index: usize, total: usize, looping: bool) -> bool {
+    departure == Departure::End && looping && total > 1 && index + 1 >= total
+}
+
+/// One file from the queue, opened and probed but not yet started.
+struct Item {
+    media: Media,
+    info: media::MediaInfo,
+}
+
+impl Item {
+    fn open(path: &Path) -> Result<Self, Failure> {
+        let media = Media::open(path)?;
+        let info = media.info().clone();
+        Ok(Self { media, info })
+    }
+}
+
+/// Builds the per-item layout; the aspect ratio is the item's own.
+fn prepare(
+    cli: &Cli,
+    kind: Kind,
+    info: &media::MediaInfo,
+    label: String,
+    cell: CellMetrics,
+    terminal: TerminalSize,
+    encoding: ImageEncoding,
+) -> Result<Presentation, Failure> {
+    let video = info.video.is_some();
+    let source = match &info.video {
+        Some(video) => frame::Size::new(video.width, video.height),
+        None => frame::Size::new(16, 9),
+    };
+    let options = LayoutOptions::new(!cli.no_status, if video { cli.scale.into() } else { Scale::Stretch })
+        .with_max_pixels(cli.max_pixels);
+    let layout = compute_layout(kind, terminal, cell, source, options)
+        .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
+    Ok(Presentation {
+        info: info.clone(),
+        label,
+        kind,
+        cell,
+        source,
+        options,
+        layout,
+        encoding,
+    })
+}
+
+/// The queue position and the file name for the status row.
+fn item_label(path: &Path, index: usize, total: usize) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy());
+    let name = sanitise(&name);
+    if total > 1 {
+        format!("{}/{} {name}", index + 1, total)
+    } else {
+        name
+    }
+}
+
+fn note_missing_cover(cli: &Cli, item: &Item, warnings: &mut Vec<String>) {
+    if item.info.video.is_none() && cli.viz == VizArg::Cover && !item.media.has_cover() {
+        warnings.push("this file has no embedded cover; using the spectrum visualisation".to_owned());
+    }
+}
+
+/// The output device, opened once and reused by every queued item.
+struct Device {
+    output: Option<Output>,
+    /// A device that failed to open is not retried for the next item.
+    failed: bool,
+}
+
+impl Device {
+    const fn new() -> Self {
+        Self {
+            output: None,
+            failed: false,
+        }
+    }
+
+    /// Opens the device before the screen changes, so a missing one is one
+    /// line on the normal screen (ADR 004).
+    fn prepare(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) {
+        if !needs || self.output.is_some() || self.failed {
+            return;
+        }
+        match Output::open() {
+            Ok(output) => {
+                output.set_muted(mute);
+                self.output = Some(output);
+            }
+            Err(error) => {
+                self.failed = true;
+                warnings.push(format!("{error}; continuing without sound"));
+            }
+        }
+    }
+
+    /// The device for one item; a file with no audio leaves it for the next.
+    fn take(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) -> Option<Output> {
+        self.prepare(needs, mute, warnings);
+        needs.then(|| self.output.take()).flatten()
+    }
+
+    /// Returns the device after an item, dropping audio that belongs to the
+    /// file that queued it.
+    fn restore(&mut self, output: Option<Output>) {
+        if let Some(output) = output {
+            output.discard();
+            self.output = Some(output);
+        }
+    }
 }
 
 /// The renderer a playback uses.
@@ -759,6 +943,7 @@ const HELP: &[&str] = &[
     "space       pause",
     "m           mute",
     "left/right  seek 5 s",
+    "< / >       previous / next",
     "v           next visual",
     "?           close help",
 ];
@@ -994,6 +1179,12 @@ struct Player<'a> {
     renderer: &'a mut dyn Surface,
     paused: bool,
     muted: bool,
+    /// Why the playback loop ended; the queue reads it to pick the next item.
+    departure: Departure,
+    /// Restart this item at its end instead of advancing. Set for a looped
+    /// queue of one, where a seek is cheaper and keeps the chosen
+    /// visualisation mode.
+    restart_at_end: bool,
     help: bool,
     resume_after_help: bool,
     seek_to: Option<Duration>,
@@ -1036,9 +1227,11 @@ impl<'a> Player<'a> {
             renderer,
             paused: false,
             muted: cli.mute,
+            departure: Departure::End,
+            restart_at_end: false,
             help: false,
             resume_after_help: false,
-            seek_to: cli.start.filter(|start| !start.is_zero()),
+            seek_to: None,
             pending: None,
             last_shown: None,
             first_video: true,
@@ -1058,6 +1251,16 @@ impl<'a> Player<'a> {
     /// after a resize.
     fn drops(&self) -> u64 {
         self.drops
+    }
+
+    /// Why the loop ended; the queue reads it after [`Player::run`].
+    fn departure(&self) -> Departure {
+        self.departure
+    }
+
+    /// Returns the device to the queue so the next item reuses it.
+    fn into_audio(self) -> Option<Output> {
+        self.audio.output
     }
 
     fn run(&mut self) -> Result<Option<String>, Failure> {
@@ -1113,7 +1316,7 @@ impl<'a> Player<'a> {
 
             if self.pending.is_none() {
                 if self.media.finished() {
-                    if self.cli.r#loop {
+                    if self.restart_at_end {
                         self.seek_to = Some(Duration::ZERO);
                     } else {
                         break;
@@ -1216,7 +1419,7 @@ impl<'a> Player<'a> {
                     .duration
                     .is_none_or(|duration| self.master.now() >= duration);
             if self.frames > 0 && at_end && self.media.finished() && self.audio.drained() {
-                if self.cli.r#loop {
+                if self.restart_at_end {
                     self.seek_to = Some(Duration::ZERO);
                     next = Instant::now();
                     continue;
@@ -1422,7 +1625,10 @@ impl<'a> Player<'a> {
     fn perform(&mut self, action: Action) -> Result<bool, Failure> {
         if self.help {
             match action {
-                Action::Quit => return Ok(true),
+                Action::Quit => {
+                    self.departure = Departure::Quit;
+                    return Ok(true);
+                }
                 Action::Help => self.close_help()?,
                 Action::ToggleMute => {
                     self.toggle_mute();
@@ -1435,7 +1641,18 @@ impl<'a> Player<'a> {
         }
 
         match action {
-            Action::Quit => return Ok(true),
+            Action::Quit => {
+                self.departure = Departure::Quit;
+                return Ok(true);
+            }
+            Action::Next => {
+                self.departure = Departure::Next;
+                return Ok(true);
+            }
+            Action::Previous => {
+                self.departure = Departure::Previous;
+                return Ok(true);
+            }
             Action::TogglePause => {
                 self.toggle_pause();
                 self.write_status()?;
@@ -1467,6 +1684,16 @@ impl<'a> Player<'a> {
     }
 }
 
+/// Why one item's playback loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    /// The item finished (or the file ended with `--loop` off).
+    End,
+    Quit,
+    Next,
+    Previous,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     None,
@@ -1476,6 +1703,8 @@ enum Action {
     Help,
     NextVisual,
     Seek(i64),
+    Next,
+    Previous,
 }
 
 fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
@@ -1490,6 +1719,8 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
             Key::Char('?') => result = Action::Help,
             Key::Left => result = Action::Seek(-SEEK_STEP),
             Key::Right => result = Action::Seek(SEEK_STEP),
+            Key::Char('<') => result = Action::Previous,
+            Key::Char('>') => result = Action::Next,
             _ => {}
         }
     }
@@ -1757,6 +1988,61 @@ mod tests {
         assert_eq!(action(&mut parser, b"?"), Action::Help);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
+    }
+
+    #[test]
+    fn the_queue_keys_are_recognised() {
+        let mut parser = InputParser::new();
+        assert_eq!(action(&mut parser, b"<"), Action::Previous);
+        assert_eq!(action(&mut parser, b">"), Action::Next);
+    }
+
+    #[test]
+    fn a_queue_advances_and_wraps_for_an_explicit_key() {
+        assert_eq!(advance(Departure::End, 0, 3, false), Some(1));
+        assert_eq!(advance(Departure::End, 2, 3, false), None);
+        assert_eq!(advance(Departure::End, 2, 3, true), Some(0));
+        assert_eq!(advance(Departure::Next, 2, 3, false), Some(0));
+        assert_eq!(advance(Departure::Previous, 0, 3, false), Some(2));
+        assert_eq!(advance(Departure::Quit, 1, 3, true), None);
+        // One item: the end finishes unless the queue loops.
+        assert_eq!(advance(Departure::End, 0, 1, false), None);
+        assert_eq!(advance(Departure::End, 0, 1, true), Some(0));
+        assert_eq!(advance(Departure::Next, 0, 1, false), Some(0));
+    }
+
+    #[test]
+    fn only_an_automatic_wrap_starts_a_new_cycle() {
+        assert!(starts_new_cycle(Departure::End, 2, 3, true));
+        assert!(!starts_new_cycle(Departure::End, 2, 3, false));
+        assert!(!starts_new_cycle(Departure::End, 1, 3, true));
+        assert!(!starts_new_cycle(Departure::Next, 2, 3, true));
+        assert!(!starts_new_cycle(Departure::Previous, 0, 3, true));
+        assert!(!starts_new_cycle(Departure::Quit, 2, 3, true));
+        // A queue of one loops by seeking, so it never reaches this wrap.
+        assert!(!starts_new_cycle(Departure::End, 0, 1, true));
+    }
+
+    #[test]
+    fn the_queue_walk_options_parse() {
+        let cli = Cli::try_parse_from(["tmplay", "album", "--depth", "0", "--shuffle"]).expect("a queue cli");
+        assert_eq!(cli.depth, Some(0));
+        assert!(cli.shuffle);
+
+        let default = Cli::try_parse_from(["tmplay", "album"]).expect("a queue cli");
+        assert_eq!(default.depth, None);
+        assert!(!default.shuffle);
+
+        // The queue options belong to a file, not to the demo or the probe.
+        assert!(Cli::try_parse_from(["tmplay", "--demo", "--depth", "1"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--probe", "--shuffle"]).is_err());
+    }
+
+    #[test]
+    fn a_queued_label_names_its_position() {
+        let path = Path::new("album/song.mp3");
+        assert_eq!(item_label(path, 1, 3), "2/3 song.mp3");
+        assert_eq!(item_label(path, 0, 1), "song.mp3");
     }
 
     #[test]

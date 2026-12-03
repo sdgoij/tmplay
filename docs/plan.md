@@ -57,9 +57,10 @@ every terminal.
 
 v1 decodes local files through linked FFmpeg, plays one file at a time, and
 supports video plus stereo audio. A file with no video stream plays audio-only
-with a retro visualisation. It does not implement playlists, subtitles,
-network streams, HDR tone mapping, or hardware decoding. Those are listed as
-future work, not hidden options.
+with a retro visualisation. A directory becomes a queue of the playable files
+below it, advanced with `<` and `>`. It does not implement curated playlists,
+subtitles, network streams, HDR tone mapping, or hardware decoding. Those are
+listed as future work, not hidden options.
 
 ## Terminal support and detection
 
@@ -713,6 +714,30 @@ containers decode to one second of stereo at 48 kHz with their own codec named;
 the PTY case shows `viz:spectrum`, switches to `viz:scope`, and restores the
 screen. The starfield and the spectrum are pure functions of the analysis and
 the frame index, so their cases need no device and no sleep.
+
+### M8 — directory queues (done)
+
+- `crates/tmplay`: a directory argument is walked for files whose extension
+names a container, in path order; hidden entries and symlinks are skipped, and a
+directory with no media is exit 2. `--depth N` stops the walk after N levels
+(`--depth 0` is the named directory only) and `--shuffle` randomises the order
+(again at the start of every `--loop` cycle). A file argument stays a queue of
+one.
+- The session is entered once. Each queue item is opened, laid out at its own
+aspect ratio, started and played with the existing `Player`; the renderer is
+cleared and its compression recomputed between items. A finished item advances;
+`<` and `>` wrap; `q` ends the run. `--start` applies to the first item only
+and `--loop` cycles the queue.
+- One output device is opened on first need (before the alternate screen when
+the first item has audio) and discarded between items, so a queue of songs does
+not reopen the device for each one.
+- The status row gains the queue position (`2/5 song.mp3`) when there is more
+than one item.
+
+Exit: the PTY case starts on a directory of two files, shows `1/2`, moves to
+`2/2` with `>`, returns with `<`, and restores the screen; the unit cases pin
+the extension filter, the walk depth, the recursive order, the hidden-entry
+skip, the seeded shuffle and the wrapping rule.
 
 ## Repository layout (target)
 
