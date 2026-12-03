@@ -420,6 +420,9 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
+          # The commits since the previous release are the changelog, so the
+          # release page is not empty.
+          generate_release_notes: true
           # A pre-release tag publishes as a pre-release, the same reading of
           # the tag `cargo xtask release` uses to accept it.
           prerelease: ${{ contains(github.ref_name, '-') }}

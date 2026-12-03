@@ -1,12 +1,11 @@
 # tmplay implementation plan
 
-Status: M0–M5 and M7 complete. M6's implementation is in; the physical
-measurement and the tagged release remain. `crates/frame`, `crates/kitty`,
-`crates/terminal`, `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay`
-and the dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4`
-plays video and audio with the audio device as the master clock, in a kitty
-terminal or with the truecolor half-block fallback, and `tmplay song.flac`
-plays an audio-only file as a retro visualisation.
+Status: M0–M8 complete. `crates/frame`, `crates/kitty`, `crates/terminal`,
+`crates/media`, `crates/audio`, `crates/player`, `crates/tmplay` and the
+dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
+video and audio with the audio device as the master clock, in a kitty terminal
+or with the truecolor half-block fallback, and `tmplay song.flac` plays an
+audio-only file as a retro visualisation.
 
 ## Goal
 
@@ -666,7 +665,7 @@ that never answered the kitty query, for files and the demo; an escape sequence
 in a file name reaches the terminal as `?` (PTY case). The status row names the
 renderer and adds ` muted` when muted.
 
-### M6 — performance, tmux and release
+### M6 — performance, tmux and release (done)
 
 - tmux passthrough, `--probe` completeness, `--stats`, benchmarks.
 - Packaging: a release binary per platform, FFmpeg linkage and LGPL notices,
@@ -680,20 +679,20 @@ passthrough is tested; a tagged release produces archives whose `tmplay
 --version` names the tag (a pre-release tag such as `v0.1.0-preview.1` packages
 the workspace version it is a pre-release of).
 
-M6 is in progress. Tmux passthrough, `--stats`, the encoder benchmark, the
-pipeline measurement, the probe's codec/audio/area lines and the release script
-are in. Both harnesses meet the budgets on the development host, and with the
-process limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite
-is host-gated: the PTY files are Unix-only and the device test is behind a
+M6 is done. Tmux passthrough, `--stats`, the encoder benchmark, the pipeline
+measurement, the probe's codec/audio/area lines and the release script are in.
+Both harnesses meet the budgets on the development host, and with the process
+limited to four CPUs (recorded in [`perf.md`](perf.md)). The long suite is
+host-gated: the PTY files are Unix-only and the device test is behind a
 feature, so `--include-ignored` runs everywhere. Every archive is a single
 executable with FFmpeg linked statically: no DLLs, no libav packages, no
 Homebrew FFmpeg. On macOS the Apple system frameworks are still loaded
 dynamically, since macOS has no static libSystem, and both macOS archives are
 built on the Intel runner (the arm64 one by cross-compiling), while the Linux
-aarch64 archive is built natively on the arm runner. The static prefix
-is built once per pin and target, published as a prerelease, and fetched by the
-archive jobs, so CI rebuilds FFmpeg only when the pin moves. The run on the
-physical reference laptop and a tagged CI release remain.
+aarch64 archive is built natively on the arm runner. The static prefix is
+built once per pin and target, published as a prerelease, and fetched by the
+archive jobs, so CI rebuilds FFmpeg only when the pin moves. The gate and the
+full suite pass on every CI target, and `v0.1.0` packages the five archives.
 
 ### M7 — audio-only playback and visualisations (done)
 

@@ -20,8 +20,8 @@ rectangle.
 
 ## Status
 
-Pre-alpha. This tree is the scaffold and the crates that the playback layers
-depend on:
+`0.1.0` is the first full release. Every crate the playback layers depend on is
+implemented:
 
 | Crate | State | What it owns |
 |---|---|---|
