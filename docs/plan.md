@@ -58,7 +58,8 @@ every terminal.
 v1 decodes local files through linked FFmpeg, plays one file at a time, and
 supports video plus stereo audio. A file with no video stream plays audio-only
 with a retro visualisation. A directory becomes a queue of the playable files
-below it, advanced with `<` and `>`. It does not implement curated playlists,
+below it, advanced with `<` and `>`; a named M3U/M3U8, PLS, XSPF or WPL
+playlist expands into its entries. It does not implement a playlist editor,
 subtitles, network streams, HDR tone mapping, or hardware decoding. Those are
 listed as future work, not hidden options.
 
@@ -723,6 +724,14 @@ directory with no media is exit 2. `--depth N` stops the walk after N levels
 (`--depth 0` is the named directory only) and `--shuffle` randomises the order
 (again at the start of every `--loop` cycle). A file argument stays a queue of
 one.
+- Named playlists expand in place during a walk and when given directly. The
+readers are tolerant, not validating: M3U/M3U8 take non-tag lines, PLS takes
+`FileN` in index order, XSPF takes `<location>` text, and WPL takes `<media
+src>`; XML entities are decoded. A relative entry resolves against the
+playlist's own directory, `file://` URIs are percent-decoded, a network scheme
+is a warning, a missing or non-file entry is a warning, and a reference cycle
+stops with a warning. An HLS `.m3u8` (`#EXT-X-` tags) is passed to FFmpeg as
+one stream rather than expanded into its segments.
 - The session is entered once. Each queue item is opened, laid out at its own
 aspect ratio, started and played with the existing `Player`; the renderer is
 cleared and its compression recomputed between items. A finished item advances;
@@ -737,7 +746,8 @@ than one item.
 Exit: the PTY case starts on a directory of two files, shows `1/2`, moves to
 `2/2` with `>`, returns with `<`, and restores the screen; the unit cases pin
 the extension filter, the walk depth, the recursive order, the hidden-entry
-skip, the seeded shuffle and the wrapping rule.
+skip, the seeded shuffle, the wrapping rule, each playlist format, the HLS
+distinction, relative/file-URI resolution and the cycle and skip warnings.
 
 ## Repository layout (target)
 

@@ -6,13 +6,15 @@ A terminal media player for the kitty graphics protocol.
 tmplay my-amazing-video.mp4
 tmplay my-favourite-song.mp3
 tmplay ~/Videos
+tmplay ~/Music/roadtrip.m3u
 ```
 
 The file plays in the terminal you are already in: video is scaled to the
 terminal's cell grid, encoded as RGBA/RGB frames and placed with the kitty
 graphics protocol; audio goes to the default output device; `q` quits and
 restores the screen. A directory becomes a queue: the playable files below it
-play in name order, and `<` and `>` move to the previous or next one. A file
+play in name order, and `<` and `>` move to the previous or next one. A named
+M3U/M3U8, PLS, XSPF or WPL playlist expands into its entries instead. A file
 with only an audio stream plays with a retro visualisation instead of a video
 rectangle.
 
@@ -29,7 +31,7 @@ depend on:
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
 | `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute, the FFT band and wave analysis the visualisations draw |
 | `crates/player` | implemented | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, retro audio visualisations |
-| `crates/tmplay` | implemented | The binary: video and audio-only playback, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
+| `crates/tmplay` | implemented | The binary: video and audio-only playback, directory queues, playlist files, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
 `tmplay file.mp4` plays video and audio. When the file has an audio stream the
@@ -65,7 +67,11 @@ stops after N levels (`--depth 0` plays only the named directory), and
 `--shuffle` randomises the order (drawn again on each `--loop` cycle). The
 status row names the position as
 `2/5 song.mp3`. A finished item advances to the next one, and the last item
-ends the run unless `--loop` cycles the queue. `?` shows the key help.
+ends the run unless `--loop` cycles the queue. A named playlist expands in its
+own order: M3U/M3U8, PLS, XSPF and WPL entries resolve against the playlist's
+directory, `file://` URIs are decoded, and a network URL is reported and
+skipped. An HLS `.m3u8` (one carrying `#EXT-X-` tags) is handed to the decoder
+as one stream instead of being expanded. `?` shows the key help.
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
 `--max-pixels`, `--viz spectrum|scope|starfield|cover` and

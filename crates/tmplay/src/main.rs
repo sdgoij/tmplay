@@ -2,7 +2,8 @@
 //!
 //! `tmplay file.mp4` plays a file: video through the kitty protocol, audio
 //! through the default output device. A directory becomes a queue of its
-//! playable files, and `<` and `>` move between them. `--demo` renders the test
+//! playable files, a playlist file expands into its entries, and `<` and `>`
+//! move between them. `--demo` renders the test
 //! pattern and `--probe` prints the terminal's answers; all three share the
 //! same session, capability query and renderer.
 
@@ -44,8 +45,7 @@ use terminal::session::{Options as SessionOptions, RawMode, Session, install_pan
     group = clap::ArgGroup::new("mode").required(true).args(["demo", "probe", "file"])
 )]
 struct Cli {
-    /// The media file to play, or a directory to queue. One file, or every
-    /// playable file below a directory.
+    /// The media file, playlist, or directory to play.
     #[arg(value_name = "FILE", conflicts_with_all = ["demo", "probe"])]
     file: Option<PathBuf>,
 
@@ -552,7 +552,10 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let fallback = terminal_size()?;
     let tmux = in_tmux();
 
-    let mut queue = playlist::queue(
+    let playlist::Queue {
+        files: mut queue,
+        mut warnings,
+    } = playlist::queue(
         path,
         playlist::Options {
             depth: cli.depth,
@@ -566,7 +569,6 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     // clean screen. Later items open as their turn arrives: the queue only
     // exists once the first one plays.
     let mut item = Item::open(&queue[0])?;
-    let mut warnings = Vec::new();
     note_missing_cover(cli, &item, &mut warnings);
 
     // The device is opened before the alternate screen so a missing one is one

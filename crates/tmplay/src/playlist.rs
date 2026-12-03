@@ -1,13 +1,20 @@
 //! The files a command line names, in the order they play.
 //!
 //! A file is a queue of one. A directory is walked for files whose extension
-//! names a container, in path order, optionally shuffled. The extension list is
-//! the filter, not a promise: a file that the linked FFmpeg cannot open still
-//! ends the run with the media crate's error.
+//! names a container, in path order, optionally shuffled. A named playlist
+//! (M3U/M3U8, PLS, XSPF or WPL) expands into its entries, and a playlist met
+//! during a walk expands in place. The extension list is the filter, not a
+//! promise: a file that the linked FFmpeg cannot open still ends the run with
+//! the media crate's error.
 
+mod format;
+
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+
+use player::status::sanitise;
 
 use crate::Failure;
 
@@ -33,56 +40,175 @@ pub struct Options {
     pub shuffle: bool,
 }
 
-/// Expands one command-line path into the order it plays.
-///
-/// A directory with no media is a usage error: playing nothing is more likely
-/// a mistyped path than an intent.
-pub fn queue(path: &Path, options: Options) -> Result<Vec<PathBuf>, Failure> {
-    if !path.is_dir() {
-        return Ok(vec![path.to_path_buf()]);
-    }
-
-    let mut files = Vec::new();
-    walk(path, options.depth, &mut files)?;
-    files.sort();
-    if options.shuffle {
-        shuffle(&mut files);
-    }
-
-    if files.is_empty() {
-        return Err(Failure::new(2, format!("no playable media in {}", path.display())));
-    }
-    Ok(files)
+/// The playable files a command line names, and what was skipped on the way.
+#[derive(Debug, Default)]
+pub struct Queue {
+    pub files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
 }
 
-/// Walks `directory`, descending at most `depth` more levels.
-fn walk(directory: &Path, depth: Option<usize>, files: &mut Vec<PathBuf>) -> Result<(), Failure> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        // A symlink could point back up the tree; the queue does not follow
-        // them.
-        if file_type.is_symlink() {
-            continue;
-        }
-        // Dotfiles and dot-directories (a repository, a trash folder) are not
-        // part of a listing the user asked to play.
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
+/// Expands one command-line path into the order it plays.
+///
+/// A path that yields no media is a usage error: playing nothing is more
+/// likely a mistyped path than an intent.
+pub fn queue(path: &Path, options: Options) -> Result<Queue, Failure> {
+    let mut expander = Expander::default();
+    if path.is_dir() {
+        expander.walk(path, options.depth)?;
+    } else if format::Kind::from_path(path).is_some() {
+        expander.playlist(path, true)?;
+    } else {
+        expander.files.push(path.to_path_buf());
+    }
 
-        let path = entry.path();
-        if file_type.is_dir() {
-            match depth {
-                Some(0) => {}
-                Some(depth) => walk(&path, Some(depth - 1), files)?,
-                None => walk(&path, None, files)?,
+    if expander.files.is_empty() {
+        let mut message = format!("no playable media in {}", path.display());
+        if let Some(warning) = expander.warnings.first() {
+            message.push_str(": ");
+            message.push_str(warning);
+        }
+        return Err(Failure::new(2, sanitise(&message)));
+    }
+    if options.shuffle {
+        shuffle(&mut expander.files);
+    }
+    Ok(Queue {
+        files: expander.files,
+        warnings: expander.warnings,
+    })
+}
+
+/// Builds the queue from one root, carrying the warnings it collected.
+#[derive(Default)]
+struct Expander {
+    files: Vec<PathBuf>,
+    warnings: Vec<String>,
+    /// The playlists being expanded. A reference cycle stops here instead of
+    /// recursing forever; a playlist named twice in sequence is still played
+    /// twice.
+    visiting: HashSet<PathBuf>,
+}
+
+impl Expander {
+    fn warn(&mut self, message: String) {
+        // A playlist supplies these strings; control characters must not reach
+        // the terminal as escape data, even on stderr.
+        self.warnings.push(sanitise(&message));
+    }
+
+    /// Walks `directory`, descending at most `depth` more levels.
+    fn walk(&mut self, directory: &Path, depth: Option<usize>) -> Result<(), Failure> {
+        // A directory listing has no inherent order. Sorting each level keeps
+        // the queue stable while a playlist's own order survives intact.
+        let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            let file_type = entry.file_type()?;
+            // A symlink could point back up the tree; the queue does not
+            // follow them.
+            if file_type.is_symlink() {
+                continue;
             }
-        } else if file_type.is_file() && is_media(&path) {
-            files.push(path);
+            // Dotfiles and dot-directories (a repository, a trash folder) are
+            // not part of a listing the user asked to play.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+
+            let path = entry.path();
+            if file_type.is_dir() {
+                match depth {
+                    Some(0) => {}
+                    Some(depth) => self.walk(&path, Some(depth - 1))?,
+                    None => self.walk(&path, None)?,
+                }
+            } else if file_type.is_file() && (format::Kind::from_path(&path).is_some() || is_media(&path)) {
+                self.file(&path);
+            }
+        }
+        Ok(())
+    }
+
+    /// A file met by a walk or named inside another playlist.
+    fn file(&mut self, path: &Path) {
+        if format::Kind::from_path(path).is_some() {
+            match self.playlist(path, false) {
+                Ok(()) => {}
+                // A nested playlist never reports a hard failure; keep the arm
+                // exhaustive without discarding a possible message.
+                Err(failure) => self.warn(failure.to_string()),
+            }
+        } else {
+            self.files.push(path.to_path_buf());
         }
     }
-    Ok(())
+
+    /// Expands a playlist. A named playlist's read error ends the run; one met
+    /// during a walk or inside another playlist is a warning and is skipped.
+    fn playlist(&mut self, path: &Path, required: bool) -> Result<(), Failure> {
+        // `canonicalize` makes a self-reference match the path that is already
+        // being expanded; a missing or inaccessible path keeps its own form,
+        // and the read below reports it.
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !self.visiting.insert(key.clone()) {
+            self.warn(format!("{}: playlist cycle; skipped", path.display()));
+            return Ok(());
+        }
+        let result = self.expand(path, required);
+        self.visiting.remove(&key);
+        result
+    }
+
+    fn expand(&mut self, path: &Path, required: bool) -> Result<(), Failure> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if required => {
+                return Err(Failure::new(5, sanitise(&format!("{}: {error}", path.display()))));
+            }
+            Err(error) => {
+                self.warn(format!("{}: {error}", path.display()));
+                return Ok(());
+            }
+        };
+        let Some(kind) = format::Kind::from_path(path) else {
+            return Ok(());
+        };
+        let text = String::from_utf8_lossy(&bytes);
+
+        // An HLS manifest shares the `.m3u8` extension but is one stream, not
+        // a list of files to play one by one.
+        if format::is_stream_manifest(kind, &text) {
+            self.files.push(path.to_path_buf());
+            return Ok(());
+        }
+
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        for location in format::locations(kind, &text) {
+            let local = match format::resolve(&location) {
+                Ok(local) => local,
+                Err(reason) => {
+                    self.warn(format!("{}: {reason}", path.display()));
+                    continue;
+                }
+            };
+            let local = if local.is_absolute() {
+                local
+            } else {
+                directory.join(local)
+            };
+            if !local.is_file() {
+                self.warn(format!(
+                    "{}: {} is not a file; skipped",
+                    path.display(),
+                    local.display()
+                ));
+                continue;
+            }
+            self.file(&local);
+        }
+        Ok(())
+    }
 }
 
 fn is_media(path: &Path) -> bool {
@@ -145,11 +271,15 @@ mod tests {
         }
 
         fn file(&self, relative: &str) -> PathBuf {
+            self.write(relative, b"")
+        }
+
+        fn write(&self, relative: &str, contents: impl AsRef<[u8]>) -> PathBuf {
             let path = self.0.join(relative);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).expect("a scratch subdirectory");
             }
-            fs::write(&path, b"").expect("a scratch file");
+            fs::write(&path, contents).expect("a scratch file");
             path
         }
 
@@ -164,14 +294,16 @@ mod tests {
         }
     }
 
+    fn files(path: &Path, options: Options) -> Vec<PathBuf> {
+        queue(path, options).expect("a queue").files
+    }
+
     #[test]
     fn a_named_file_is_a_queue_of_one() {
         let scratch = Scratch::new();
         let path = scratch.file("clip.mp4");
 
-        let queue = queue(&path, Options::default()).expect("a file queue");
-
-        assert_eq!(queue, vec![path]);
+        assert_eq!(files(&path, Options::default()), vec![path]);
     }
 
     #[test]
@@ -182,10 +314,8 @@ mod tests {
         scratch.file("notes.txt");
         scratch.file("song.flac");
 
-        let queue = queue(scratch.path(), Options::default()).expect("a directory queue");
-
         assert_eq!(
-            queue,
+            files(scratch.path(), Options::default()),
             vec![
                 scratch.path().join("a.mkv"),
                 scratch.path().join("b.mp4"),
@@ -200,10 +330,8 @@ mod tests {
         scratch.file("top.mp4");
         scratch.file("album/deep/song.ogg");
 
-        let queue = queue(scratch.path(), Options::default()).expect("a recursive queue");
-
         assert_eq!(
-            queue,
+            files(scratch.path(), Options::default()),
             vec![
                 scratch.path().join("album/deep/song.ogg"),
                 scratch.path().join("top.mp4"),
@@ -218,9 +346,10 @@ mod tests {
         scratch.file(".git/tracked.mp4");
         scratch.file("shown.mp4");
 
-        let queue = queue(scratch.path(), Options::default()).expect("a directory queue");
-
-        assert_eq!(queue, vec![scratch.path().join("shown.mp4")]);
+        assert_eq!(
+            files(scratch.path(), Options::default()),
+            vec![scratch.path().join("shown.mp4")]
+        );
     }
 
     #[test]
@@ -229,10 +358,8 @@ mod tests {
         scratch.file("LOUD.MP4");
         scratch.file("mixed.FlAc");
 
-        let queue = queue(scratch.path(), Options::default()).expect("a directory queue");
-
         assert_eq!(
-            queue,
+            files(scratch.path(), Options::default()),
             vec![scratch.path().join("LOUD.MP4"), scratch.path().join("mixed.FlAc"),]
         );
     }
@@ -254,16 +381,16 @@ mod tests {
         scratch.file("top.mp4");
         scratch.file("album/song.ogg");
 
-        let queue = queue(
-            scratch.path(),
-            Options {
-                depth: Some(0),
-                shuffle: false,
-            },
-        )
-        .expect("a shallow queue");
-
-        assert_eq!(queue, vec![scratch.path().join("top.mp4")]);
+        assert_eq!(
+            files(
+                scratch.path(),
+                Options {
+                    depth: Some(0),
+                    shuffle: false,
+                },
+            ),
+            vec![scratch.path().join("top.mp4")]
+        );
     }
 
     #[test]
@@ -273,19 +400,139 @@ mod tests {
         scratch.file("album/song.ogg");
         scratch.file("album/deep/buried.mp3");
 
-        let queue = queue(
-            scratch.path(),
-            Options {
-                depth: Some(1),
-                shuffle: false,
-            },
-        )
-        .expect("a one-level queue");
-
         assert_eq!(
-            queue,
+            files(
+                scratch.path(),
+                Options {
+                    depth: Some(1),
+                    shuffle: false,
+                },
+            ),
             vec![scratch.path().join("album/song.ogg"), scratch.path().join("top.mp4")]
         );
+    }
+
+    #[test]
+    fn an_m3u_resolves_relative_entries_against_its_directory_in_play_order() {
+        let scratch = Scratch::new();
+        scratch.file("music/first.mp3");
+        scratch.file("music/second.mp3");
+        let list = scratch.write(
+            "music/list.m3u",
+            "#EXTM3U\n#EXTINF:1,First\nfirst.mp3\n\n#EXTINF:2,Second\nsecond.mp3\n",
+        );
+
+        assert_eq!(
+            files(&list, Options::default()),
+            vec![
+                scratch.path().join("music/first.mp3"),
+                scratch.path().join("music/second.mp3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_playlist_entry_that_is_itself_a_playlist_is_expanded() {
+        let scratch = Scratch::new();
+        scratch.file("one.mp3");
+        scratch.file("two.mp3");
+        scratch.write("inner.m3u", "two.mp3\n");
+        let outer = scratch.write("outer.m3u", "one.mp3\ninner.m3u\n");
+
+        assert_eq!(
+            files(&outer, Options::default()),
+            vec![scratch.path().join("one.mp3"), scratch.path().join("two.mp3")]
+        );
+    }
+
+    #[test]
+    fn a_playlist_cycle_is_broken_with_a_warning() {
+        let scratch = Scratch::new();
+        scratch.file("song.mp3");
+        scratch.write("a.m3u", "b.m3u\nsong.mp3\n");
+        let b = scratch.write("b.m3u", "a.m3u\n");
+
+        let queue = queue(&b, Options::default()).expect("the cycle still yields a queue");
+
+        assert_eq!(queue.files, vec![scratch.path().join("song.mp3")]);
+        assert!(
+            queue.warnings.iter().any(|warning| warning.contains("cycle")),
+            "{:?}",
+            queue.warnings
+        );
+    }
+
+    #[test]
+    fn a_network_entry_is_skipped_with_a_warning() {
+        let scratch = Scratch::new();
+        scratch.file("local.mp3");
+        let list = scratch.write(
+            "mixed.m3u",
+            "http://example.invalid/song.mp3\nlocal.mp3\nfile:///nowhere/missing.mp3\n",
+        );
+
+        let queue = queue(&list, Options::default()).expect("a queue");
+
+        assert_eq!(queue.files, vec![scratch.path().join("local.mp3")]);
+        assert!(
+            queue.warnings.iter().any(|warning| warning.contains("http")),
+            "{:?}",
+            queue.warnings
+        );
+    }
+
+    #[test]
+    fn a_directory_walk_expands_a_playlist_in_place() {
+        let scratch = Scratch::new();
+        scratch.file("a.mp3");
+        scratch.file("z.mp3");
+        scratch.write("m.m3u", "z.mp3\na.mp3\n");
+
+        assert_eq!(
+            files(scratch.path(), Options::default()),
+            vec![
+                scratch.path().join("a.mp3"),
+                // The playlist sorts as `m.m3u`, between `a.mp3` and `z.mp3`,
+                // and keeps its own order.
+                scratch.path().join("z.mp3"),
+                scratch.path().join("a.mp3"),
+                scratch.path().join("z.mp3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_named_playlist_with_no_local_entry_is_a_usage_error() {
+        let scratch = Scratch::new();
+        let list = scratch.write("remote.m3u", "https://example.invalid/song.mp3\n");
+
+        let failure = queue(&list, Options::default()).expect_err("an empty queue");
+
+        assert_eq!(failure.code, 2);
+        assert!(failure.message.contains("no playable media"), "{}", failure.message);
+        assert!(failure.message.contains("https"), "{}", failure.message);
+    }
+
+    #[test]
+    fn a_missing_named_playlist_is_an_open_error() {
+        let scratch = Scratch::new();
+        let list = scratch.path().join("gone.m3u");
+
+        let failure = queue(&list, Options::default()).expect_err("a missing playlist");
+
+        assert_eq!(failure.code, 5);
+        assert!(failure.message.contains("gone.m3u"), "{}", failure.message);
+    }
+
+    #[test]
+    fn a_control_character_in_a_playlist_entry_is_sanitised() {
+        let scratch = Scratch::new();
+        let list = scratch.write("evil.m3u", "bad\u{1b}[31m.mp3\n");
+
+        let failure = queue(&list, Options::default()).expect_err("no playable file");
+
+        assert!(failure.message.contains("bad?[31m.mp3"), "{}", failure.message);
+        assert!(!failure.message.contains('\u{1b}'), "{}", failure.message);
     }
 
     #[test]
