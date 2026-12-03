@@ -114,7 +114,8 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
 #[test]
 fn the_volume_keys_change_the_status_row() {
     // `--mute` keeps a real device quiet and gives the case a starting row
-    // without a volume; the first step unmutes, as an audible change should.
+    // with the mute marker. The gain starts at full, so Down is the step that
+    // can move it; Up's mapping and the step clamp are unit cases.
     let mut terminal = FakeTerminal::spawn(
         env!("CARGO_BIN_EXE_tmplay"),
         &[AV_FIXTURE, "--mute", "--loop"],
@@ -130,16 +131,16 @@ fn the_volume_keys_change_the_status_row() {
         terminal.captured_text()
     );
 
-    terminal.send(b"\x1b[A").expect("the volume-up key");
-    assert!(
-        terminal.pump_until(b"vol:95%", Duration::from_secs(10)),
-        "the volume-up key did not reach the status row: {}",
-        terminal.captured_text()
-    );
     terminal.send(b"\x1b[B").expect("the volume-down key");
     assert!(
-        terminal.pump_until(b"vol:90%", Duration::from_secs(10)),
+        terminal.pump_until(b"vol:95%", Duration::from_secs(10)),
         "the volume-down key did not reach the status row: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"\x1b[B").expect("the second volume-down key");
+    assert!(
+        terminal.pump_until(b"vol:90%", Duration::from_secs(10)),
+        "the second volume-down key did not reach the status row: {}",
         terminal.captured_text()
     );
 
