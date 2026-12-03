@@ -1,9 +1,8 @@
-# FFmpeg source for the static release builds (ADR 003).
+# FFmpeg source for the static builds (ADR 003).
 #
-# The prebuilt shared pin (`ffmpeg.pin`) is for the dynamic Windows build and
-# the macOS/Linux gate packages; this one is compiled by
-# `scripts/ffmpeg-stage1.sh` for the standalone Linux, Windows and macOS
-# archives. The revision matches the `lgpl-shared` build the notices document.
+# This is the only FFmpeg the workspace links. `scripts/ffmpeg-stage1.sh`
+# compiles it into the prefix under `target/ffmpeg-static/` for the Linux,
+# Windows and macOS builds; there is no shared-library build any more.
 #
 # The full commit id, not an abbreviation: the clone is blobless and
 # `git checkout <short>` cannot ask a partial clone for an object it does not

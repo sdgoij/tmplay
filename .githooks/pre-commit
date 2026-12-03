@@ -9,11 +9,8 @@ set -eu
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-# The linked FFmpeg: the pinned tree under target/ffmpeg-ci/, or the Windows
-# install. This keeps the hook usable without an exported FFMPEG_DIR.
-TMPLAY_ROOT=$root
-export TMPLAY_ROOT
-. "$root/scripts/ffmpeg-env.sh"
+# `.cargo/config.toml` names the pinned static FFmpeg, so the hook needs no
+# exported environment.
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "pre-commit: cargo is not on PATH; skipping the gate" >&2

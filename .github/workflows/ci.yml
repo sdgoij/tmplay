@@ -42,24 +42,46 @@ jobs:
       # the toolchain CI uses; there is no second version to keep in sync.
       - name: Install the pinned toolchain
         run: rustup show
-      # `media` links FFmpeg and `audio` links ALSA through cpal; these are the
-      # development packages both build scripts find. Windows has no
-      # MSVC-compatible FFmpeg package, so the same script a local build uses
-      # fetches scripts/ffmpeg.pin and exports FFMPEG_DIR and PATH.
+      # `cpal` needs ALSA's headers on Linux. The assembler and, on Windows, the
+      # MSVC environment and GNU make are for building the static FFmpeg prefix
+      # when the pin has no published asset yet.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev
-      - name: Install FFmpeg development libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm
+      - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
-      - name: Install the pinned FFmpeg
+        run: brew install nasm
+      - name: Set up the MSVC environment
         if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Windows'
+        run: choco install nasm make -y --no-progress
+      # The workspace links one static FFmpeg. A pin with a published prefix
+      # downloads it in seconds; a pin bump builds it here, so a pull request
+      # that moves the pin still gates. It stays out of `target/`, where the
+      # rust cache would carry it between runs, and FFMPEG_DIR -- which wins
+      # over `.cargo/config.toml`'s `[env]` -- names the installed copy.
+      - name: Install the pinned static FFmpeg
         shell: bash
         env:
-          # Keep the extracted tree out of `target/`, which the rust cache
-          # below would otherwise upload with every build.
-          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-ci
-        run: bash scripts/ffmpeg-fetch.sh
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
+        run: |
+          set -eu
+          sh scripts/ffmpeg-stage1.sh fetch || {
+            echo "no published prefix for this pin; building it"
+            sh scripts/ffmpeg-stage1.sh build
+          }
+          prefix=$(sh scripts/ffmpeg-stage1.sh prefix)
+          if command -v cygpath >/dev/null 2>&1; then
+            prefix=$(cygpath -m "$prefix")
+          fi
+          printf 'FFMPEG_DIR=%s\n' "$prefix" >> "$GITHUB_ENV"
+          # `just` also installs the prefix; point it at this cache so it is a
+          # no-op instead of a second download under `target/`.
+          printf 'TMPLAY_FFMPEG_CACHE=%s\n' "$TMPLAY_FFMPEG_CACHE" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
@@ -109,16 +131,36 @@ jobs:
         run: rustup show
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev
-      - name: Install FFmpeg development libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm
+      - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
-      - name: Install the pinned FFmpeg
+        run: brew install nasm
+      - name: Set up the MSVC environment
         if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install the FFmpeg build tools
+        if: runner.os == 'Windows'
+        run: choco install nasm make -y --no-progress
+      - name: Install the pinned static FFmpeg
         shell: bash
         env:
-          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-ci
-        run: bash scripts/ffmpeg-fetch.sh
+          TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
+        run: |
+          set -eu
+          sh scripts/ffmpeg-stage1.sh fetch || {
+            echo "no published prefix for this pin; building it"
+            sh scripts/ffmpeg-stage1.sh build
+          }
+          prefix=$(sh scripts/ffmpeg-stage1.sh prefix)
+          if command -v cygpath >/dev/null 2>&1; then
+            prefix=$(cygpath -m "$prefix")
+          fi
+          printf 'FFMPEG_DIR=%s\n' "$prefix" >> "$GITHUB_ENV"
+          # `just` also installs the prefix; point it at this cache so it is a
+          # no-op instead of a second download under `target/`.
+          printf 'TMPLAY_FFMPEG_CACHE=%s\n' "$TMPLAY_FFMPEG_CACHE" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:

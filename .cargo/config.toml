@@ -1,0 +1,32 @@
+# The one FFmpeg the workspace links: the pinned static prefix (ADR 003).
+#
+# `ffmpeg-sys-next` finds its headers and archives through FFMPEG_DIR, and a
+# build script inherits this file's `[env]`. So a bare `cargo` -- rust-analyzer,
+# an editor task, the pre-commit hook -- works without an exported variable.
+# A real environment variable wins over `[env]`, which is how a cross build
+# (`scripts/static-ffmpeg.sh <triple>`) points at `prefix-<triple>` and how a
+# checkout that shares `target/` with another OS exports its own prefix.
+#
+# The prefix is installed by `just static-fetch` (the published asset) or built
+# by `just static`; it is not committed.
+[env]
+FFMPEG_DIR = { value = "target/ffmpeg-static/prefix", relative = true }
+
+# A static FFmpeg built with MSVC's static runtime (LIBCMT) must be linked into
+# an executable that uses the same runtime, or the link fails on a mismatch.
+# The system libraries are the ones FFmpeg's enabled components need; without
+# them the static archives leave undefined symbols. Target-scoped, so a Linux or
+# macOS checkout, or WSL, is unaffected.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=ole32.lib",
+    "-C", "link-arg=oleaut32.lib",
+    "-C", "link-arg=gdi32.lib",
+    "-C", "link-arg=user32.lib",
+    "-C", "link-arg=vfw32.lib",
+    "-C", "link-arg=strmiids.lib",
+    "-C", "link-arg=bcrypt.lib",
+    "-C", "link-arg=shlwapi.lib",
+    "-C", "link-arg=shell32.lib",
+]

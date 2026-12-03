@@ -150,43 +150,32 @@ just static-fetch           # install the published static FFmpeg prefix
 scripts/release.sh v0.1.0   # build, check --version, write dist/
 ```
 
-Building now links FFmpeg: a C toolchain and the FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libswscale`, `libswresample`) are required. The
-`just` recipes fetch the pinned build on first use into `target/ffmpeg-ci/`
-(`scripts/ffmpeg.pin` is the URL and digest CI uses), then find it themselves
-(`scripts/ffmpeg-dir.sh`): an explicit `FFMPEG_DIR` wins, then the pinned tree,
-then `C:\Program Files\ffmpeg`; the tree's `bin/` joins `PATH` so the shared
-libraries load. On Linux and macOS nothing is downloaded or injected:
-`pkg-config` finds the system packages.
+Building links one FFmpeg: the pinned static build (ADR 003). The workspace
+names it in `.cargo/config.toml` as `FFMPEG_DIR`, so `just` and a bare `cargo`
+agree and nothing has to be exported. The `just` recipes install the prefix on
+first use: the published asset for this pin and host, or a source build when
+the pin has none yet (`just static-fetch` installs without building). Building
+the prefix needs a C toolchain and, for x86_64, `nasm`; on Windows it needs an
+x64 Native Tools Command Prompt. There is no `pkg-config`, Homebrew or
+distribution FFmpeg to install.
 
-A bare `cargo` command does not go through that wrapper. `just ffmpeg` fetches
-the pinned build and prints its directory; export that and add its `bin` to
-`PATH`. `default-members` makes the root's `cargo run` mean the player:
+`default-members` makes the root's `cargo run` mean the player:
 
-```powershell
-$env:FFMPEG_DIR = "C:\Program Files\ffmpeg"   # or the directory `just ffmpeg` printed
+```sh
 cargo run -r -- video.mp4
 ```
+
+`just play video.mp4` is the same run through the recipe. For a standalone
+binary, `just static` builds FFmpeg from the pinned source and links it into a
+single executable with no DLLs. The prefix in `target/ffmpeg-static` is reused
+until the pin or `scripts/static-ffmpeg.sh` changes. A macOS executable still
+loads Apple's system frameworks -- macOS has no static libSystem -- but it needs
+no Homebrew FFmpeg.
 
 Measurements are recorded in [`docs/perf.md`](docs/perf.md). The two
 `#[ignore]`d harnesses are rerun with `cargo test -p kitty --release --test
 benchmark -- --ignored --nocapture` and `cargo test -p tmplay --release --test
 measure -- --ignored --nocapture`.
-
-The repository does not ship a `.cargo/config.toml` for this: a Windows
-checkout opened in WSL would read it too and try to link the MSVC tree. Use a
-per-machine config if you want the variable without exporting it.
-
-`just play video.mp4` is the same run with the discovery applied. CI installs
-the development packages for the gate. For a standalone binary, `just static`
-builds FFmpeg from the pinned source and links it into the executable on Linux,
-Windows and macOS (Windows needs an x64 Native Tools Command Prompt; x86_64
-needs `nasm`, which the FFmpeg stage1 workflow installs). The prefix in
-`target/ffmpeg-static` is reused until the pin or `scripts/static-ffmpeg.sh`
-changes, and CI caches it under that same key. `just vendored` remains the
-cargo-feature route (`--features vendored`; `ffmpeg-next/build` plus
-`build-portable`). A macOS executable still loads Apple's system frameworks --
-macOS has no static libSystem -- but it needs no Homebrew FFmpeg.
 
 On macOS either architecture can be built on either Mac: `just static
 x86_64-apple-darwin` or `just static aarch64-apple-darwin`. The release job
@@ -215,28 +204,21 @@ tmplay is MIT OR Apache-2.0. See [`LICENSE.md`](LICENSE.md).
 tmplay links FFmpeg in-process (ADR 003). FFmpeg is LGPL-2.1-or-later when
 built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
 release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
-terms differ by platform:
+static linkage terms are: FFmpeg is linked statically into the executable, so
+the archive ships no DLLs, Linux needs no libav packages and macOS needs no
+Homebrew. The macOS archives are published for both architectures (`x86_64` and
+`arm64`), built from the revision named here by the same script. Each archive
+carries FFmpeg's licence texts and names the source revision and the build
+script (`scripts/static-ffmpeg.sh`), and the project provides the object files
+and static libraries used for the build on request, so a modified FFmpeg can be
+relinked. Apple's system frameworks are still loaded dynamically; macOS provides
+no static libSystem.
 
-- **Windows, Linux and macOS.** FFmpeg is linked statically into the
-  executable; the archive ships no DLLs, Linux needs no libav packages and
-  macOS needs no Homebrew. The macOS archives are published for both
-  architectures (`x86_64` and `arm64`), built from the revision named here by
-  the same script. It carries FFmpeg's licence texts and names the
-  source revision and the build script (`scripts/static-ffmpeg.sh`), and the
-  project provides the object files and static libraries used for the build on
-  request, so a modified FFmpeg can be relinked. Apple's system frameworks are
-  still loaded dynamically; macOS provides no static libSystem.
-- **`vendored`.** `cargo build -p tmplay --features vendored` builds a static,
-  LGPL-only FFmpeg through `ffmpeg-next/build` on Linux and macOS. The GPL
-  licence feature stays off. Releases use `scripts/static-ffmpeg.sh` so the
-  prefix can be cached by pin; `vendored` is the user-facing alternative.
-
-`scripts/release.sh [--static|--dynamic] [--target <triple>]` packages the
-binary, `LICENSE.md`, `README.md` and the notices, and refuses to write an
-archive unless the tag is `tmplay --version` or a pre-release of it
-(`v0.1.0-preview.1` packages a `tmplay 0.1.0`). Static is the default on every
-host; `--dynamic` links the system's shared FFmpeg instead (Homebrew on macOS,
-the distribution packages on Linux, the pinned DLLs on Windows). `--target`
-names another triple, which is how one Intel runner writes both macOS
-archives; a cross-built archive is named after its target and its version is
-checked against `Cargo.toml`, since the binary cannot run on the builder.
+`scripts/release.sh [--target <triple>]` packages the binary, `LICENSE.md`,
+`README.md` and the notices, and refuses to write an archive unless the tag is
+`tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a
+`tmplay 0.1.0`). Static linkage is the only linkage, so every archive ships no
+libraries. `--target` names another triple, which is how one Intel runner
+writes both macOS archives; a cross-built archive is named after its target and
+its version is checked against `Cargo.toml`, since the binary cannot run on the
+builder.

@@ -8,8 +8,9 @@
 # Intel release runner also produces the arm64 archive.
 #
 # Linux: a native gcc build; the executable needs no libav packages at runtime.
-# Windows: an MSVC build; run from an x64 Native Tools Command Prompt, or a
-# shell where vcvars64.bat has been called.
+# Windows: an MSVC build. Linking uses the prefix and the link arguments in
+# `.cargo/config.toml`; building the prefix needs an x64 Native Tools Command
+# Prompt, or a shell where vcvars64.bat has been called.
 # macOS: a native clang build. Apple ships no static libSystem, so the binary
 # still loads the system frameworks; what it does not need is Homebrew's
 # libav*.dylib set.
@@ -79,15 +80,9 @@ ready() {
     [ -f "$prefix/lib/$lib_name" ] && [ -f "$prefix/include/libavutil/avutil.h" ]
 }
 
-if [ "$host" = windows ]; then
-    if [ -z "${INCLUDE:-}" ] || [ -z "${LIB:-}" ]; then
-        echo "static-ffmpeg: INCLUDE and LIB are unset; run from an x64 Native Tools Command Prompt" >&2
-        exit 1
-    fi
-    . "$root/scripts/msvc-env.sh"
-fi
-
 if ! ready; then
+    # On Windows this needs INCLUDE and LIB; `ffmpeg-stage1.sh build` checks for
+    # them and says how to get them.
     sh "$root/scripts/ffmpeg-stage1.sh" build "$target"
 fi
 if ! ready; then
@@ -106,25 +101,13 @@ if [ "$target" != "$(host_triple)" ]; then
     esac
 fi
 
-if [ "$host" = windows ]; then
-    FFMPEG_DIR=$(native "$prefix")
-    # The same system libraries the crate's own `build` path would link. They
-    # are named here because that path is not used (see the header comment).
-    # `+crt-static` matches FFmpeg's LIBCMT and makes the executable standalone.
-    RUSTFLAGS="-C target-feature=+crt-static -C link-arg=ole32.lib -C link-arg=oleaut32.lib -C link-arg=gdi32.lib -C link-arg=user32.lib -C link-arg=vfw32.lib -C link-arg=strmiids.lib -C link-arg=bcrypt.lib -C link-arg=shlwapi.lib -C link-arg=shell32.lib"
-    export FFMPEG_DIR RUSTFLAGS
-else
-    FFMPEG_DIR=$prefix
-    export FFMPEG_DIR
-fi
+# `.cargo/config.toml` already names the host prefix and the Windows link
+# arguments. Exporting here wins over `[env]`, so a cross target gets its own
+# `prefix-<triple>` instead of the host's.
+FFMPEG_DIR=$(native "$prefix")
+export FFMPEG_DIR
 
 cd "$root"
-if [ "$host" = windows ]; then
-    cargo build --release -p tmplay --target "$target"
-else
-    # `static-link` makes rustc request the prefix's archives as static libs;
-    # otherwise `-lavcodec` resolves to a system `.so` that is searched first.
-    cargo build --release -p tmplay --target "$target" --features static-link
-fi
+cargo build --release -p tmplay --target "$target"
 
 echo "static-ffmpeg: tmplay for $target links FFmpeg statically (prefix $FFMPEG_DIR)" >&2

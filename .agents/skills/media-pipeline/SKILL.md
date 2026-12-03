@@ -217,8 +217,10 @@ it, and the clock would need a rebase it does not need.
   a known 36-byte display matrix.
 - **`unsafe` stays out of our code.** Use the safe wrapper. A direct
   `ffmpeg::ffi` call needs an ADR, a scoped allow and a `SAFETY:` note.
-- **The build links FFmpeg.** A missing dev package is a build error; a codec
-  missing at runtime is exit 4. `--probe` prints the linked version.
+- **The build links one static FFmpeg.** The prefix is
+  `target/ffmpeg-static/prefix`, named by `.cargo/config.toml`; `just
+  static-fetch` installs it. A missing prefix is a build error, a codec missing
+  at runtime is exit 4, and `--probe` prints the linked version.
 
 ## Verify
 

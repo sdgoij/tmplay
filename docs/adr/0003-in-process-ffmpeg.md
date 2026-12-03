@@ -47,12 +47,15 @@ Decode in-process with the `ffmpeg-next` crate, the safe wrapper over
 - The binding crate is the only unsafe boundary. Our crates stay
   `unsafe_code = "deny"`. If a direct `ffmpeg::ffi` call is ever needed, it gets
   a scoped allow, a `SAFETY:` note per call, and an amendment to this ADR.
-- The default build links the system FFmpeg found by `pkg-config` (or
-  `FFMPEG_DIR`). A `vendored` feature enables `ffmpeg-next/build`, which builds
-  a static, LGPL-only FFmpeg (`build-license-gpl` is not enabled) for a
-  self-contained release binary.
-- CI installs the FFmpeg development packages for the version the binding
-  supports. The `media` crate's `build.rs`/CI records the minimum.
+- The build links one pinned, statically built FFmpeg, found through
+  `FFMPEG_DIR` (named in `.cargo/config.toml`). `scripts/ffmpeg-stage1.sh`
+  builds it from `scripts/ffmpeg-source.pin` without GPL or nonfree components,
+  publishes the prefix once per pin and host, and every build links that prefix.
+  There is no shared-library or `pkg-config` build; see the 2026-12-03
+  amendment that removed it.
+- CI installs the static prefix for the version the binding supports, building
+  it when the pin has no published asset. The `media` crate's `build.rs`/CI
+  records the minimum.
 - Exit code 4 means "decoder or codec unavailable / failed to initialise";
   exit 5 means "file missing, unreadable or no decodable video stream".
 - There is no `--ffmpeg`, `--ffprobe` or `TMPLAY_FFMPEG`.
@@ -87,8 +90,8 @@ Positive:
 
 Negative:
 
-- A C compiler and FFmpeg development libraries are build prerequisites, or a
-  long `vendored` build. The README and CI must carry this.
+- A C toolchain (and `nasm` for x86_64) or the published prefix is a build
+  prerequisite. The README and CI must carry this.
 - A decoder bug can abort the whole process; there is no child to isolate it.
   The mitigations are a pinned FFmpeg, fixtures, fuzzed inputs and a decode
   thread, not a claim of isolation.
@@ -98,7 +101,8 @@ Negative:
   FFmpeg licence and offer the relinking terms for a dynamic build, or use the
   LGPL static build and its object-file requirement. This is a release task,
   not a runtime one.
-- Static (`vendored`) binaries are large and slow to build.
+- Static binaries are large, and building the prefix from source is slow; the
+  prefix is built once per pin and host and fetched after that.
 
 ## Alternatives considered
 
@@ -274,3 +278,26 @@ Negative:
   prefix and binary build on the arm64 host, `lipo -archs` says `x86_64`, the
   binary runs under Rosetta and plays `av.mp4` at 10 fps, and `release.sh
   --target x86_64-apple-darwin` writes `tmplay-0.1.0-x86_64-apple-darwin`.
+- 2026-12-03: Static is the only linkage. Development, the gate and the release
+  all link the pinned static prefix; the shared-library build is gone.
+  `scripts/ffmpeg-dir.sh`, `scripts/ffmpeg-env.sh`, `scripts/ffmpeg-fetch.sh`,
+  `scripts/ffmpeg.pin` (the shared-tree pin) and `scripts/cargo.sh` are deleted,
+  along with the `vendored` and `static-link` features, `release.sh`'s
+  `--dynamic` branch and its DLL bundle, and the `pkg-config`/brew/apt install
+  steps in CI. `media` enables `ffmpeg-sys-next/static` unconditionally. One
+  artifact shape -- no runtime DLLs, no distribution libav, the same decoder in
+  a contributor's test and in a release -- was worth the fast
+  `pkg-config` development build; a developer pays a download of the published
+  prefix, not a version skew between what they test and what ships.
+- 2026-12-03: The workspace carries a `.cargo/config.toml` after all. It sets
+  `FFMPEG_DIR` to `target/ffmpeg-static/prefix` (`relative = true`) and, for
+  `x86_64-pc-windows-msvc`, the `+crt-static` and system-library link arguments
+  that `static-ffmpeg.sh` used to export. A bare `cargo` -- and so
+  rust-analyzer -- now finds the prefix the `just` recipes use, with no
+  exported variable. This reverses the 2026-11-30 entry: that objection was a
+  global `[env]` pointing a `pkg-config` platform at the MSVC tree, and there
+  are no `pkg-config` platforms left. A real `FFMPEG_DIR` still wins over
+  `[env]`, which is how `scripts/static-ffmpeg.sh <triple>` names
+  `prefix-<triple>` for a cross build and how a checkout sharing `target/` with
+  another OS can point at its own prefix. The rustflags are target-scoped, so a
+  Linux or macOS checkout is unaffected.

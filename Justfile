@@ -15,23 +15,17 @@ set shell := ["sh", "-cu"]
 
 # --- Linked FFmpeg -----------------------------------------------------------
 #
-# `ffmpeg-sys-next` needs FFMPEG_DIR, and the binary needs the same tree's
-# bin/ on PATH for its shared libraries. scripts/cargo.sh discovers the pinned
-# CI tree under target/ffmpeg-ci/, so `just` needs no exported environment on
-# Windows; an explicit FFMPEG_DIR wins. On Linux and macOS it sets nothing and
-# the system pkg-config is used. A bare `cargo` still needs FFMPEG_DIR.
-cargo := "sh scripts/cargo.sh"
+# The workspace links one FFmpeg: the pinned static prefix (ADR 003), which
+# `.cargo/config.toml` names as FFMPEG_DIR. `just` and a bare `cargo` therefore
+# agree, and no recipe exports anything. Recipes that build first install the
+# prefix.
+cargo := "cargo"
 
-# Fetch the pinned FFmpeg when it is missing. The pin is scripts/ffmpeg.pin,
-# the same one CI uses; this is a no-op on Linux and macOS, where pkg-config
-# finds the system packages.
+# Install the static prefix the workspace links when it is missing: the
+# published asset for this pin and host, or a source build when the pin has
+# none yet. A no-op when the prefix is already in place.
 _ffmpeg:
-    @sh scripts/ffmpeg-fetch.sh
-
-# Fetch the pinned FFmpeg and print its directory for a bare cargo command.
-ffmpeg:
-    @sh scripts/ffmpeg-fetch.sh
-    @sh scripts/ffmpeg-dir.sh
+    @sh scripts/ffmpeg-stage1.sh fetch || { echo "just: no published prefix for this pin; building it" >&2; sh scripts/ffmpeg-stage1.sh build; }
 
 # List the recipes.
 default:
@@ -99,9 +93,9 @@ doc: _ffmpeg
     {{cargo}} test --workspace --doc
 
 # Build an archive for a target. The tag must be `tmplay --version` or a
-# pre-release of it, such as `v0.1.0-preview.1`. The archive links FFmpeg
-# statically; `--dynamic` links the host's shared build instead. `--target`
-# names another triple, for example the other macOS architecture.
+# pre-release of it, such as `v0.1.0-preview.1`. The archive links the static
+# FFmpeg into the executable. `--target` names another triple, for example the
+# other macOS architecture.
 release *args:
     sh scripts/release.sh {{args}}
 
@@ -123,11 +117,6 @@ alias static-windows := static
 # developer.
 static-fetch *target:
     sh scripts/ffmpeg-stage1.sh fetch {{target}}
-
-# The cargo-feature route (Linux/macOS). It does not share the pin cache and is
-# slower to iterate; it remains the way to exercise ffmpeg-next's own `build`.
-vendored:
-    {{cargo}} build --release -p tmplay --features vendored
 
 # Every gate, in the order CI runs them.
 gate: fmt clippy deny test doc

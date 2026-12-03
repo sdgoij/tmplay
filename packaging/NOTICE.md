@@ -38,6 +38,5 @@ FFmpeg revision is pinned in `scripts/ffmpeg-source.pin`.
 No FFmpeg GPL or nonfree component is enabled: `ffmpeg-next`'s
 `build-license-gpl` and `build-license-nonfree` features are never used, and the
 static configure passes `--disable-gpl --disable-nonfree --disable-version3`.
-`cargo build -p tmplay --features vendored` is the equivalent static route
-through the bindings' own build; the release archives use the script so the
-prefix can be published once per pin and fetched by every later build.
+The prefix is published once per pin and host and fetched by every later build,
+so the archives and a developer's build link the same FFmpeg.

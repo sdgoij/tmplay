@@ -670,9 +670,10 @@ renderer and adds ` muted` when muted.
 
 - tmux passthrough, `--probe` completeness, `--stats`, benchmarks.
 - Packaging: a release binary per platform, FFmpeg linkage and LGPL notices,
-  licence audit, and a `vendored` static build check.
-- CI: installs the FFmpeg development libraries for the gate and the long job;
-  `Gate` runs the same commands as local.
+  licence audit, and the static linkage check.
+- CI: installs the pinned static FFmpeg prefix for the gate and the long job,
+  building it when the pin has no published asset; `Gate` runs the same
+  commands as local.
 
 Exit: the budgets in the table are met on the reference laptop; tmux 3.3+
 passthrough is tested; a tagged release produces archives whose `tmplay
@@ -808,12 +809,12 @@ crate that needs it.
 | `anyhow` | the PTY harness's error type (testkit) | MIT/Apache-2.0 |
 | `tempfile` | integration fixtures | MIT/Apache-2.0 |
 
-`ffmpeg-next` links the system FFmpeg through `ffmpeg-sys-next`; there is no
-`ffmpeg`/`ffprobe` process. The default build finds the libraries with
-`pkg-config` (or `FFMPEG_DIR`); a `vendored` feature enables
-`ffmpeg-next/build`, which compiles a static FFmpeg with GPL components
-disabled. Release artifacts ship FFmpeg's LGPL notices and the relinking terms
-for the linkage they use (ADR 003).
+`ffmpeg-next` links FFmpeg through `ffmpeg-sys-next`; there is no
+`ffmpeg`/`ffprobe` process. The workspace links one pinned static FFmpeg prefix,
+found through `FFMPEG_DIR` in `.cargo/config.toml`, with GPL components
+disabled; there is no shared-library or `pkg-config` build. Release artifacts
+ship FFmpeg's LGPL notices and the relinking terms for the static linkage
+(ADR 003).
 
 ## Risks and mitigations
 
@@ -823,10 +824,10 @@ for the linkage they use (ADR 003).
 | A flash between retransmit and placement | measure in M2; two-id/z-index or `a=t`+`a=p` fallback |
 | Size probe is wrong or absent | `--probe` explains the source; `--cell-size` overrides; default is documented |
 | Audio device latency or drift | audio playhead clock, 50 ms resync, fake-clock tests, monotonic fallback |
-| FFmpeg version or codec set differs | pin the supported major in `media`, print it in `--probe`, exit 4 with the codec name when it is absent, keep the `vendored` build as the reproducible release |
+| FFmpeg version or codec set differs | pin the supported major in `media`, print it in `--probe`, exit 4 with the codec name when it is absent, keep the pinned static prefix as the reproducible build |
 | A decoder bug aborts the process | pinned FFmpeg, fixtures and fuzzed metadata inputs, a dedicated decode thread; a C abort/segfault is an accepted in-process risk, not a handled error |
-| Build prerequisites block a contributor | document the C toolchain and dev packages, make `vendored` the one-command fallback, and keep the gate error message actionable |
-| LGPL compliance for a shipped binary | release links an LGPL-only FFmpeg (or the vendored static build), ships notices and relinking terms, and records the FFmpeg configure line |
+| Build prerequisites block a contributor | document the C toolchain and `just static-fetch`, and keep the gate error message actionable |
+| LGPL compliance for a shipped binary | release links the pinned LGPL-only static FFmpeg, ships notices and relinking terms, and records the FFmpeg configure line |
 | Terminal is slow or over SSH | target-size decode, zlib level 1, frame dropping, `--fps` cap |
 | tmux eats the APC | `allow-passthrough` check, wrapper unit test, half-block fallback |
 | Untrusted metadata injects escapes | sanitise every string before it reaches a control sequence or the OSD |
@@ -842,9 +843,9 @@ for the linkage they use (ADR 003).
 - Should `--protocol auto` silently choose half-block, or require an explicit
   opt-in? Current decision: choose it with one warning, because the command
   should play on the terminal the user has.
-- Should the default release link the system FFmpeg or ship the `vendored`
-  static LGPL build? Current decision: system linkage for development, the
-  vendored build for release artifacts.
+- ~~Should the default release link the system FFmpeg or ship a static LGPL
+  build?~~ Decided: static is the only linkage, in development and in releases
+  (ADR 003, 2026-12-03).
 - Which FFmpeg major is the minimum? The `ffmpeg-next` release and the CI image
   decide; `--probe` prints it so a bug report can name it.
 - Should the status row reserve a row from the video, or overlay with a
