@@ -356,7 +356,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         return run_demo(&cli);
     }
     if let Some(file) = cli.file.clone() {
-        return run_file(&cli, &file);
+        return run_file(&cli, &command_line_path(file));
     }
     Err(Failure::new(2, "no file to play"))
 }
@@ -1780,6 +1780,25 @@ fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
     duration.map_or(position, |end| position.min(end))
 }
 
+/// Repairs a path mangled by a Windows shell's argument binder.
+///
+/// Windows PowerShell 5.1 turns a quoted argument that ends in a separator
+/// into one that ends in `"`: the backslash is consumed as an escape and the
+/// closing quote becomes part of the argument. Tab completion appends that
+/// separator, so `tmplay "D:\Music\Album\"` arrives as `D:\Music\Album"`.
+/// A Windows file name cannot contain `"`, so dropping one trailing quote
+/// cannot hide a real file and restores the path the user meant. On other
+/// platforms a quote is a legal name byte, so the path is untouched.
+fn command_line_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str()
+        && let Some(repaired) = text.strip_suffix('"')
+    {
+        return PathBuf::from(repaired);
+    }
+    path
+}
+
 /// The gain after one step, clamped to the device's `0..=100` percentage.
 fn stepped_volume(current: u8, delta: i16) -> u8 {
     let stepped = (i16::from(current) + delta).clamp(0, 100);
@@ -2055,6 +2074,34 @@ mod tests {
         assert_eq!(stepped_volume(100, VOLUME_STEP), 100);
         assert_eq!(stepped_volume(5, -VOLUME_STEP), 0);
         assert_eq!(stepped_volume(0, -VOLUME_STEP), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_powershell_trailing_quote_is_repaired() {
+        // The mangled form tab completion produces for a quoted directory.
+        assert_eq!(
+            command_line_path(PathBuf::from(r#"D:\Music\Album""#)),
+            PathBuf::from(r"D:\Music\Album")
+        );
+        // A clean path, and a quote that is not trailing, stay as they are.
+        assert_eq!(
+            command_line_path(PathBuf::from(r"D:\Music\Album")),
+            PathBuf::from(r"D:\Music\Album")
+        );
+        assert_eq!(
+            command_line_path(PathBuf::from(r#"D:\a"b"#)),
+            PathBuf::from(r#"D:\a"b"#)
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_trailing_quote_is_a_legal_unix_name() {
+        assert_eq!(
+            command_line_path(PathBuf::from("/music/album\"")),
+            PathBuf::from("/music/album\"")
+        );
     }
 
     #[test]

@@ -97,6 +97,11 @@ ask. On Windows, ConPTY is the child's terminal and consumes the APC probe, so a
 native kitty-capable terminal is needed for a positive result; the half-block
 fallback is the portable path.
 
+Windows PowerShell 5.1 mangles a quoted argument that ends in `\`: the
+backslash is consumed and a `"` reaches the program. tmplay drops one trailing
+`"` (a Windows file name cannot contain one), so a tab-completed directory
+path, which often ends with a separator, plays without editing.
+
 ## Where it will run
 
 The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,

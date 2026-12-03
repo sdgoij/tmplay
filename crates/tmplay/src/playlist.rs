@@ -536,6 +536,23 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_with_a_trailing_separator_is_still_a_directory() {
+        let scratch = Scratch::new();
+        let song = scratch.file("song.mp3");
+
+        // A shell's tab completion and a quoted path often leave a trailing
+        // separator; both spellings must reach the same walk.
+        for separator in ['/', std::path::MAIN_SEPARATOR] {
+            let trailing = PathBuf::from(format!("{}{separator}", scratch.path().display()));
+            assert_eq!(
+                files(&trailing, Options::default()),
+                vec![song.clone()],
+                "separator {separator:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_seeded_reorder_keeps_every_item_and_repeats() {
         let mut files: Vec<PathBuf> = (0..32).map(|index| PathBuf::from(format!("{index}.mp4"))).collect();
         let original = files.clone();
