@@ -12,6 +12,9 @@ crossterm.workspace = true
 frame.workspace = true
 kitty.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi.workspace = true
+
 [dev-dependencies]
 testkit.workspace = true
 proptest.workspace = true

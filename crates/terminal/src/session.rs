@@ -50,6 +50,60 @@ impl From<io::Error> for SessionError {
     }
 }
 
+/// Windows console input mode.
+///
+/// crossterm 0.29's raw mode clears line, echo and processed input but leaves
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` unset. Without that bit the console gives a
+/// byte reader only keys that have a character: arrows and function keys are
+/// delivered as key records that `ReadFile` never returns. With it, `ReadFile`
+/// receives the `CSI` sequences [`InputParser`](crate::input::InputParser)
+/// already understands.
+#[cfg(windows)]
+mod console {
+    use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crossterm_winapi::{ConsoleMode, Handle, HandleType};
+
+    /// `ENABLE_VIRTUAL_TERMINAL_INPUT` from `wincon.h`.
+    pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const NONE: u32 = u32::MAX;
+
+    /// The mode from before raw mode. A process-wide slot so the panic hook
+    /// restores the console even when the normal guard never runs.
+    static SAVED: AtomicU32 = AtomicU32::new(NONE);
+
+    pub const fn with_vt_input(mode: u32) -> u32 {
+        mode | ENABLE_VIRTUAL_TERMINAL_INPUT
+    }
+
+    /// Adds the VT-input bit and remembers the mode it found. Call it before
+    /// crossterm's raw mode, so the saved mode is the console's original one.
+    pub fn enable() -> io::Result<()> {
+        let console = ConsoleMode::from(Handle::new(HandleType::InputHandle)?);
+        let mode = console.mode()?;
+        console.set_mode(with_vt_input(mode))?;
+        // The first enable owns the saved mode; a nested enable keeps the
+        // outer one, which is the mode a restore must return to.
+        if SAVED.load(Ordering::Relaxed) == NONE {
+            SAVED.store(mode, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Puts the saved mode back, dropping the VT-input bit with it.
+    pub fn restore() {
+        let saved = SAVED.swap(NONE, Ordering::Relaxed);
+        if saved == NONE {
+            return;
+        }
+        if let Ok(handle) = Handle::new(HandleType::InputHandle) {
+            // Best effort: the caller is leaving raw mode either way.
+            let _ = ConsoleMode::from(handle).set_mode(saved);
+        }
+    }
+}
+
 /// Raw mode without the alternate screen. The probe uses this because it only
 /// needs to read replies without echo.
 #[derive(Debug)]
@@ -62,7 +116,18 @@ impl RawMode {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(SessionError::NotATerminal);
         }
-        terminal::enable_raw_mode().map_err(SessionError::Io)?;
+        // Set the VT-input bit first so the mode saved for the restore is the
+        // console's original one. crossterm's raw mode then clears line, echo
+        // and processed input and keeps the bit.
+        #[cfg(windows)]
+        if let Err(error) = console::enable() {
+            return Err(SessionError::Io(error));
+        }
+        if let Err(error) = terminal::enable_raw_mode().map_err(SessionError::Io) {
+            #[cfg(windows)]
+            console::restore();
+            return Err(error);
+        }
         Ok(Self { active: true })
     }
 
@@ -71,7 +136,10 @@ impl RawMode {
             return Ok(());
         }
         self.active = false;
-        terminal::disable_raw_mode()
+        let result = terminal::disable_raw_mode();
+        #[cfg(windows)]
+        console::restore();
+        result
     }
 }
 
@@ -170,6 +238,8 @@ pub fn install_panic_hook() {
             let _ = stdout.write_all(LEAVE_ALTERNATE);
             let _ = stdout.flush();
             let _ = terminal::disable_raw_mode();
+            #[cfg(windows)]
+            console::restore();
             previous(info);
         }));
     });
@@ -201,6 +271,19 @@ mod tests {
         assert_eq!(
             SessionError::NotATerminal.to_string(),
             "tmplay needs a terminal on stdin and stdout"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_vt_input_bit_is_added_without_clearing_another() {
+        use super::console::{ENABLE_VIRTUAL_TERMINAL_INPUT, with_vt_input};
+
+        assert_eq!(with_vt_input(0), ENABLE_VIRTUAL_TERMINAL_INPUT);
+        assert_eq!(with_vt_input(0x0080), ENABLE_VIRTUAL_TERMINAL_INPUT | 0x0080);
+        assert_eq!(
+            with_vt_input(ENABLE_VIRTUAL_TERMINAL_INPUT),
+            ENABLE_VIRTUAL_TERMINAL_INPUT
         );
     }
 }

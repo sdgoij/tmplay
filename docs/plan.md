@@ -331,7 +331,10 @@ clock.now() = start_offset + (frames_consumed / sample_rate)   // audio
 
 1. Check that stdin and stdout are terminals. If not, exit 2 with a usage
    message; never write APC bytes to a pipe.
-2. Enter raw mode (no echo, no line buffering, no `^C` translation).
+2. Enter raw mode (no echo, no line buffering, no `^C` translation). On
+   Windows the console's `ENABLE_VIRTUAL_TERMINAL_INPUT` bit is set with it, so
+   arrows and function keys arrive as the same `CSI` bytes the parser expects;
+   crossterm's raw mode does not set that bit.
 3. Probe capabilities and size, consuming replies from the same reader the
    input loop will use.
 4. Enter the alternate screen (`CSI ? 1049 h`), hide the cursor
@@ -351,8 +354,9 @@ exit.
 
 ## Input and OSD
 
-`crossterm` delivers key, resize and paste events. The input loop is the same
-thread as presentation in v1:
+The terminal crate reads stdin as bytes on its own thread and classifies keys
+with its own parser: crossterm's event scanner would consume the probe replies.
+The input loop is the same thread as presentation in v1:
 
 ```text
 loop {
@@ -786,6 +790,7 @@ crate that needs it.
 | `miniz_oxide` | zlib (`o=z`) in pure Rust | MIT/Apache-2.0/Zlib |
 | `clap` | the CLI, with derive and env fallbacks | MIT/Apache-2.0 |
 | `crossterm` | raw mode, events, size, cursor | MIT |
+| `crossterm_winapi` | Windows-only bounded mode change that adds `ENABLE_VIRTUAL_TERMINAL_INPUT`; the safe wrapper crossterm already builds | MIT |
 | `rustix` | `TIOCGWINSZ` without writing an ioctl by hand | Apache-2.0/MIT |
 | `cpal` | audio output device | Apache-2.0/MIT |
 | `ringbuf` | the SPSC audio ring | MIT/Apache-2.0 |

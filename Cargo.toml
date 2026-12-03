@@ -64,6 +64,12 @@ clap = { version = "4", features = ["derive"] }
 # used because it would consume the escape replies.
 crossterm = "0.29"
 
+# Windows console input mode. crossterm 0.29's raw mode does not set
+# ENABLE_VIRTUAL_TERMINAL_INPUT, so arrow keys reach a byte reader as nothing;
+# this is the safe Win32 wrapper crossterm itself builds (MIT). Depending on it
+# directly avoids adding an unsafe FFI module for two SetConsoleMode calls.
+crossterm_winapi = "0.9"
+
 # Dev-only: the end-to-end PTY harness and its error type.
 portable-pty = "0.9"
 anyhow = "1"
