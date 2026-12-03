@@ -4,12 +4,14 @@ A terminal media player for the kitty graphics protocol.
 
 ```sh
 tmplay my-amazing-video.mp4
+tmplay my-favourite-song.mp3
 ```
 
 The file plays in the terminal you are already in: video is scaled to the
 terminal's cell grid, encoded as RGBA/RGB frames and placed with the kitty
 graphics protocol; audio goes to the default output device; `q` quits and
-restores the screen.
+restores the screen. A file with only an audio stream plays with a retro
+visualisation instead of a video rectangle.
 
 ## Status
 
@@ -21,18 +23,25 @@ depend on:
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
-| `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures |
-| `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute |
-| `crates/player` | implemented | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern |
-| `crates/tmplay` | implemented | The binary: file playback with audio, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
+| `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
+| `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute, the FFT band and wave analysis the visualisations draw |
+| `crates/player` | implemented | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, retro audio visualisations |
+| `crates/tmplay` | implemented | The binary: video and audio-only playback, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
 `tmplay file.mp4` plays video and audio. When the file has an audio stream the
 device's playhead is the master clock; a missing device degrades to the
-monotonic clock with one warning and no failure. A kitty terminal gets the
-protocol; anything else gets the truecolor half-block renderer. The milestones
-are in [`docs/plan.md`](docs/plan.md). A crate is created when its first real
-content exists, not when the plan names it; see
+monotonic clock with one warning and no failure. A file with no playable video
+stream (`mp3`, `flac`, `wav`, `ogg`, and anything else FFmpeg decodes, including
+a song whose cover art is an attached picture) plays as an audio visualisation:
+the `audio` crate transforms the newest window into 32 bands and a waveform,
+and the `player` crate draws a spectrum, an oscilloscope, a starfield, or the
+title's embedded artwork when it has one. `v` cycles the available modes; a
+missing device leaves the visualisation playing silently on
+the monotonic clock. A kitty terminal gets the protocol; anything else gets the
+truecolor half-block renderer. The milestones are in
+[`docs/plan.md`](docs/plan.md). A crate is created when its first real content
+exists, not when the plan names it; see
 [ADR 001](docs/adr/0001-workspace-layering.md).
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
@@ -42,12 +51,15 @@ want to test:
 just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
 just demo    # animated colour bars, scan line and progress bar
 just play crates/media/fixtures/av/av.mp4
+just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
 
-During playback, `q` or Escape quits, Space pauses, `m` mutes, the left and
-right arrows seek by five seconds, and `?` shows the key help. `--start`,
+During playback, `q` or Escape quits, Space pauses, `m` mutes, `v` cycles the
+audio visualisation, the left and right arrows seek by five seconds, and `?`
+shows the key help. `--start`,
 `--loop`, `--fps`, `--mute`, `--stats`, `--scale`,
-`--compress auto|off|fast|best`, `--encode auto|rgb|png`, `--max-pixels` and
+`--compress auto|off|fast|best`, `--encode auto|rgb|png`, `--max-pixels`,
+`--viz spectrum|scope|starfield|cover` and
 `--protocol auto|kitty|halfblock` are `tmplay --help` options. `--compress auto`
 deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
 (default one megapixel) caps the decoded picture and lets the terminal upscale

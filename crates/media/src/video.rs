@@ -54,11 +54,15 @@ impl VideoTrack {
         if decoder::find(id).is_none() {
             return Err(MediaError::codec_unavailable(codec));
         }
-        let decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
+        let mut decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
             .map_err(|error| MediaError::decoder(codec, error))?
             .decoder()
             .video()
             .map_err(|error| MediaError::decoder(codec, error))?;
+        // The decoder rescales its output timestamps against the packet
+        // timebase. Without it, a decoder that skips leading samples cannot
+        // shift the first frame and loses its PTS.
+        decoder.set_packet_time_base(time_base);
 
         Ok(Self {
             stream,
@@ -81,6 +85,10 @@ impl VideoTrack {
 
     pub(crate) const fn rotation(&self) -> Rotation {
         self.rotation
+    }
+
+    pub(crate) const fn rate(&self) -> Option<FrameRate> {
+        self.rate
     }
 
     pub(crate) fn coded_size(&self) -> Size {
@@ -284,7 +292,7 @@ impl Scaler {
     }
 }
 
-fn copy_rows(video: &ffmpeg::frame::Video, size: Size) -> Result<PixelFrame, MediaError> {
+pub(crate) fn copy_rows(video: &ffmpeg::frame::Video, size: Size) -> Result<PixelFrame, MediaError> {
     let width = size.width as usize;
     let height = size.height as usize;
     let row = width * 3;

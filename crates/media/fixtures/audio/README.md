@@ -1,0 +1,45 @@
+# audio fixtures
+
+The four files are the same one-second, 440 Hz sine at 22.05 kHz mono, encoded
+once in each audio container the README claims. They exist for the audio-only
+playback path: a file with no video stream still probes, decodes and resamples
+to the device's 48 kHz stereo contract. Opus is defined at 48 kHz, so its probe
+reports 48 kHz rather than the 22.05 kHz the sine was generated at.
+
+They were generated once from FFmpeg's synthetic `sine` source and committed
+with the tests; no test looks for an `ffmpeg` executable.
+
+```
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i "sine=frequency=440:sample_rate=22050:duration=1" \
+  -ac 1 -c:a pcm_s16le tone.wav
+ffmpeg -hide_banner -loglevel error -i tone.wav -c:a flac tone.flac
+ffmpeg -hide_banner -loglevel error -i tone.wav -c:a libmp3lame -b:a 64k tone.mp3
+ffmpeg -hide_banner -loglevel error -i tone.wav -c:a libopus -b:a 48k tone.ogg
+```
+
+`tone-cover.mp3` is the same MP3 with a 16x16 attached picture as its cover
+art. It exists to prove that the player treats an `attached_pic` video stream
+as artwork, not as a picture to play:
+
+```
+ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=red:s=16x16 \
+  -frames:v 1 cover.png
+ffmpeg -hide_banner -loglevel error -i tone.mp3 -i cover.png \
+  -map 0:a -map 1:v -c:a copy -c:v mjpeg -disposition:v attached_pic \
+  -id3v2_version 3 -write_id3v1 0 tone-cover.mp3
+```
+
+SHA-256:
+
+```
+0d21141265a02a9614931ba93a617a721cbfa9e8306fe0ff87e2e7d13416ec4b  tone.flac
+37ea9c059027a9e07a30a942f8551ee1389679f3f0cec046edc449ba829fab21  tone-cover.mp3
+4d4fcb3a80ade59d76c5caab33a4b078e34a604a0f71087a48de5c479eee0659  tone.mp3
+6878bb83b28edb764f541ffc7ed238ffab24519a71f485b0eac0f8515aa728a6  tone.ogg
+ea0304e8d0e075cfb7f539e22109d0939a00d1ab551b6beede09421e38697180  tone.wav
+```
+
+`tone.mp3` starts at 26.122448 ms because LAME records its encoder delay
+there. The decoder must shift the first frame past those skipped samples, which
+is only possible when its packet timebase is the stream's own timebase.

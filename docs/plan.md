@@ -1,10 +1,12 @@
 # tmplay implementation plan
 
-Status: M0, M1, M2, M3, M4 and M5 complete. `crates/frame`, `crates/kitty`,
+Status: M0–M5 and M7 complete. M6's implementation is in; the physical
+measurement and the tagged release remain. `crates/frame`, `crates/kitty`,
 `crates/terminal`, `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay`
 and the dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4`
 plays video and audio with the audio device as the master clock, in a kitty
-terminal or with the truecolor half-block fallback.
+terminal or with the truecolor half-block fallback, and `tmplay song.flac`
+plays an audio-only file as a retro visualisation.
 
 ## Goal
 
@@ -21,6 +23,7 @@ the protocol, and the protocol is detected, not guessed from `$TERM`.
 
 ```sh
 tmplay my-amazing-video.mp4
+tmplay my-favourite-song.flac
 tmplay --fps 24 --start 00:01:30 --loop talk.mkv
 tmplay --protocol halfblock fallback.webm
 tmplay --probe
@@ -38,6 +41,7 @@ While playing:
 | `0`–`9` | Seek to 0%–90% |
 | `↑`, `↓` | Volume ±5% |
 | `m` | Mute |
+| `v` | Cycle the audio visualisation |
 | `f` | Toggle fit / stretch |
 | `s` | Toggle the status row |
 | `c` | Cycle compression off / fast / best |
@@ -52,7 +56,8 @@ every terminal.
 ## Scope
 
 v1 decodes local files through linked FFmpeg, plays one file at a time, and
-supports video plus stereo audio. It does not implement playlists, subtitles,
+supports video plus stereo audio. A file with no video stream plays audio-only
+with a retro visualisation. It does not implement playlists, subtitles,
 network streams, HDR tone mapping, or hardware decoding. Those are listed as
 future work, not hidden options.
 
@@ -276,6 +281,13 @@ The audio decoder feeds a single-producer/single-consumer ring buffer
 drains it; if it is empty it writes silence and counts the frames it hands to
 the device. The decode thread blocks on a full ring rather than dropping
 samples: an audio gap is more noticeable than a dropped video frame.
+
+For a file without a video stream the same chunks feed `audio::Analyzer`: a
+1024-frame Hann-windowed FFT is mapped onto 32 logarithmic bands, and the
+newest samples are quantised into a waveform. The player draws those levels; it
+never sees an f32 sample. A PCM decoder may name a channel count without a
+channel layout, so the decoder names the layout before `swresample` sees the
+frame; an empty mask otherwise reads as "input changed" after the first frame.
 
 ### Backpressure and dropping
 
@@ -669,6 +681,38 @@ built on the Intel runner (the arm64 one by cross-compiling). The static prefix
 is built once per pin and target, published as a prerelease, and fetched by the
 archive jobs, so CI rebuilds FFmpeg only when the pin moves. The run on the
 physical reference laptop and a tagged CI release remain.
+
+### M7 — audio-only playback and visualisations (done)
+
+- `crates/media`: either stream may be absent, and a container with neither is
+  exit 5. A PCM stream whose decoder reports a channel count without a layout
+  is named before it reaches `swresample`, which otherwise answers "input
+  changed" after the first frame. Both decoders get the stream's packet
+  timebase, so skipped encoder-delay samples shift the first PTS instead of
+  dropping it with a warning. An attached-picture stream (cover art) is not a
+  video stream, so a song with artwork keeps the audio-only path.
+- `crates/audio`: `spectrum::Analyzer`, a hand-written windowed FFT over the
+  newest 1024-sample window, producing 32 band levels and a quantised waveform.
+  It is the workspace's one float exception, confined to that module.
+- `crates/player`: `visual::{Visualizer, Mode}` draws a spectrum with falling
+  peak caps, an oscilloscope, an audio-reactive starfield, or the embedded
+  cover art, all integer arithmetic on the analyser's output and a decoded
+  picture ([ADR 008](adr/0008-audio-visualisation.md)). The cover mode is only
+  in the cycle when the file has artwork.
+- `crates/tmplay`: a file without video enters the visual loop at `--fps`,
+  fills the video area, keeps the audio playhead as the clock, and cycles the
+  mode with `v`; `--viz` chooses the starting mode. Without a device the
+  analyser is still fed from the decoder, so the visualisation plays silently.
+- Fixtures: `tone.wav`, `tone.flac`, `tone.mp3` and `tone.ogg` are the same
+  synthetic sine, and `tone-cover.mp3` adds a 16×16 attached picture; the
+  integration test opens all of them, and the PTY cases draw a frame, cycle the
+  modes (including cover art), and delete the image.
+
+Exit: an audio-only file never produces a video frame, and all four committed
+containers decode to one second of stereo at 48 kHz with their own codec named;
+the PTY case shows `viz:spectrum`, switches to `viz:scope`, and restores the
+screen. The starfield and the spectrum are pure functions of the analysis and
+the frame index, so their cases need no device and no sleep.
 
 ## Repository layout (target)
 

@@ -16,6 +16,8 @@ pub struct Status {
     pub muted: bool,
     pub protocol: &'static str,
     pub compression: &'static str,
+    /// The audio visualisation, when the file has no video stream.
+    pub visual: Option<&'static str>,
     pub size: Size,
 }
 
@@ -28,14 +30,16 @@ impl Status {
         };
         let state = if self.paused { " paused" } else { "" };
         let mute = if self.muted { " muted" } else { "" };
+        let visual = self.visual.map(|mode| format!("  viz:{mode}")).unwrap_or_default();
 
         format!(
-            "> {} {}{}{}{}  {} fps  {}  {}  {}x{}",
+            "> {} {}{}{}{}{}  {} fps  {}  {}  {}x{}",
             self.label,
             clock(self.elapsed),
             total,
             state,
             mute,
+            visual,
             self.fps,
             self.protocol,
             self.compression,
@@ -75,6 +79,7 @@ mod tests {
             muted: false,
             protocol: "kitty",
             compression: "zlib",
+            visual: None,
             size: Size::new(800, 450),
         }
     }
@@ -120,6 +125,13 @@ mod tests {
         assert!(line.contains("kitty"));
         assert!(line.contains("zlib"));
         assert!(line.contains("800x450"));
+    }
+
+    #[test]
+    fn an_audio_file_names_its_visualisation() {
+        let mut value = status(Duration::from_secs(1));
+        value.visual = Some("scope");
+        assert!(value.line().contains("viz:scope"), "{}", value.line());
     }
 
     #[test]

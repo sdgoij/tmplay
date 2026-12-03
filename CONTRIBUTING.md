@@ -168,9 +168,9 @@ tests pass.
 - **Audio is the master clock when audio is playing.** Video follows it and
   drops late frames; audio is never stretched or cut to match video. See
   [ADR 004](docs/adr/0004-audio-master-clock.md).
-- `float_arithmetic` is denied workspace-wide. The audio DSP crate is the one
-  future exception, with a crate-level allow and a comment naming the samples
-  it owns.
+- `float_arithmetic` is denied workspace-wide. `crates/audio` is the one
+  exception: the allow is confined to `spectrum.rs`, whose comment names the
+  decoded f32 samples it owns. See [ADR 008](docs/adr/0008-audio-visualisation.md).
 
 ### Terminal lifecycle
 
@@ -249,10 +249,10 @@ writing one.
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
-| `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures |
-| `crates/audio` | cpal output at f32 stereo 48 kHz, lock-free ring, playhead clock, mute |
-| `crates/player` | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern |
-| `crates/tmplay` | The `tmplay` binary: file playback with audio, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
+| `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures; either stream may be absent |
+| `crates/audio` | cpal output at f32 stereo 48 kHz, lock-free ring, playhead clock, mute, the FFT band and wave analysis for visualisations |
+| `crates/player` | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern, retro audio visualisations |
+| `crates/tmplay` | The `tmplay` binary: video and audio-only playback, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | The fake terminal (kitty, or sizes only for the fallback) and PTY harness (dev only) |
 
 The plan is not a promise that every crate stays separate: merging two is a

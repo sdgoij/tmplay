@@ -96,3 +96,12 @@ Negative:
   is restored. It is never an exit failure. A repeated frame is not a
   correction: the last picture is already on screen, so the scheduler drops
   late frames and never re-sends one.
+- 2026-12-02: An audio-only file keeps the device playhead as the master clock
+  and drops the video stream entirely. The visualisation is not a clock source:
+  it is drawn at `--fps` from the same chunks the ring receives, so a slow
+  terminal cannot slow the audio. Without a device the analyser still consumes
+  the decoder's chunks and the monotonic clock runs the screen, which is why
+  `Media::start` keeps audio decoding for a file that has no video. The
+  analysis (`audio::spectrum`) is the workspace's one float module, named in
+  the crate that owns the device samples; the player receives only band
+  levels and quantised wave samples.

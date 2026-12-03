@@ -10,6 +10,7 @@
 //! kHz; the player never sees an FFmpeg type.
 
 mod audio;
+mod cover;
 mod error;
 mod input;
 mod media;
@@ -19,7 +20,7 @@ mod video;
 
 pub use audio::{AudioChunk, CHANNELS, SAMPLE_RATE};
 pub use error::MediaError;
-pub use media::{AudioInfo, Media, MediaInfo, Poll};
+pub use media::{AudioInfo, Media, MediaInfo, Poll, VideoInfo};
 pub use rate::FrameRate;
 pub use video::VideoFrame;
 
@@ -42,14 +43,15 @@ pub struct Codec {
 
 /// The decoders tmplay relies on, in `--probe` order.
 ///
-/// H.264 and AAC are the committed fixtures' codecs; the rest are the
-/// containers and codecs the README claims play. A build missing one still
-/// runs, and the probe is how the gap is seen before a file fails with exit 4.
+/// H.264 and AAC are the committed A/V fixture's codecs, the audio names are
+/// the containers the README claims play, and the rest are the video codecs it
+/// names. A build missing one still runs, and the probe is how the gap is seen
+/// before a file fails with exit 4.
 ///
 /// The lookup is by codec id, like `Media::open`: a distribution may ship the
 /// H.264 decoder under a name other than `h264` (Fedora's free build does),
 /// and the question is whether a stream with that codec can be decoded at all.
-pub fn codecs() -> [Codec; 6] {
+pub fn codecs() -> [Codec; 9] {
     use ffmpeg_next::codec::{Id, decoder};
 
     [
@@ -59,6 +61,9 @@ pub fn codecs() -> [Codec; 6] {
         ("vp9", Id::VP9),
         ("aac", Id::AAC),
         ("opus", Id::OPUS),
+        ("mp3", Id::MP3),
+        ("flac", Id::FLAC),
+        ("vorbis", Id::VORBIS),
     ]
     .map(|(name, id)| Codec {
         name,

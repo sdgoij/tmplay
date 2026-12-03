@@ -12,6 +12,7 @@ pub mod pacer;
 pub mod renderer;
 pub mod stats;
 pub mod status;
+pub mod visual;
 pub mod writer;
 
 pub use clock::Clock;
@@ -21,4 +22,5 @@ pub use pacer::{Decision, decide, frame_time};
 pub use renderer::{ImageEncoding, KittyRenderer, Surface};
 pub use stats::{RenderStats, Stats};
 pub use status::Status;
+pub use visual::{Mode as VisualMode, Visualizer};
 pub use writer::ThreadedSurface;

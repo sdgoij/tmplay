@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use audio::{Output, Playhead};
+use audio::{Analyzer, Output, Playhead};
 use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
@@ -24,6 +24,7 @@ use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{ImageEncoding, KittyRenderer, Surface};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
+use player::visual::{self, Visualizer};
 use player::writer::{ThreadedSurface, spawn_output};
 use terminal::Features;
 use terminal::TerminalSize;
@@ -132,6 +133,10 @@ struct Cli {
         conflicts_with = "probe"
     )]
     protocol: ProtocolArg,
+
+    /// The starting visualisation for a file without video.
+    #[arg(long, value_enum, default_value_t = VizArg::Spectrum, conflicts_with = "probe")]
+    viz: VizArg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -198,6 +203,29 @@ enum ProtocolArg {
     /// Draw with truecolor half blocks, even in a kitty terminal.
     #[value(name = "halfblock")]
     HalfBlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum VizArg {
+    /// Logarithmic frequency bars with falling peak caps.
+    Spectrum,
+    /// The waveform as an oscilloscope trace.
+    Scope,
+    /// A starfield whose speed follows the level.
+    Starfield,
+    /// The container's embedded cover art, when it has one.
+    Cover,
+}
+
+impl From<VizArg> for visual::Mode {
+    fn from(value: VizArg) -> Self {
+        match value {
+            VizArg::Spectrum => Self::Spectrum,
+            VizArg::Scope => Self::Scope,
+            VizArg::Starfield => Self::Starfield,
+            VizArg::Cover => Self::Cover,
+        }
+    }
 }
 
 impl CompressionArg {
@@ -477,6 +505,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             muted: false,
             protocol,
             compression,
+            visual: None,
             size: layout.image_pixels,
         };
         renderer.status(&layout, &status.line())?;
@@ -514,7 +543,16 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     // a missing file (5) or a missing codec (4) is reported on a clean screen.
     let mut media = Media::open(path)?;
     let info = media.info().clone();
-    let source = frame::Size::new(info.width, info.height);
+    if info.video.is_none() && cli.viz == VizArg::Cover && !media.has_cover() {
+        eprintln!("tmplay: this file has no embedded cover; using the spectrum visualisation");
+    }
+    // A file with no video has no source aspect to preserve: the visualisation
+    // fills the whole video area, and a resize recomputes that area.
+    let video = info.video.is_some();
+    let source = match &info.video {
+        Some(video) => frame::Size::new(video.width, video.height),
+        None => frame::Size::new(16, 9),
+    };
 
     let raw = RawMode::enable()?;
     let reader = InputReader::spawn()?;
@@ -540,7 +578,8 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         .cell_size
         .or_else(|| probed.capabilities.cell_metrics())
         .unwrap_or(CellMetrics::FALLBACK);
-    let options = LayoutOptions::new(!cli.no_status, cli.scale.into()).with_max_pixels(cli.max_pixels);
+    let options = LayoutOptions::new(!cli.no_status, if video { cli.scale.into() } else { Scale::Stretch })
+        .with_max_pixels(cli.max_pixels);
     let terminal = TerminalSize::cells(fallback.columns, fallback.rows);
     let layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
@@ -564,7 +603,10 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     {
         output.set_muted(true);
     }
-    media.start(layout.image_pixels, audio.is_some())?;
+    // An audio-only file keeps decoding even with no device: the analyser is
+    // what draws the screen, and a silent visualisation is still a playback.
+    let with_audio = info.audio.is_some() && (audio.is_some() || !video);
+    media.start(layout.image_pixels, with_audio)?;
 
     let label = path
         .file_name()
@@ -717,6 +759,7 @@ const HELP: &[&str] = &[
     "space       pause",
     "m           mute",
     "left/right  seek 5 s",
+    "v           next visual",
     "?           close help",
 ];
 
@@ -784,9 +827,12 @@ impl Master {
     }
 }
 
-/// The audio ring and what has been decoded but not yet queued.
+/// The audio ring, its analyser, and what has been decoded but not yet queued.
 struct AudioFeed {
     output: Option<Output>,
+    /// The visualisation's input. An audio-only file needs it even with no
+    /// device, so it is independent of `output`.
+    analyzer: Option<Analyzer>,
     pending: Option<AudioChunk>,
     /// Samples of `pending` already accepted by the ring.
     offset: usize,
@@ -795,12 +841,13 @@ struct AudioFeed {
 }
 
 impl AudioFeed {
-    fn new(output: Option<Output>, muted: bool) -> Self {
+    fn new(output: Option<Output>, muted: bool, analyze: bool) -> Self {
         if let Some(output) = &output {
             output.set_muted(muted);
         }
         Self {
             awaiting_base: output.is_some(),
+            analyzer: analyze.then(Analyzer::new),
             output,
             pending: None,
             offset: 0,
@@ -815,10 +862,33 @@ impl AudioFeed {
         self.output.as_ref().and_then(Output::take_failure)
     }
 
+    /// How much audio the device still has queued.
+    fn buffered(&self) -> Duration {
+        self.output.as_ref().map_or(Duration::ZERO, Output::buffered)
+    }
+
+    /// Whether an audio-only playback has consumed every chunk it decoded.
+    /// A device-backed playback also has to empty the ring.
+    fn drained(&self) -> bool {
+        self.pending.is_none() && self.buffered().is_zero()
+    }
+
+    /// The analyser's latest levels and wave, or empty when there is no
+    /// visualisation.
+    fn analysis(&self) -> (&[u8], [i8; audio::WAVE_SAMPLES]) {
+        match &self.analyzer {
+            Some(analyzer) => (analyzer.bands().as_slice(), analyzer.wave()),
+            None => (&[], [0; audio::WAVE_SAMPLES]),
+        }
+    }
+
     /// Drops queued audio; a seek must not play the old position.
     fn discard(&mut self) {
         if let Some(output) = &self.output {
             let _ = output.discard();
+        }
+        if let Some(analyzer) = &mut self.analyzer {
+            analyzer.reset();
         }
         self.pending = None;
         self.offset = 0;
@@ -828,6 +898,7 @@ impl AudioFeed {
     fn feed(&mut self, media: &Media, master: &mut Master) -> Result<(), Failure> {
         let Self {
             output,
+            analyzer,
             pending,
             offset,
             awaiting_base,
@@ -836,14 +907,43 @@ impl AudioFeed {
         let Some(output) = output.as_mut() else {
             // The thread only decodes audio while a device exists, but a device
             // lost mid-playback leaves chunks in the queue: discard them so the
-            // video queue is not starved.
-            while let Poll::Ready(_) = media.audio(Duration::ZERO) {}
-            return Ok(());
+            // video queue is not starved. An audio-only playback instead feeds
+            // them to the analyser, paced against the clock: without a device
+            // there is nothing else to throttle the decode thread, and the
+            // visualisation would jump to the end of the file.
+            if analyzer.is_none() {
+                while let Poll::Ready(_) = media.audio(Duration::ZERO) {}
+                return Ok(());
+            }
+            let horizon = analysis_horizon(master.now());
+            loop {
+                if pending.is_none() {
+                    match media.audio(Duration::ZERO) {
+                        Poll::Ready(chunk) => *pending = Some(chunk),
+                        Poll::Failed(error) => return Err(Failure::from(error)),
+                        Poll::Empty => return Ok(()),
+                    }
+                }
+                if pending
+                    .as_ref()
+                    .is_some_and(|chunk| !analysable(chunk.pts_nanos, horizon))
+                {
+                    return Ok(());
+                }
+                if let Some(chunk) = pending.take()
+                    && let Some(analyzer) = analyzer.as_mut()
+                {
+                    analyzer.push(&chunk.samples);
+                }
+            }
         };
 
         loop {
             if let Some(chunk) = pending.take() {
                 let accepted = output.push(&chunk.samples[*offset..]);
+                if let Some(analyzer) = analyzer.as_mut() {
+                    analyzer.push(&chunk.samples[*offset..*offset + accepted]);
+                }
                 *offset = offset.saturating_add(accepted);
                 if *offset < chunk.samples.len() {
                     // The ring is full; the rest is retried next iteration.
@@ -871,6 +971,17 @@ impl AudioFeed {
     }
 }
 
+/// The latest stream time the analyser may run ahead of the clock. Without a
+/// device nothing else throttles the decode thread, so this is what keeps an
+/// audio-only visualisation at wall speed.
+fn analysis_horizon(now: Duration) -> u64 {
+    u64::try_from(now.saturating_add(AUDIO_HIGH).as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn analysable(pts_nanos: u64, horizon: u64) -> bool {
+    pts_nanos <= horizon
+}
+
 /// The file playback loop.
 struct Player<'a> {
     cli: &'a Cli,
@@ -889,6 +1000,10 @@ struct Player<'a> {
     pending: Option<VideoFrame>,
     last_shown: Option<Duration>,
     first_video: bool,
+    /// The audio visualisation, when the file has no video stream.
+    visual: Option<Visualizer>,
+    /// The frame index the visualisation draws; it drives the scan line.
+    visual_tick: u64,
     frames: u64,
     drops: u64,
 }
@@ -907,10 +1022,13 @@ impl<'a> Player<'a> {
             Some(output) => Master::Audio(output.playhead()),
             None => Master::wall(Duration::ZERO),
         };
+        let analyze = presentation.info.video.is_none();
+        let cover = media.take_cover();
+        let visual = analyze.then(|| Visualizer::with_cover(cli.viz.into(), cover));
         Self {
             cli,
             media,
-            audio: AudioFeed::new(audio, cli.mute),
+            audio: AudioFeed::new(audio, cli.mute, analyze),
             master,
             presentation,
             reader,
@@ -924,6 +1042,8 @@ impl<'a> Player<'a> {
             pending: None,
             last_shown: None,
             first_video: true,
+            visual,
+            visual_tick: 0,
             frames: 0,
             drops: 0,
         }
@@ -941,7 +1061,21 @@ impl<'a> Player<'a> {
     }
 
     fn run(&mut self) -> Result<Option<String>, Failure> {
-        let rate = self.presentation.info.frame_rate.unwrap_or(FrameRate::FALLBACK);
+        if self.visual.is_some() {
+            self.run_visual()
+        } else {
+            self.run_video()
+        }
+    }
+
+    fn run_video(&mut self) -> Result<Option<String>, Failure> {
+        let rate = self
+            .presentation
+            .info
+            .video
+            .as_ref()
+            .and_then(|video| video.frame_rate)
+            .unwrap_or(FrameRate::FALLBACK);
         let interval = rate.interval();
         let cap = Duration::from_nanos(1_000_000_000 / u64::from(self.cli.fps));
         let mut warning = None;
@@ -1029,6 +1163,90 @@ impl<'a> Player<'a> {
         }
 
         Ok(warning)
+    }
+
+    /// The audio-only loop: render the visualisation at `--fps`, whether or
+    /// not a device is present.
+    fn run_visual(&mut self) -> Result<Option<String>, Failure> {
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(self.cli.fps.max(1)));
+        let mut next = Instant::now();
+        let mut warning = None;
+
+        loop {
+            self.resize()?;
+
+            if let Some(target) = self.seek_to.take() {
+                let target = clamp_position(target, self.presentation.info.duration);
+                self.seek(target);
+                next = Instant::now();
+            }
+
+            if let Some(failure) = self.audio.take_failure() {
+                warning = Some(format!("the audio device failed ({failure}); continuing without sound"));
+                self.degrade();
+            }
+
+            if !self.paused {
+                self.audio.feed(self.media, &mut self.master)?;
+            }
+
+            let now = Instant::now();
+            let timeout = if self.paused {
+                INPUT_POLL
+            } else {
+                next.saturating_duration_since(now).min(INPUT_POLL)
+            };
+            if self.handle_input(timeout)? {
+                break;
+            }
+            if self.paused || Instant::now() < next {
+                continue;
+            }
+
+            // Let the device finish the ring, or the analyser finish the
+            // queue, before ending: stopping early cuts audible audio or the
+            // last band of the visualisation. Without a device the wall clock
+            // is the length authority, because the decode thread can queue a
+            // short file long before its playing time has elapsed; at least one
+            // frame is always drawn.
+            let at_end = self.audio.enabled()
+                || self
+                    .presentation
+                    .info
+                    .duration
+                    .is_none_or(|duration| self.master.now() >= duration);
+            if self.frames > 0 && at_end && self.media.finished() && self.audio.drained() {
+                if self.cli.r#loop {
+                    self.seek_to = Some(Duration::ZERO);
+                    next = Instant::now();
+                    continue;
+                }
+                break;
+            }
+
+            self.render_visual()?;
+            self.frames = self.frames.saturating_add(1);
+            self.visual_tick = self.visual_tick.wrapping_add(1);
+            self.write_status()?;
+
+            // Coalesce missed deadlines instead of rendering faster than
+            // `--fps` to catch up.
+            next = next.checked_add(interval).unwrap_or_else(|| Instant::now() + interval);
+            if next < Instant::now() {
+                next = Instant::now();
+            }
+        }
+
+        Ok(warning)
+    }
+
+    fn render_visual(&mut self) -> Result<(), Failure> {
+        let (bands, wave) = self.audio.analysis();
+        let Some(visual) = &mut self.visual else {
+            return Ok(());
+        };
+        let frame = visual.render(self.presentation.layout.image_pixels, bands, &wave, self.visual_tick)?;
+        Ok(self.renderer.render(&frame, &self.presentation.layout)?)
     }
 
     /// Recomputes the layout when the terminal changed, and restarts the
@@ -1161,21 +1379,24 @@ impl<'a> Player<'a> {
             ),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
+        let fps = self
+            .presentation
+            .info
+            .video
+            .as_ref()
+            .and_then(|video| video.frame_rate)
+            .map_or(self.cli.fps, FrameRate::fps)
+            .min(self.cli.fps);
         let status = Status {
             label: self.presentation.label.clone(),
             elapsed: self.master.now(),
             duration: self.presentation.info.duration,
-            fps: self
-                .presentation
-                .info
-                .frame_rate
-                .unwrap_or(FrameRate::FALLBACK)
-                .fps()
-                .min(self.cli.fps),
+            fps,
             paused: self.paused,
             muted: self.muted,
             protocol,
             compression,
+            visual: self.visual.as_ref().map(|visual| visual.mode().name()),
             size: self.presentation.layout.image_pixels,
         };
         Ok(self.renderer.status(&self.presentation.layout, &status.line())?)
@@ -1224,6 +1445,12 @@ impl<'a> Player<'a> {
                 self.write_status()?;
             }
             Action::Help => self.open_help()?,
+            Action::NextVisual => {
+                if let Some(visual) = &mut self.visual {
+                    visual.next_mode();
+                    self.write_status()?;
+                }
+            }
             Action::Seek(seconds) => {
                 let position = self.master.now();
                 let step = Duration::from_secs(seconds.unsigned_abs());
@@ -1247,6 +1474,7 @@ enum Action {
     TogglePause,
     ToggleMute,
     Help,
+    NextVisual,
     Seek(i64),
 }
 
@@ -1258,6 +1486,7 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
             Key::Char('q') | Key::Escape | Key::CtrlC => return Action::Quit,
             Key::Char(' ') => result = Action::TogglePause,
             Key::Char('m') => result = Action::ToggleMute,
+            Key::Char('v') => result = Action::NextVisual,
             Key::Char('?') => result = Action::Help,
             Key::Left => result = Action::Seek(-SEEK_STEP),
             Key::Right => result = Action::Seek(SEEK_STEP),
@@ -1359,7 +1588,7 @@ impl From<kitty::EncodeError> for Failure {
 impl From<MediaError> for Failure {
     fn from(error: MediaError) -> Self {
         let code = match &error {
-            MediaError::Open { .. } | MediaError::NoVideoStream { .. } => 5,
+            MediaError::Open { .. } | MediaError::NoStream { .. } => 5,
             MediaError::CodecUnavailable { .. }
             | MediaError::Decoder { .. }
             | MediaError::Decode { .. }
@@ -1524,6 +1753,7 @@ mod tests {
         assert_eq!(action(&mut parser, b"q"), Action::Quit);
         assert_eq!(action(&mut parser, b" "), Action::TogglePause);
         assert_eq!(action(&mut parser, b"m"), Action::ToggleMute);
+        assert_eq!(action(&mut parser, b"v"), Action::NextVisual);
         assert_eq!(action(&mut parser, b"?"), Action::Help);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
@@ -1535,6 +1765,28 @@ mod tests {
         assert!(cli.mute);
         assert!(Cli::try_parse_from(["tmplay", "--demo", "--mute"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--mute"]).is_err());
+    }
+
+    #[test]
+    fn a_file_parses_the_visualisation() {
+        let cli = Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "scope"]).expect("a visualisation");
+        assert_eq!(cli.viz, VizArg::Scope);
+        assert_eq!(visual::Mode::from(cli.viz), visual::Mode::Scope);
+        let cover = Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "cover"]).expect("a cover");
+        assert_eq!(cover.viz, VizArg::Cover);
+        assert!(Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "bars"]).is_err());
+    }
+
+    #[test]
+    fn the_analyser_does_not_run_far_ahead_of_the_clock() {
+        let horizon = analysis_horizon(Duration::ZERO);
+        assert!(analysable(0, horizon));
+        assert!(analysable(100_000_000, horizon));
+        assert!(!analysable(200_000_000, horizon));
+
+        let later = analysis_horizon(Duration::from_millis(500));
+        assert!(analysable(600_000_000, later));
+        assert!(!analysable(700_000_000, later));
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! The media layer's error type.
 //!
 //! The variants are what the binary maps to exit codes: an unreadable file or
-//! a container without a video stream is 5, and a missing or failing decoder is
-//! 4 (see `docs/plan.md`).
+//! a container with neither audio nor video stream is 5, and a missing or
+//! failing decoder is 4 (see `docs/plan.md`).
 
 use ffmpeg_next as ffmpeg;
 
@@ -17,8 +17,8 @@ pub enum MediaError {
     Init { message: String },
     /// The container could not be opened or read.
     Open { path: PathBuf, message: String },
-    /// The container opened but has no usable video stream.
-    NoVideoStream { path: PathBuf },
+    /// The container opened but has no usable audio or video stream.
+    NoStream { path: PathBuf },
     /// No decoder for the stream's codec is compiled into this FFmpeg.
     CodecUnavailable { codec: String },
     /// A decoder exists but could not be opened for this stream.
@@ -51,8 +51,8 @@ impl MediaError {
         }
     }
 
-    pub(crate) fn no_video_stream(path: &Path) -> Self {
-        Self::NoVideoStream {
+    pub(crate) fn no_stream(path: &Path) -> Self {
+        Self::NoStream {
             path: path.to_path_buf(),
         }
     }
@@ -91,8 +91,8 @@ impl fmt::Display for MediaError {
             Self::Open { path, message } => {
                 write!(formatter, "cannot open {}: {message}", path.display())
             }
-            Self::NoVideoStream { path } => {
-                write!(formatter, "{} has no video stream", path.display())
+            Self::NoStream { path } => {
+                write!(formatter, "{} has no audio or video stream", path.display())
             }
             Self::CodecUnavailable { codec } => {
                 write!(formatter, "no decoder for {codec} is linked into this FFmpeg build")
@@ -137,8 +137,8 @@ mod tests {
 
     #[test]
     fn a_missing_stream_names_the_file() {
-        let error = MediaError::no_video_stream(Path::new("clip.mkv"));
-        assert_eq!(error.to_string(), "clip.mkv has no video stream");
+        let error = MediaError::no_stream(Path::new("clip.mkv"));
+        assert_eq!(error.to_string(), "clip.mkv has no audio or video stream");
     }
 
     #[test]

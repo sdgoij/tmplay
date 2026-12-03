@@ -10,12 +10,14 @@
 // A test may `expect` with a message; production code may not.
 #![allow(clippy::expect_used)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use testkit::FakeTerminal;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/testsrc/testsrc.mp4");
 const AV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
+const AUDIO_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
+const COVER_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone-cover.mp3");
 
 #[test]
 fn a_file_places_frames_and_deletes_the_image() {
@@ -90,6 +92,134 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
     );
     // Paused before the quit for the reason the first case gives: the pty loses
     // the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
+fn an_audio_file_draws_a_visualisation_and_deletes_it() {
+    // `--mute` keeps a real device quiet; a host without one warns once and
+    // draws on wall time, which is the same loop.
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[AUDIO_FIXTURE, "--mute", "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"a=T", Duration::from_secs(10)),
+        "the audio file never drew a frame: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"viz:spectrum", Duration::from_secs(10)),
+        "no visualisation status row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"v").expect("the next-visual key");
+    assert!(
+        terminal.pump_until(b"viz:scope", Duration::from_secs(10)),
+        "the key did not change the visualisation: {}",
+        terminal.captured_text()
+    );
+
+    // Pause before quitting for the reason the video cases give: the pty loses
+    // the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
+fn an_audio_file_takes_its_playing_time_to_end() {
+    // No key is sent and no loop is requested: the child must end the one-second
+    // fixture on its own. A device-backed run plays the ring dry; a host with no
+    // device paces the analyser against the wall clock. Either way, an
+    // immediate exit would mean the decode raced ahead of the playback.
+    let started = Instant::now();
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[AUDIO_FIXTURE, "--mute"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"a=T", Duration::from_secs(10)),
+        "the audio file never drew a frame: {}",
+        terminal.captured_text()
+    );
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player exits");
+    let output = terminal.captured_text();
+    let played = started.elapsed();
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(
+        played >= Duration::from_millis(400),
+        "the one-second file ended after {played:?}"
+    );
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
+fn a_cover_art_file_offers_the_cover_visualisation() {
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[COVER_FIXTURE, "--mute", "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"viz:spectrum", Duration::from_secs(10)),
+        "no visualisation status row: {}",
+        terminal.captured_text()
+    );
+
+    // Spectrum -> scope -> starfield -> cover. The wait between keys keeps the
+    // parser from folding several `v` events into one action.
+    for needle in [&b"viz:scope"[..], &b"viz:starfield"[..], &b"viz:cover"[..]] {
+        terminal.send(b"v").expect("the next-visual key");
+        assert!(
+            terminal.pump_until(needle, Duration::from_secs(10)),
+            "no {} row: {}",
+            String::from_utf8_lossy(needle),
+            terminal.captured_text()
+        );
+    }
+
     terminal.send(b" ").expect("the pause key");
     assert!(
         terminal.pump_until(b" paused ", Duration::from_secs(10)),

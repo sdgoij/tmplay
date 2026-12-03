@@ -64,11 +64,16 @@ impl AudioTrack {
         if decoder::find(id).is_none() {
             return Err(MediaError::codec_unavailable(codec));
         }
-        let decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
+        let mut decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
             .map_err(|error| MediaError::decoder(codec, error))?
             .decoder()
             .audio()
             .map_err(|error| MediaError::decoder(codec, error))?;
+        // Encoders put a delay (or padding) at the start of a stream; the
+        // decoder drops those samples and shifts the first frame's PTS. Without
+        // the packet timebase it cannot do that shift and warns, then drops the
+        // PTS.
+        decoder.set_packet_time_base(time_base);
 
         Ok(Self {
             stream,
@@ -133,6 +138,7 @@ impl AudioTrack {
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
                     let pts_nanos = self.pts_nanos(&decoded);
+                    name_layout(&mut decoded);
                     if self.emit(filter, &decoded, pts_nanos, queue)? {
                         emitted = emitted.saturating_add(1);
                     }
@@ -282,9 +288,10 @@ impl AudioFilter {
 
     fn ensure(&mut self, decoded: &ffmpeg::frame::Audio) -> Result<&mut Resampler, MediaError> {
         let format = decoded.format();
-        // A decoder that does not name its layout still names a channel count.
+        // `name_layout` has already filled an unnamed layout; this fallback is
+        // for a caller that reaches the filter some other way.
         let layout = match decoded.channel_layout() {
-            layout if layout.channels() > 0 => layout,
+            layout if !layout.is_empty() => layout,
             _ => ChannelLayout::default(i32::from(decoded.channels().max(1))),
         };
         let rate = decoded.rate();
@@ -349,6 +356,18 @@ impl Resampler {
     }
 }
 
+/// Fills a frame's channel layout when the decoder only named a channel count.
+///
+/// A PCM stream often reports `channels = 1` with an empty mask. `swresample`
+/// normalises the empty mask for its own context and then treats every incoming
+/// frame as "input changed", so the frame has to carry the named layout too.
+fn name_layout(decoded: &mut ffmpeg::frame::Audio) {
+    if decoded.channel_layout().is_empty() {
+        let channels = decoded.channels().max(1);
+        decoded.set_channel_layout(ChannelLayout::default(i32::from(channels)));
+    }
+}
+
 /// An allocated output frame for the resampler, in the device's format.
 fn output_frame(samples: usize) -> ffmpeg::frame::Audio {
     ffmpeg::frame::Audio::new(Sample::F32(Type::Packed), samples.max(1), ChannelLayout::STEREO)
@@ -392,5 +411,23 @@ mod tests {
     fn a_seek_that_lands_inside_a_chunk_skips_its_leading_samples() {
         // 10 ms into the clip is 480 frames; seeking to 20 ms skips 480.
         assert_eq!(frames_between(10_000_000, 20_000_000), 480);
+    }
+
+    #[test]
+    fn the_decoder_keeps_the_stream_packet_timebase() {
+        crate::init().expect("init");
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/audio/tone.mp3");
+        let input = ffmpeg::format::input(&path).expect("the fixture opens");
+        let stream = input
+            .streams()
+            .best(ffmpeg::media::Type::Audio)
+            .expect("an audio stream");
+        let time_base = stream.time_base();
+
+        let track = AudioTrack::new(stream.index(), stream.parameters(), time_base).expect("the track");
+
+        // Without this the decoder cannot shift a frame past skipped or
+        // discarded samples, and it drops the timestamp with a warning.
+        assert_eq!(track.decoder.packet_time_base(), time_base);
     }
 }

@@ -110,9 +110,9 @@ unsafe_code = "deny"
 # visible in review; convert them as the crates land.
 unwrap_used = "warn"
 expect_used = "warn"
-# Timestamps, geometry and frame pacing are integer or rational. Audio DSP is
-# the only place a float is allowed, and that crate will carry a scoped allow
-# with the reason (ADR 004).
+# Timestamps, geometry and frame pacing are integer or rational. The audio
+# analysis is the only place a float is allowed, and its crate carries a
+# module-scoped allow with the reason (ADR 004).
 float_arithmetic = "deny"
 
 # MSVC refuses a program database larger than 4 GB (LNK1140). Line tables keep a

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ffmpeg::codec::Parameters;
 use ffmpeg::format::context::Input;
+use ffmpeg::format::stream::Disposition;
 use ffmpeg::packet::side_data::Type as SideDataType;
 use ffmpeg::{Rational, media};
 use ffmpeg_next as ffmpeg;
@@ -36,33 +37,27 @@ pub(crate) struct AudioStream {
 
 pub(crate) struct Streams {
     pub duration: Option<Duration>,
-    pub video: VideoStream,
+    pub video: Option<VideoStream>,
     pub audio: Option<AudioStream>,
 }
 
 /// Finds the streams to play.
 ///
-/// The best video stream is mandatory; a container without one is exit 5. The
-/// best audio stream is optional, and its absence is not an error: a video-only
-/// file plays with the monotonic clock (ADR 004).
+/// Either stream may be absent: an audio-only file plays with visualisations,
+/// and a video-only file plays with the monotonic clock (ADR 004). A container
+/// with neither is exit 5.
 pub(crate) fn probe(input: &Input, path: &Path) -> Result<Streams, MediaError> {
     let duration = container_duration(input);
 
-    let video = {
-        let stream = input
-            .streams()
-            .best(media::Type::Video)
-            .ok_or_else(|| MediaError::no_video_stream(path))?;
-        VideoStream {
-            index: stream.index(),
-            parameters: stream.parameters(),
-            time_base: stream.time_base(),
-            // `avg_frame_rate` is the presentation rate for a variable-rate
-            // file; `r_frame_rate` is the decoder's ceiling and the fallback.
-            rate: FrameRate::from_rational(stream.avg_frame_rate()).or_else(|| FrameRate::from_rational(stream.rate())),
-            rotation: stream_rotation(&stream),
-        }
-    };
+    let video = video_stream(input).map(|stream| VideoStream {
+        index: stream.index(),
+        parameters: stream.parameters(),
+        time_base: stream.time_base(),
+        // `avg_frame_rate` is the presentation rate for a variable-rate
+        // file; `r_frame_rate` is the decoder's ceiling and the fallback.
+        rate: FrameRate::from_rational(stream.avg_frame_rate()).or_else(|| FrameRate::from_rational(stream.rate())),
+        rotation: stream_rotation(&stream),
+    });
 
     let audio = input.streams().best(media::Type::Audio).map(|stream| AudioStream {
         index: stream.index(),
@@ -70,7 +65,38 @@ pub(crate) fn probe(input: &Input, path: &Path) -> Result<Streams, MediaError> {
         time_base: stream.time_base(),
     });
 
+    if video.is_none() && audio.is_none() {
+        return Err(MediaError::no_stream(path));
+    }
+
     Ok(Streams { duration, video, audio })
+}
+
+/// The video stream to decode, if the container has a real one.
+///
+/// An audio file with embedded cover art carries the picture as a video stream
+/// with the `attached_pic` disposition. Playing it as video would show one
+/// frame and then leave the status row at that frame's clock value while the
+/// audio continues; the right behaviour is to treat the file as audio-only.
+/// `best` preserves FFmpeg's selection for normal containers, and the scan
+/// only steps in when the best stream is the attached picture (or there is no
+/// best stream).
+fn video_stream(input: &Input) -> Option<ffmpeg::Stream<'_>> {
+    match input.streams().best(media::Type::Video) {
+        Some(stream) if !is_attached_picture(&stream) => Some(stream),
+        _ => input
+            .streams()
+            .find(|stream| stream.parameters().medium() == media::Type::Video && !is_attached_picture(stream)),
+    }
+}
+
+/// The container's attached picture, if it has one.
+pub(crate) fn attached_picture(input: &Input) -> Option<ffmpeg::Stream<'_>> {
+    input.streams().find(is_attached_picture)
+}
+
+fn is_attached_picture(stream: &ffmpeg::Stream<'_>) -> bool {
+    stream.disposition().contains(Disposition::ATTACHED_PIC)
 }
 
 /// `avformat` reports an input's duration in `AV_TIME_BASE` units, which are

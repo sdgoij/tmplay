@@ -73,7 +73,7 @@ fn the_probe_names_the_audio_stream() {
     assert_eq!(audio.rate, 44_100);
     assert_eq!(audio.channels, 2);
     assert_eq!(audio.codec, "aac");
-    assert_eq!(info.video_codec, "h264");
+    assert_eq!(info.video.as_ref().expect("a video stream").codec, "h264");
 }
 
 #[test]

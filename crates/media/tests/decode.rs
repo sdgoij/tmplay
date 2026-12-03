@@ -45,12 +45,13 @@ fn settle(media: &Media) {
 fn the_fixture_probes_as_a_ten_frame_clip() {
     let media = Media::open(fixture("testsrc/testsrc.mp4")).expect("the fixture opens");
     let info = media.info();
+    let video = info.video.as_ref().expect("a video stream");
 
-    assert_eq!(info.width, 160);
-    assert_eq!(info.height, 90);
-    assert_eq!(info.frame_rate, Some(FrameRate::new(10, 1).expect("a rate")));
-    assert_eq!(info.rotation, Rotation::None);
-    assert_eq!(info.video_codec, "h264");
+    assert_eq!(video.width, 160);
+    assert_eq!(video.height, 90);
+    assert_eq!(video.frame_rate, Some(FrameRate::new(10, 1).expect("a rate")));
+    assert_eq!(video.rotation, Rotation::None);
+    assert_eq!(video.codec, "h264");
     assert_eq!(info.audio, None);
 
     let duration = info.duration.expect("a container duration");
@@ -151,12 +152,13 @@ fn a_finished_playback_restarts_from_a_seek() {
 fn a_display_matrix_swaps_the_display_geometry() {
     let mut media = Media::open(fixture("testsrc/rotated.mp4")).expect("the rotated fixture opens");
     let info = media.info();
+    let video = info.video.as_ref().expect("a video stream");
 
     // `-display_rotation 90` writes a counter-clockwise matrix, so the frame is
     // turned 270 degrees clockwise to display upright.
-    assert_eq!(info.rotation, Rotation::Clockwise270);
-    assert_eq!(info.width, 90);
-    assert_eq!(info.height, 160);
+    assert_eq!(video.rotation, Rotation::Clockwise270);
+    assert_eq!(video.width, 90);
+    assert_eq!(video.height, 160);
 
     let target = Size::new(45, 80);
     media.start(target, false).expect("the decode thread starts");
