@@ -28,7 +28,12 @@ pub use video::VideoFrame;
 ///
 /// [`Media::open`] calls this itself; the binary calls it before it touches
 /// the terminal so a link-level failure is reported on a clean screen.
+///
+/// FFmpeg's logger writes to stderr, which is the same terminal the player
+/// owns, so it is silenced: a warning during a mid-session open would land in
+/// the picture, and every failure the player cares about is a [`MediaError`].
 pub fn init() -> Result<(), MediaError> {
+    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Quiet);
     ffmpeg_next::init().map_err(|error| MediaError::Init {
         message: error.to_string(),
     })
@@ -103,6 +108,15 @@ mod tests {
     fn initialisation_is_idempotent() {
         init().expect("the first init");
         init().expect("the second init");
+    }
+
+    #[test]
+    fn the_ffmpeg_logger_is_silenced() {
+        init().expect("init");
+        assert_eq!(
+            ffmpeg_next::util::log::get_level().expect("a log level"),
+            ffmpeg_next::util::log::Level::Quiet
+        );
     }
 
     #[test]

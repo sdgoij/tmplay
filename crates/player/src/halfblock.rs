@@ -14,7 +14,7 @@ use frame::{Frame as PixelFrame, Grid, PixelFormat, Size};
 use terminal::TerminalSize;
 
 use crate::layout::{Layout, LayoutOptions};
-use crate::renderer::{Surface, count, write_overlay, write_status};
+use crate::renderer::{CLEAR_SCREEN, Surface, count, write_overlay, write_status};
 use crate::stats::RenderStats;
 
 /// Half a character cell is one pixel, so the decoder's rectangle has the
@@ -220,6 +220,17 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         Ok(())
     }
 
+    fn reset(&mut self) -> io::Result<()> {
+        self.previous = None;
+        self.shown = None;
+        let writing = Instant::now();
+        self.writer.write_all(CLEAR_SCREEN)?;
+        self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
+        self.bytes = self.bytes.saturating_add(count(CLEAR_SCREEN.len()));
+        Ok(())
+    }
+
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
         self.shown = None;
         self.previous = None;
@@ -363,6 +374,24 @@ mod tests {
         renderer.clear().expect("a clear");
         sink.clear();
 
+        renderer.render(&frame(), &layout).expect("the same frame");
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert_eq!(text.matches('▀').count() + text.matches('█').count(), 4);
+    }
+
+    #[test]
+    fn a_reset_erases_the_screen_and_forces_a_full_repaint() {
+        let layout = example();
+        let sink = Recorder::default();
+        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        renderer.render(&frame(), &layout).expect("a frame");
+        sink.clear();
+
+        renderer.reset().expect("a reset");
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert!(text.contains("\x1b[2J"), "the screen is erased: {text:?}");
+
+        sink.clear();
         renderer.render(&frame(), &layout).expect("the same frame");
         let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
         assert_eq!(text.matches('▀').count() + text.matches('█').count(), 4);

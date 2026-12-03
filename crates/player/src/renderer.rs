@@ -36,6 +36,10 @@ pub trait Surface {
     fn status(&mut self, layout: &Layout, text: &str) -> io::Result<()>;
     /// Erases the picture. Safe to call when nothing is shown.
     fn clear(&mut self) -> io::Result<()>;
+    /// Erases the picture and every text row. A resize uses this because the
+    /// status row's address moves with the geometry, so `clear` alone would
+    /// leave the old one on screen.
+    fn reset(&mut self) -> io::Result<()>;
     /// Erases the video area and writes `lines` centred in it. An empty slice
     /// just erases, which is how the help panel closes.
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
@@ -213,6 +217,18 @@ impl<W: Write> KittyRenderer<W> {
         self.shown = false;
         Ok(())
     }
+
+    /// Deletes the image and erases the screen, so a status row written at the
+    /// old geometry cannot survive at a new one.
+    pub fn reset(&mut self) -> io::Result<()> {
+        self.clear()?;
+        let writing = Instant::now();
+        self.writer.write_all(CLEAR_SCREEN)?;
+        self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
+        self.bytes = self.bytes.saturating_add(count(CLEAR_SCREEN.len()));
+        Ok(())
+    }
 }
 
 impl<W: Write> Surface for KittyRenderer<W> {
@@ -226,6 +242,10 @@ impl<W: Write> Surface for KittyRenderer<W> {
 
     fn clear(&mut self) -> io::Result<()> {
         KittyRenderer::clear(self)
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        KittyRenderer::reset(self)
     }
 
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
@@ -255,6 +275,11 @@ impl<W: Write> Surface for KittyRenderer<W> {
 pub(crate) fn count(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
+
+/// Resets the colours, erases the whole screen and homes the cursor. The first
+/// frame and the status row place themselves absolutely, so the home is only
+/// for a clean screen.
+pub(crate) const CLEAR_SCREEN: &[u8] = b"\x1b[0m\x1b[2J\x1b[H";
 
 /// Writes the status row, truncated to the terminal width.
 pub(crate) fn write_status<W: Write>(writer: &mut W, layout: &Layout, text: &str) -> io::Result<()> {
@@ -370,6 +395,21 @@ mod tests {
         }
 
         assert_eq!(String::from_utf8_lossy(&writer), "\x1b[24;1H\x1b[2Khello");
+    }
+
+    #[test]
+    fn a_reset_deletes_the_image_and_erases_the_screen() {
+        let layout = layout();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
+            renderer.render(&frame(&layout), &layout).expect("a frame");
+            renderer.reset().expect("a reset");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("a=d,d=I,i=1,q=2"), "the image is deleted: {text:?}");
+        assert!(text.ends_with("\x1b[0m\x1b[2J\x1b[H"), "the screen is erased: {text:?}");
     }
 
     #[test]

@@ -1485,7 +1485,10 @@ impl<'a> Player<'a> {
             return Ok(());
         };
 
-        self.renderer.clear()?;
+        // The status row moves with the geometry; `clear` would leave the old
+        // one behind, so the whole screen is reset before the new layout is
+        // drawn.
+        self.renderer.reset()?;
         self.media.set_target(layout.image_pixels);
         self.presentation.layout = layout;
         self.renderer

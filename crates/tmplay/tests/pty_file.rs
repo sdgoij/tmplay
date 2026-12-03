@@ -324,11 +324,20 @@ fn a_resize_recomputes_the_placement() {
         terminal.captured_text()
     );
 
+    let before_resize = terminal.captured().len();
     terminal.resize(40, 12, (10, 20)).expect("a resize");
     assert!(
         terminal.pump_until(b"c=40,r=11", Duration::from_secs(5)),
         "no frame used the resized layout: {}",
         terminal.captured_text()
+    );
+    // The status row moves with the geometry; the whole screen is erased so the
+    // old row cannot survive at its old address. The session entry also sends
+    // `2J`, so only the bytes written after the resize count.
+    let after_resize = String::from_utf8_lossy(&terminal.captured()[before_resize..]).into_owned();
+    assert!(
+        after_resize.contains("\x1b[2J"),
+        "the resize did not clear the screen: {after_resize}"
     );
 
     terminal.send(b"q").expect("the quit key");

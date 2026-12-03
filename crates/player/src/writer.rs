@@ -64,6 +64,7 @@ enum Job {
     Status { layout: Layout, text: String },
     Overlay { layout: Layout, lines: Vec<String> },
     Clear,
+    Reset,
     SetCompression(Compression),
     SetEncoding(ImageEncoding),
 }
@@ -168,6 +169,11 @@ impl Surface for ThreadedSurface {
 
     fn clear(&mut self) -> io::Result<()> {
         self.synchronise(|| Job::Clear);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        self.synchronise(|| Job::Reset);
         Ok(())
     }
 
@@ -358,6 +364,13 @@ fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>, control: Option<
                 }
                 true
             }
+            Job::Reset => {
+                let _ = inner.reset();
+                if let Some(control) = &control {
+                    let _ = control.barrier();
+                }
+                true
+            }
             Job::SetCompression(compression) => {
                 inner.set_compression(compression);
                 false
@@ -453,6 +466,18 @@ mod tests {
         assert!(next(&mut state).is_none(), "the superseded frame was dropped");
     }
 
+    #[test]
+    fn reset_drops_the_pending_frame() {
+        let mut state = State {
+            frame: Some(frame_job(1)),
+            ..State::default()
+        };
+        state.push_synchronised(Job::Reset);
+
+        assert!(matches!(next(&mut state), Some(Job::Reset)));
+        assert!(next(&mut state).is_none(), "the superseded frame was dropped");
+    }
+
     /// A surface whose `render` blocks until the test releases it, so the test
     /// can prove `render` returns before the writer does.
     struct Blocker {
@@ -486,6 +511,11 @@ mod tests {
 
         fn clear(&mut self) -> io::Result<()> {
             self.log.lock().unwrap_or_else(|error| error.into_inner()).push("clear");
+            Ok(())
+        }
+
+        fn reset(&mut self) -> io::Result<()> {
+            self.log.lock().unwrap_or_else(|error| error.into_inner()).push("reset");
             Ok(())
         }
 

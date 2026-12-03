@@ -313,3 +313,8 @@ Negative:
   which writes zip and reads native paths where GNU tar would take a drive
   letter for a remote host. `just` and CI call the tasks, so there is one
   implementation rather than a shell wrapper and a Rust copy.
+- 2026-12-03: `media::init` sets FFmpeg's logger to `Quiet`. stderr is the
+  same terminal the player owns, so a format warning during a mid-session open
+  (a playlist item's MP3 artwork probe, for example) would overwrite the
+  picture. Every failure the player acts on is already a typed `MediaError`,
+  and `--probe` reports the build's codecs directly.

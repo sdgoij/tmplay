@@ -184,8 +184,9 @@ tests pass.
   terminals before it enters the alternate screen, and reports a usage error
   rather than emitting APC bytes into a log.
 - **A resize is a new geometry, not a stretch.** The image is deleted, the
-  decoder restarts at the current timestamp, and the first frame after the
-  resize is scheduled against the same clock.
+  screen is reset, the decoder restarts at the current timestamp, and the
+  first frame after the resize is scheduled against the same clock. The reset
+  is what stops a status row from surviving at its old address.
 - **Platform code is confined.** `cfg(windows)` and `cfg(unix)` belong to the
   terminal, audio and binary crates. The encoder, geometry, media and player
   logic are platform-independent.
