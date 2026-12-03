@@ -60,8 +60,10 @@ just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
 
 During playback, `q` or Escape quits, Space pauses, `m` mutes, `v` cycles the
-audio visualisation, the left and right arrows seek by five seconds, and `<`
-and `>` move to the previous or next file in the queue. A directory argument
+audio visualisation, the up and down arrows step the volume by five percent
+(a step unmutes, so the change is audible), the left and right arrows seek by
+five seconds, and `<` and `>` move to the previous or next file in the queue.
+A gain below full is named in the status row as `vol:75%`. A directory argument
 is walked for the containers a player expects, to the bottom unless `--depth N`
 stops after N levels (`--depth 0` plays only the named directory), and
 `--shuffle` randomises the order (drawn again on each `--loop` cycle). The

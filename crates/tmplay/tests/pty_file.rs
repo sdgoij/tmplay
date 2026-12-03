@@ -112,6 +112,56 @@ fn an_av_file_plays_through_the_audio_and_monotonic_paths() {
 }
 
 #[test]
+fn the_volume_keys_change_the_status_row() {
+    // `--mute` keeps a real device quiet and gives the case a starting row
+    // without a volume; the first step unmutes, as an audible change should.
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[AV_FIXTURE, "--mute", "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"> av.mp4 ", Duration::from_secs(10)),
+        "no status row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"\x1b[A").expect("the volume-up key");
+    assert!(
+        terminal.pump_until(b"vol:95%", Duration::from_secs(10)),
+        "the volume-up key did not reach the status row: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"\x1b[B").expect("the volume-down key");
+    assert!(
+        terminal.pump_until(b"vol:90%", Duration::from_secs(10)),
+        "the volume-down key did not reach the status row: {}",
+        terminal.captured_text()
+    );
+
+    // Pause before quitting for the reason the other video cases give: the pty
+    // loses the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
 fn an_audio_file_draws_a_visualisation_and_deletes_it() {
     // `--mute` keeps a real device quiet; a host without one warns once and
     // draws on wall time, which is the same loop.

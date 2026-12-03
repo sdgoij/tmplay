@@ -375,6 +375,11 @@ The status row is rebuilt only when a displayed value changes (position,
 duration, state, fps, protocol, compression). It is written with a single
 `CSI <row>;1 H` plus `CSI 2K` and the text, never in the image rectangle.
 
+The up and down arrows step the device gain by five percent and unmute, so
+the change is audible; a gain below full is named in the row as `vol:75%`.
+The gain is applied in the device callback, so it also reaches audio already
+queued in the ring.
+
 Titles, file names and error text are sanitised before they reach the terminal:
 C0/C1 controls and `ESC` are replaced with `?`, and the text is truncated by
 display width with `unicode-width`. Metadata is untrusted input.

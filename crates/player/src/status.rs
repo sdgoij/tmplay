@@ -14,6 +14,8 @@ pub struct Status {
     pub fps: u32,
     pub paused: bool,
     pub muted: bool,
+    /// The device gain percentage; named only when below 100 and not muted.
+    pub volume: u8,
     pub protocol: &'static str,
     pub compression: &'static str,
     /// The audio visualisation, when the file has no video stream.
@@ -22,7 +24,8 @@ pub struct Status {
 }
 
 impl Status {
-    /// `> label mm:ss.t[/mm:ss.t][ paused][ muted]  fps  protocol  compression  WxH`.
+    /// `> label mm:ss.t[/mm:ss.t][ paused][ muted][ vol:NN%][ viz:MODE]  fps
+    /// protocol  compression  WxH`.
     pub fn line(&self) -> String {
         let total = match self.duration {
             Some(duration) => format!("/{}", clock(duration)),
@@ -30,15 +33,21 @@ impl Status {
         };
         let state = if self.paused { " paused" } else { "" };
         let mute = if self.muted { " muted" } else { "" };
+        let volume = if !self.muted && self.volume < 100 {
+            format!(" vol:{}%", self.volume)
+        } else {
+            String::new()
+        };
         let visual = self.visual.map(|mode| format!("  viz:{mode}")).unwrap_or_default();
 
         format!(
-            "> {} {}{}{}{}{}  {} fps  {}  {}  {}x{}",
+            "> {} {}{}{}{}{}{}  {} fps  {}  {}  {}x{}",
             self.label,
             clock(self.elapsed),
             total,
             state,
             mute,
+            volume,
             visual,
             self.fps,
             self.protocol,
@@ -77,6 +86,7 @@ mod tests {
             fps: 30,
             paused: false,
             muted: false,
+            volume: 100,
             protocol: "kitty",
             compression: "zlib",
             visual: None,
@@ -96,6 +106,22 @@ mod tests {
     fn a_muted_status_says_so() {
         let mut value = status(Duration::from_secs(1));
         value.muted = true;
+        assert!(value.line().contains(" muted "), "{}", value.line());
+    }
+
+    #[test]
+    fn a_volume_below_full_is_named() {
+        let mut value = status(Duration::from_secs(1));
+        value.volume = 40;
+        assert!(value.line().contains(" vol:40%"), "{}", value.line());
+    }
+
+    #[test]
+    fn a_muted_status_hides_the_volume() {
+        let mut value = status(Duration::from_secs(1));
+        value.volume = 40;
+        value.muted = true;
+        assert!(!value.line().contains("vol:"), "{}", value.line());
         assert!(value.line().contains(" muted "), "{}", value.line());
     }
 

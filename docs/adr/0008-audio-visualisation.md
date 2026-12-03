@@ -17,8 +17,9 @@ except the audio DSP, so the analysis cannot simply live next to the renderer.
 - `audio::spectrum::Analyzer` owns the transform. It consumes the same
   interleaved f32 stereo the device receives, keeps a 1024-sample Hann-windowed
   history, runs a hand-written radix-2 FFT, and exposes whole-number outputs:
-  32 band levels (`0..=255`) and a quantised waveform (`i8`). The module is the
-  one scoped float allow, and it names the samples it owns.
+  32 band levels (`0..=255`) and a quantised waveform (`i8`). The module is one
+  of the two scoped float allows (the other is the device gain in
+  `output.rs`), and it names the samples it owns.
 - `player::visual` owns the modes and the pixels: spectrum, oscilloscope,
   starfield and cover, all integer arithmetic on the slices the analyser
   returns and on a decoded `frame::Frame`. It sees no `audio` type.
@@ -76,3 +77,11 @@ Negative:
 | Analyse in `player` | Puts float arithmetic outside the audio crate and duplicates the device contract |
 | Link an FFT crate | A new dependency for a 60-line transform that runs 30 times a second |
 | Draw from raw samples only | A waveform is one mode; band levels are what make a spectrum and a starfield react |
+
+## Amendment log
+
+- 2026-12-03: Volume control added a second scoped `float_arithmetic` allow in
+  `crates/audio/src/output.rs`. The device callback scales the interleaved f32
+  stereo it already owns by an integer percentage; the multiply stays in
+  real-time code, reaches samples already queued in the ring, and does not
+  touch the analyser or the playhead. `CONTRIBUTING.md` names both modules.

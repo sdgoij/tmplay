@@ -5,7 +5,12 @@
 //! empty, and counts the frames it actually handed to the device. The decode
 //! side pushes and never blocks; the playhead reads that count (ADR 004).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+// The callback scales the interleaved f32 samples it owns by the requested
+// gain. That multiply is the module's one float operation; the allow is
+// confined here, like the analyser's in `spectrum`.
+#![allow(clippy::float_arithmetic)]
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +42,7 @@ pub struct Output {
     playhead: Playhead,
     failure: Arc<Mutex<Option<String>>>,
     muted: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
     device: String,
 }
 
@@ -78,19 +84,22 @@ impl Output {
         let playhead = Playhead::new(Arc::clone(&consumed), SAMPLE_RATE);
         let failure = Arc::new(Mutex::new(None));
         let muted = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(100));
 
         let callback_consumed = Arc::clone(&consumed);
         let callback_failure = Arc::clone(&failure);
         let callback_consumer = Arc::clone(&consumer);
         let callback_muted = Arc::clone(&muted);
+        let callback_volume = Arc::clone(&volume);
         let stream = device
             .build_output_stream(
                 config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let muted = callback_muted.load(Ordering::Relaxed);
+                    let volume = callback_volume.load(Ordering::Relaxed);
                     match callback_consumer.try_lock() {
                         Ok(mut consumer) => {
-                            deliver(data, &mut consumer, &callback_consumed, muted);
+                            deliver(data, &mut consumer, &callback_consumed, muted, volume);
                         }
                         // The control thread is discarding the ring: this one
                         // buffer is silence, never a blocked audio thread.
@@ -118,6 +127,7 @@ impl Output {
             playhead,
             failure,
             muted,
+            volume,
             device: device_name,
         })
     }
@@ -161,6 +171,19 @@ impl Output {
     /// the audio clock advancing; only the written samples become zero.
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Sets the device gain as a percentage, clamped to `0..=100`.
+    ///
+    /// The callback applies it to each popped sample, so a change reaches
+    /// already-queued audio within the ring's high-water mark.
+    pub fn set_volume(&self, percent: u32) {
+        self.volume.store(percent.min(100), Ordering::Relaxed);
+    }
+
+    /// The current gain percentage.
+    pub fn volume(&self) -> u32 {
+        self.volume.load(Ordering::Relaxed)
     }
 
     pub fn play(&self) -> Result<(), AudioError> {
@@ -224,18 +247,30 @@ fn choose_config(device: &cpal::Device) -> Result<StreamConfig, AudioError> {
     }
 }
 
-/// Drains the ring into `requested`, pads with silence, and counts the frames
-/// the device actually received. Returns those frames.
+/// Drains the ring into `requested`, pads with silence, applies mute and gain,
+/// and counts the frames the device actually received. Returns those frames.
 ///
 /// Muting zeroes the buffer after the pop, so the count (and therefore the
-/// playhead) covers real samples even when nothing is audible.
-fn deliver(requested: &mut [f32], consumer: &mut HeapCons<f32>, consumed: &AtomicU64, muted: bool) -> usize {
+/// playhead) covers real samples even when nothing is audible. Gain scales the
+/// samples it cannot silence; the clock keeps counting the same frames.
+fn deliver(
+    requested: &mut [f32],
+    consumer: &mut HeapCons<f32>,
+    consumed: &AtomicU64,
+    muted: bool,
+    volume: u32,
+) -> usize {
     let written = consumer.pop_slice(requested);
     if written < requested.len() {
         requested[written..].fill(0.0);
     }
     if muted {
         requested.fill(0.0);
+    } else if volume < 100 {
+        let gain = volume as f32 / 100.0;
+        for sample in requested.iter_mut() {
+            *sample *= gain;
+        }
     }
     let frames = written / CHANNELS as usize;
     consumed.fetch_add(frames as u64, Ordering::Relaxed);
@@ -256,7 +291,7 @@ mod tests {
         let consumed = AtomicU64::new(0);
         let mut requested = [9.0; 6];
 
-        let frames = deliver(&mut requested, &mut consumer, &consumed, false);
+        let frames = deliver(&mut requested, &mut consumer, &consumed, false, 100);
 
         assert_eq!(frames, 3);
         assert_eq!(requested, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
@@ -270,7 +305,7 @@ mod tests {
         let consumed = AtomicU64::new(0);
         let mut requested = [9.0; 8];
 
-        let frames = deliver(&mut requested, &mut consumer, &consumed, false);
+        let frames = deliver(&mut requested, &mut consumer, &consumed, false, 100);
 
         assert_eq!(frames, 0);
         assert!(requested.iter().all(|sample| *sample == 0.0));
@@ -285,7 +320,7 @@ mod tests {
         let consumed = AtomicU64::new(0);
         let mut requested = [9.0; 8];
 
-        let frames = deliver(&mut requested, &mut consumer, &consumed, false);
+        let frames = deliver(&mut requested, &mut consumer, &consumed, false, 100);
 
         assert_eq!(frames, 2);
         assert_eq!(requested[..4], [0.25, 0.5, 0.75, 1.0]);
@@ -301,7 +336,52 @@ mod tests {
         let consumed = AtomicU64::new(0);
         let mut requested = [9.0; 4];
 
-        let frames = deliver(&mut requested, &mut consumer, &consumed, true);
+        let frames = deliver(&mut requested, &mut consumer, &consumed, true, 100);
+
+        assert_eq!(frames, 2);
+        assert!(requested.iter().all(|sample| *sample == 0.0));
+        assert_eq!(consumed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn half_volume_scales_the_samples_and_still_counts_them() {
+        let ring = HeapRb::<f32>::new(16);
+        let (mut producer, mut consumer) = ring.split();
+        assert_eq!(producer.push_slice(&[0.5, 0.25, 1.0, 0.5]), 4);
+        let consumed = AtomicU64::new(0);
+        let mut requested = [9.0; 4];
+
+        let frames = deliver(&mut requested, &mut consumer, &consumed, false, 50);
+
+        assert_eq!(frames, 2);
+        assert_eq!(requested, [0.25, 0.125, 0.5, 0.25]);
+        assert_eq!(consumed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn zero_volume_is_silence_but_the_frames_still_count() {
+        let ring = HeapRb::<f32>::new(16);
+        let (mut producer, mut consumer) = ring.split();
+        assert_eq!(producer.push_slice(&[0.5, 0.5, 0.25, 0.25]), 4);
+        let consumed = AtomicU64::new(0);
+        let mut requested = [9.0; 4];
+
+        let frames = deliver(&mut requested, &mut consumer, &consumed, false, 0);
+
+        assert_eq!(frames, 2);
+        assert!(requested.iter().all(|sample| *sample == 0.0));
+        assert_eq!(consumed.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn muting_wins_over_the_volume() {
+        let ring = HeapRb::<f32>::new(16);
+        let (mut producer, mut consumer) = ring.split();
+        assert_eq!(producer.push_slice(&[0.5, 0.5, 0.25, 0.25]), 4);
+        let consumed = AtomicU64::new(0);
+        let mut requested = [9.0; 4];
+
+        let frames = deliver(&mut requested, &mut consumer, &consumed, true, 50);
 
         assert_eq!(frames, 2);
         assert!(requested.iter().all(|sample| *sample == 0.0));

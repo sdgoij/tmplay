@@ -516,6 +516,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             fps: cli.fps,
             paused: false,
             muted: false,
+            volume: 100,
             protocol,
             compression,
             visual: None,
@@ -546,6 +547,8 @@ const AUDIO_POLL: Duration = Duration::from_millis(10);
 const AUDIO_HIGH: Duration = Duration::from_millis(150);
 /// One left or right arrow moves the clock by this much.
 const SEEK_STEP: i64 = 5;
+/// One up or down arrow moves the device gain by this many percent.
+const VOLUME_STEP: i16 = 5;
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     require_terminal()?;
@@ -944,6 +947,7 @@ const HELP: &[&str] = &[
     "q / Esc     quit",
     "space       pause",
     "m           mute",
+    "up/down     volume 5%",
     "left/right  seek 5 s",
     "< / >       previous / next",
     "v           next visual",
@@ -1181,6 +1185,8 @@ struct Player<'a> {
     renderer: &'a mut dyn Surface,
     paused: bool,
     muted: bool,
+    /// The device gain in percent; the output keeps the authoritative copy.
+    volume: u8,
     /// Why the playback loop ended; the queue reads it to pick the next item.
     departure: Departure,
     /// Restart this item at its end instead of advancing. Set for a looped
@@ -1215,6 +1221,11 @@ impl<'a> Player<'a> {
             Some(output) => Master::Audio(output.playhead()),
             None => Master::wall(Duration::ZERO),
         };
+        // The device outlives the item: a queue reuses it, so the gain it
+        // already carries is the volume the next item starts at.
+        let volume = audio
+            .as_ref()
+            .map_or(100, |output| u8::try_from(output.volume()).unwrap_or(100));
         let analyze = presentation.info.video.is_none();
         let cover = media.take_cover();
         let visual = analyze.then(|| Visualizer::with_cover(cli.viz.into(), cover));
@@ -1229,6 +1240,7 @@ impl<'a> Player<'a> {
             renderer,
             paused: false,
             muted: cli.mute,
+            volume,
             departure: Departure::End,
             restart_at_end: false,
             help: false,
@@ -1550,6 +1562,20 @@ impl<'a> Player<'a> {
         }
     }
 
+    /// Steps the device gain and unmutes, so the change is audible.
+    fn adjust_volume(&mut self, delta: i16) {
+        if self.presentation.info.audio.is_none() {
+            return;
+        }
+        let volume = stepped_volume(self.volume, delta);
+        self.volume = volume;
+        self.muted = false;
+        if let Some(output) = &self.audio.output {
+            output.set_volume(u32::from(volume));
+            output.set_muted(false);
+        }
+    }
+
     fn open_help(&mut self) -> Result<(), Failure> {
         self.help = true;
         self.resume_after_help = !self.paused;
@@ -1599,6 +1625,7 @@ impl<'a> Player<'a> {
             fps,
             paused: self.paused,
             muted: self.muted,
+            volume: self.volume,
             protocol,
             compression,
             visual: self.visual.as_ref().map(|visual| visual.mode().name()),
@@ -1636,6 +1663,14 @@ impl<'a> Player<'a> {
                     self.toggle_mute();
                     self.write_status()?;
                 }
+                Action::VolumeUp => {
+                    self.adjust_volume(VOLUME_STEP);
+                    self.write_status()?;
+                }
+                Action::VolumeDown => {
+                    self.adjust_volume(-VOLUME_STEP);
+                    self.write_status()?;
+                }
                 // Everything else stays out of the way of the panel.
                 _ => {}
             }
@@ -1661,6 +1696,14 @@ impl<'a> Player<'a> {
             }
             Action::ToggleMute => {
                 self.toggle_mute();
+                self.write_status()?;
+            }
+            Action::VolumeUp => {
+                self.adjust_volume(VOLUME_STEP);
+                self.write_status()?;
+            }
+            Action::VolumeDown => {
+                self.adjust_volume(-VOLUME_STEP);
                 self.write_status()?;
             }
             Action::Help => self.open_help()?,
@@ -1707,6 +1750,8 @@ enum Action {
     Seek(i64),
     Next,
     Previous,
+    VolumeUp,
+    VolumeDown,
 }
 
 fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
@@ -1723,6 +1768,8 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
             Key::Right => result = Action::Seek(SEEK_STEP),
             Key::Char('<') => result = Action::Previous,
             Key::Char('>') => result = Action::Next,
+            Key::Up => result = Action::VolumeUp,
+            Key::Down => result = Action::VolumeDown,
             _ => {}
         }
     }
@@ -1731,6 +1778,12 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
 
 fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
     duration.map_or(position, |end| position.min(end))
+}
+
+/// The gain after one step, clamped to the device's `0..=100` percentage.
+fn stepped_volume(current: u8, delta: i16) -> u8 {
+    let stepped = (i16::from(current) + delta).clamp(0, 100);
+    u8::try_from(stepped).unwrap_or(current)
 }
 
 fn require_terminal() -> Result<(), Failure> {
@@ -1990,6 +2043,18 @@ mod tests {
         assert_eq!(action(&mut parser, b"?"), Action::Help);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
+        assert_eq!(action(&mut parser, b"\x1b[A"), Action::VolumeUp);
+        assert_eq!(action(&mut parser, b"\x1b[B"), Action::VolumeDown);
+    }
+
+    #[test]
+    fn the_volume_step_stops_at_the_ends() {
+        assert_eq!(stepped_volume(50, VOLUME_STEP), 55);
+        assert_eq!(stepped_volume(50, -VOLUME_STEP), 45);
+        assert_eq!(stepped_volume(95, VOLUME_STEP), 100);
+        assert_eq!(stepped_volume(100, VOLUME_STEP), 100);
+        assert_eq!(stepped_volume(5, -VOLUME_STEP), 0);
+        assert_eq!(stepped_volume(0, -VOLUME_STEP), 0);
     }
 
     #[test]

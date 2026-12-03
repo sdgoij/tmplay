@@ -169,8 +169,10 @@ tests pass.
   drops late frames; audio is never stretched or cut to match video. See
   [ADR 004](docs/adr/0004-audio-master-clock.md).
 - `float_arithmetic` is denied workspace-wide. `crates/audio` is the one
-  exception: the allow is confined to `spectrum.rs`, whose comment names the
-  decoded f32 samples it owns. See [ADR 008](docs/adr/0008-audio-visualisation.md).
+  exception: the allow is confined to the two modules that own decoded f32
+  samples — `spectrum.rs` (the analysis) and `output.rs` (the device gain) —
+  and each comments the samples it owns. See
+  [ADR 008](docs/adr/0008-audio-visualisation.md).
 
 ### Terminal lifecycle
 
