@@ -403,7 +403,14 @@ jobs:
   publish:
     name: Publish the archives
     needs: archive
-    if: startsWith(github.ref, 'refs/tags/v')
+    # `stage1` is skipped when every prefix is already published, and a skipped
+    # dependency skips everything that needs it unless the condition uses a
+    # status function. `!cancelled()` lifts that, and naming the archive's
+    # result keeps a failed archive from publishing a partial release.
+    if: >-
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.archive.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The only job that needs to write, and the only one that gets to.
