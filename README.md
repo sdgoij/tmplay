@@ -188,6 +188,11 @@ uses that to build both archives on the Intel runner, since the arm64 pool is
 usually saturated. The binary lands in `target/<triple>/release/tmplay` and the
 prefix in `target/ffmpeg-static/prefix-<triple>`.
 
+Linux aarch64 is built on its own runner: `ubuntu-24.04-arm` runs the gate, the
+full suite and the release natively, so the arm64 archive is a native build and
+not a cross build. `just static aarch64-unknown-linux-gnu` works the same way on
+any aarch64 Linux host.
+
 Enable the hook once per clone:
 
 ```sh
@@ -211,8 +216,9 @@ built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
 release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
 static linkage terms are: FFmpeg is linked statically into the executable, so
 the archive ships no DLLs, Linux needs no libav packages and macOS needs no
-Homebrew. The macOS archives are published for both architectures (`x86_64` and
-`arm64`), built from the revision named here by the same task. Each archive
+Homebrew. The archives cover Linux (`x86_64` and `aarch64`), Windows (`x86_64`)
+and macOS (`x86_64` and `arm64`), each built from the revision named here by
+the same task. Each archive
 carries FFmpeg's licence texts and names the source revision and the build
 task (`cargo xtask ffmpeg build`), and the project provides the object files
 and static libraries used for the build on request, so a modified FFmpeg can be

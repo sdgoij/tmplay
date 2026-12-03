@@ -34,8 +34,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel: the arm64 runner pool is usually saturated.
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # ubuntu-24.04-arm runs the suite natively on aarch64, so the Linux
+        # arm64 target is tested rather than only cross-compiled. macos-15-intel:
+        # the arm64 macOS pool is usually saturated.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       # `rustup show` reads rust-toolchain.toml, so the pin in the repository is
@@ -108,7 +110,7 @@ jobs:
       # `taiki-e/install-action` has no entry for actionlint and falls back to
       # cargo-binstall, which has no such crate, so it comes from its release.
       - name: Install the workflow linter
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           set -eu
           base=https://github.com/rhysd/actionlint/releases/download/v1.7.12
@@ -119,7 +121,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP" actionlint
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Lint the workflow files
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-latest'
         run: just workflows
 
   # The gate leaves out the slow `#[ignore]`d cases: the benchmarks, the
@@ -134,8 +136,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel: the arm64 runner pool is usually saturated.
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # ubuntu-24.04-arm runs the suite natively on aarch64, so the Linux
+        # arm64 target is tested rather than only cross-compiled. macos-15-intel:
+        # the arm64 macOS pool is usually saturated.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
@@ -254,7 +258,7 @@ jobs:
           # each names its own release. `resolve` names them, so the tag is
           # built in one place.
           needed=false
-          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+          for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
             tag=$(cargo xtask ffmpeg resolve "$triple" | sed -n 's/^tag=//p')
             if gh release view "$tag" > /dev/null 2>&1; then
               echo "- $tag published" >> "$GITHUB_STEP_SUMMARY"
@@ -302,10 +306,13 @@ jobs:
       matrix:
         # `macos-15-intel` also builds the arm64 archive: clang and the SDK hold
         # both slices, and the arm64 runner pool is usually saturated, so
-        # cross-compiling is faster than waiting for one.
+        # cross-compiling is faster than waiting for one. Linux aarch64 is
+        # native instead: its own runner builds the prefix and the archive.
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-15-intel

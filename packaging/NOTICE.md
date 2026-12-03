@@ -18,11 +18,11 @@ enable neither GPL nor nonfree components.
   configured with `--enable-static --disable-shared --enable-pic
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter
   --disable-network --disable-autodetect --disable-gpl --disable-nonfree
-  --disable-version3` (Windows adds `--toolchain=msvc`). The macOS archive is
-  published for both architectures (`x86_64` and `arm64`), each built from the
-  revision above by the same script. The licence texts
-  travel with the archive
-  as `LICENSE-FFmpeg-COPYING.LGPLv2.1.txt` and
+  --disable-version3` (Windows adds `--toolchain=msvc`). The archives cover
+  Linux (`x86_64` and `aarch64`), Windows (`x86_64`) and macOS (`x86_64` and
+  `arm64`), each built from the revision above by `cargo xtask ffmpeg build`.
+  The licence texts travel with the archive as
+  `LICENSE-FFmpeg-COPYING.LGPLv2.1.txt` and
   `LICENSE-FFmpeg-COPYING.LGPLv3.txt`.
 
   Static linking means an FFmpeg change requires relinking tmplay. The source

@@ -318,3 +318,12 @@ Negative:
   (a playlist item's MP3 artwork probe, for example) would overwrite the
   picture. Every failure the player acts on is already a typed `MediaError`,
   and `--probe` reports the build's codecs directly.
+- 2026-12-03: Linux aarch64 joined the gate and the release. It is built and
+  tested natively on the `ubuntu-24.04-arm` runner, so the arm64 archive is not
+  a cross build: the same configure line builds the static prefix on the
+  target's own host, and `check_target` needs no new case. The arm64 runner also
+  joins the full suite, so the architecture is exercised rather than only
+  packaged. Its prefix is published by the stage1 workflow like the other
+  targets, and a pin with no asset builds it on the runner. The macOS arm64
+  archive continues to be cross-built on the Intel runner, where one SDK holds
+  both slices.
