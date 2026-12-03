@@ -56,6 +56,17 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships the GNU hardlink helper under that name. Name the
+      # real linker explicitly so every cargo invocation in this job uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
         run: choco install nasm make -y --no-progress
@@ -140,6 +151,17 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships the GNU hardlink helper under that name. Name the
+      # real linker explicitly so every cargo invocation in this job uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
         run: choco install nasm make -y --no-progress
@@ -308,6 +330,17 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships the GNU hardlink helper under that name. Name the
+      # real linker explicitly so every cargo invocation in this job uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
         run: choco install nasm make -y --no-progress

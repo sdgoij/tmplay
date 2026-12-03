@@ -426,6 +426,15 @@ fn a_directory_queues_its_files_and_the_keys_move_between_them() {
         terminal.captured_text()
     );
 
+    // Pause before quitting for the reason the other video cases give: the pty
+    // loses the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
     terminal.send(b"q").expect("the quit key");
     let status = terminal.wait(Duration::from_secs(5)).expect("the player");
     let output = terminal.captured_text();

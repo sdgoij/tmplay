@@ -104,6 +104,26 @@ mod console {
     }
 }
 
+/// Enables raw mode, and on Windows the VT-input bit with it, as one step so a
+/// failure leaves neither half applied.
+#[cfg(windows)]
+fn enable_raw() -> Result<(), SessionError> {
+    // Set the bit first so the mode saved for the restore is the console's
+    // original one; crossterm's raw mode then clears line, echo and processed
+    // input and keeps the bit.
+    console::enable().map_err(SessionError::Io)?;
+    if let Err(error) = terminal::enable_raw_mode() {
+        console::restore();
+        return Err(SessionError::Io(error));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn enable_raw() -> Result<(), SessionError> {
+    terminal::enable_raw_mode().map_err(SessionError::Io)
+}
+
 /// Raw mode without the alternate screen. The probe uses this because it only
 /// needs to read replies without echo.
 #[derive(Debug)]
@@ -116,18 +136,7 @@ impl RawMode {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(SessionError::NotATerminal);
         }
-        // Set the VT-input bit first so the mode saved for the restore is the
-        // console's original one. crossterm's raw mode then clears line, echo
-        // and processed input and keeps the bit.
-        #[cfg(windows)]
-        if let Err(error) = console::enable() {
-            return Err(SessionError::Io(error));
-        }
-        if let Err(error) = terminal::enable_raw_mode().map_err(SessionError::Io) {
-            #[cfg(windows)]
-            console::restore();
-            return Err(error);
-        }
+        enable_raw()?;
         Ok(Self { active: true })
     }
 
