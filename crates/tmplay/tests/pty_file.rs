@@ -420,9 +420,10 @@ fn a_directory_queues_its_files_and_the_keys_move_between_them() {
         "the next key did not move to the second file: {}",
         terminal.captured_text()
     );
+    let mark = terminal.captured().len();
     terminal.send(b"<").expect("the previous key");
     assert!(
-        terminal.pump_until(b"> 1/2 a.mp4 ", Duration::from_secs(10)),
+        terminal.pump_until_after(mark, b"> 1/2 a.mp4 ", Duration::from_secs(10)),
         "the previous key did not move back: {}",
         terminal.captured_text()
     );

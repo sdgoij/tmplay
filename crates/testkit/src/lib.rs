@@ -214,11 +214,19 @@ impl FakeTerminal {
     /// rescanning the whole multi-megabyte capture for each of them is
     /// quadratic and burns the CPU the child needs on a loaded runner.
     pub fn pump_until(&mut self, needle: &[u8], timeout: Duration) -> bool {
+        self.pump_until_after(0, needle, timeout)
+    }
+
+    /// Pumps until `needle` appears after `after` in the captured bytes.
+    ///
+    /// A queue case uses this so a status row from an earlier item cannot
+    /// satisfy a wait for the row the key it just sent should produce.
+    pub fn pump_until_after(&mut self, after: usize, needle: &[u8], timeout: Duration) -> bool {
         if needle.is_empty() {
             return true;
         }
         let start = Instant::now();
-        let mut searched = 0;
+        let mut searched = after;
         loop {
             if contains_from(&self.captured, needle, searched) {
                 return true;
@@ -226,7 +234,7 @@ impl FakeTerminal {
             let before = self.captured.len();
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() || !self.pump(remaining) {
-                return contains(&self.captured, needle);
+                return contains_from(&self.captured, needle, searched);
             }
             // A match can straddle the boundary between the bytes already
             // searched and the ones just appended, so the next scan restarts
@@ -281,10 +289,6 @@ impl Drop for FakeTerminal {
             let _ = self.killer.kill();
         }
     }
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    contains_from(haystack, needle, 0)
 }
 
 /// Whether `needle` occurs in `haystack` at or after `from`.
