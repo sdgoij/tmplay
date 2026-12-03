@@ -1,0 +1,14 @@
+# FFmpeg source for the static prefix (ADR 003).
+#
+# This is the only FFmpeg the workspace links. `cargo xtask ffmpeg build`
+# compiles it into the prefix under `target/ffmpeg-static/`; there is no
+# shared-library build any more. The file is embedded in the xtask binary, so
+# the tasks find it from any directory.
+#
+# The full commit id, not an abbreviation: the clone is blobless and
+# `git checkout <short>` cannot ask a partial clone for an object it does not
+# have, only a full id can. The id also names the published prefix
+# (`ffmpeg-stage1-<commit>-<host>-r<recipe>`).
+url=https://github.com/FFmpeg/FFmpeg
+branch=release/9.1
+commit=b19b76de5528db185d0887a931957afbb16d3194

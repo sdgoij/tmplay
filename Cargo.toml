@@ -9,6 +9,7 @@ members = [
     "crates/media",
     "crates/audio",
     "crates/testkit",
+    "xtask",
 ]
 # `cargo run` and `cargo build` at the root mean the player, not the diagnostic
 # `probe` binary in `terminal`. Commands that must cover everything (clippy,
@@ -73,6 +74,11 @@ crossterm_winapi = "0.9"
 # Dev-only: the end-to-end PTY harness and its error type.
 portable-pty = "0.9"
 anyhow = "1"
+
+# `xtask` hashes the packed and downloaded FFmpeg prefix. `sha2` is
+# Apache-2.0/MIT and is the build automation's only dependency the player does
+# not already link.
+sha2 = "0.10"
 
 # media (M3): in-process decode through the safe FFmpeg wrapper. It is linked,
 # never spawned as a child process (ADR 003). No avdevice or avfilter: the

@@ -2,8 +2,7 @@
 # The toolchain, rustfmt, the hooks, and the fixture hashes assume LF.
 * text=auto eol=lf
 
-# Scripts are executed, not read: a CRLF shebang does not run.
-*.sh text eol=lf
+# The hook is executed, not read: a CRLF shebang does not run.
 .githooks/* text eol=lf
 
 # Never let Git guess about an artefact it cannot normalise.

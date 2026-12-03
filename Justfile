@@ -20,12 +20,13 @@ set shell := ["sh", "-cu"]
 # agree, and no recipe exports anything. Recipes that build first install the
 # prefix.
 cargo := "cargo"
+xtask := "cargo xtask"
 
 # Install the static prefix the workspace links when it is missing: the
 # published asset for this pin and host, or a source build when the pin has
 # none yet. A no-op when the prefix is already in place.
 _ffmpeg:
-    @sh scripts/ffmpeg-stage1.sh fetch || { echo "just: no published prefix for this pin; building it" >&2; sh scripts/ffmpeg-stage1.sh build; }
+    @{{xtask}} ffmpeg fetch || { echo "just: no published prefix for this pin; building it" >&2; {{xtask}} ffmpeg build; }
 
 # List the recipes.
 default:
@@ -49,10 +50,10 @@ deny:
     {{cargo}} deny check
 
 # Lint the workflow files (needs `actionlint`). A file GitHub cannot parse fails
-# a run with no jobs, so CI never reports the mistake; `scripts/actionlint.sh`
+# a run with no jobs, so CI never reports the mistake; `cargo xtask workflows`
 # finds the tool wherever `go install` put it.
 workflows:
-    sh scripts/actionlint.sh
+    {{xtask}} workflows
 
 # The workspace suite.
 test: _ffmpeg
@@ -97,7 +98,7 @@ doc: _ffmpeg
 # FFmpeg into the executable. `--target` names another triple, for example the
 # other macOS architecture.
 release *args:
-    sh scripts/release.sh {{args}}
+    {{xtask}} release {{args}}
 
 # Build with FFmpeg linked statically for `target` (default: this host): a
 # standalone executable on Linux, Windows and macOS (no DLLs, no distro libav,
@@ -107,16 +108,16 @@ release *args:
 # target/ffmpeg-static and is reused until the pin or the build changes;
 # `static-fetch` installs the published one instead of building it.
 static *target:
-    sh scripts/static-ffmpeg.sh {{target}}
+    {{xtask}} static {{target}}
 
 alias static-windows := static
 
 # Install the static FFmpeg prefix published for this pin and target, instead of
-# building FFmpeg from source (`scripts/ffmpeg-stage1.sh fetch`). The FFmpeg
-# stage1 workflow publishes one per pin and target; CI uses this and so can a
+# building FFmpeg from source (`cargo xtask ffmpeg fetch`). The FFmpeg stage1
+# workflow publishes one per pin and target; CI uses this and so can a
 # developer.
 static-fetch *target:
-    sh scripts/ffmpeg-stage1.sh fetch {{target}}
+    {{xtask}} ffmpeg fetch {{target}}
 
 # Every gate, in the order CI runs them.
 gate: fmt clippy deny test doc

@@ -9,7 +9,7 @@ name: FFmpeg stage1
 # The tag is the pin commit, the host triple and the build recipe,
 # `ffmpeg-stage1-<commit>-<host>-r<recipe>`, so a moved pin or a changed
 # configure line publishes a new release and a host that already has one skips
-# the build. Consumed by `scripts/ffmpeg-stage1.sh fetch` from `ci.yml` and from
+# the build. Consumed by `cargo xtask ffmpeg fetch` from `ci.yml` and from
 # `just static-fetch`.
 
 on:
@@ -73,7 +73,7 @@ jobs:
       - name: Resolve the release and asset
         id: identity
         shell: bash
-        run: sh scripts/ffmpeg-stage1.sh resolve "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+        run: cargo xtask ffmpeg resolve "${{ matrix.target }}" >> "$GITHUB_OUTPUT"
       - name: Check the pin is already published
         id: published
         shell: bash
@@ -94,7 +94,7 @@ jobs:
           # Keep the FFmpeg source out of `target/`, where a rust cache would
           # carry it between runs.
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
-        run: sh scripts/ffmpeg-stage1.sh build "${{ matrix.target }}"
+        run: cargo xtask ffmpeg build "${{ matrix.target }}"
       - name: Publish the prefix
         if: steps.published.outputs.published != 'true'
         shell: bash
@@ -103,5 +103,5 @@ jobs:
           TMPLAY_FFMPEG_CACHE: ${{ runner.temp }}/ffmpeg-static
         run: |
           set -eu
-          sh scripts/ffmpeg-stage1.sh pack "${{ matrix.target }}"
-          sh scripts/ffmpeg-stage1.sh publish "${{ matrix.target }}"
+          cargo xtask ffmpeg pack "${{ matrix.target }}"
+          cargo xtask ffmpeg publish "${{ matrix.target }}"

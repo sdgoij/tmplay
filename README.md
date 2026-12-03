@@ -147,7 +147,7 @@ just probe       # run the terminal capability probe
 just demo        # run the animated test pattern
 just test-long   # release, --include-ignored (needs a terminal host)
 just static-fetch           # install the published static FFmpeg prefix
-scripts/release.sh v0.1.0   # build, check --version, write dist/
+cargo xtask release v0.1.0  # build, check --version, write dist/
 ```
 
 Building links one FFmpeg: the pinned static build (ADR 003). The workspace
@@ -168,7 +168,7 @@ cargo run -r -- video.mp4
 `just play video.mp4` is the same run through the recipe. For a standalone
 binary, `just static` builds FFmpeg from the pinned source and links it into a
 single executable with no DLLs. The prefix in `target/ffmpeg-static` is reused
-until the pin or `scripts/static-ffmpeg.sh` changes. A macOS executable still
+until the pin or the `xtask` recipe changes. A macOS executable still
 loads Apple's system frameworks -- macOS has no static libSystem -- but it needs
 no Homebrew FFmpeg.
 
@@ -207,14 +207,14 @@ release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
 static linkage terms are: FFmpeg is linked statically into the executable, so
 the archive ships no DLLs, Linux needs no libav packages and macOS needs no
 Homebrew. The macOS archives are published for both architectures (`x86_64` and
-`arm64`), built from the revision named here by the same script. Each archive
+`arm64`), built from the revision named here by the same task. Each archive
 carries FFmpeg's licence texts and names the source revision and the build
-script (`scripts/static-ffmpeg.sh`), and the project provides the object files
+task (`cargo xtask ffmpeg build`), and the project provides the object files
 and static libraries used for the build on request, so a modified FFmpeg can be
 relinked. Apple's system frameworks are still loaded dynamically; macOS provides
 no static libSystem.
 
-`scripts/release.sh [--target <triple>]` packages the binary, `LICENSE.md`,
+`cargo xtask release [--target <triple>]` packages the binary, `LICENSE.md`,
 `README.md` and the notices, and refuses to write an archive unless the tag is
 `tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a
 `tmplay 0.1.0`). Static linkage is the only linkage, so every archive ships no

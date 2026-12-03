@@ -48,8 +48,8 @@ Decode in-process with the `ffmpeg-next` crate, the safe wrapper over
   `unsafe_code = "deny"`. If a direct `ffmpeg::ffi` call is ever needed, it gets
   a scoped allow, a `SAFETY:` note per call, and an amendment to this ADR.
 - The build links one pinned, statically built FFmpeg, found through
-  `FFMPEG_DIR` (named in `.cargo/config.toml`). `scripts/ffmpeg-stage1.sh`
-  builds it from `scripts/ffmpeg-source.pin` without GPL or nonfree components,
+  `FFMPEG_DIR` (named in `.cargo/config.toml`). `cargo xtask ffmpeg build`
+  builds it from `xtask/ffmpeg-source.pin` without GPL or nonfree components,
   publishes the prefix once per pin and host, and every build links that prefix.
   There is no shared-library or `pkg-config` build; see the 2026-12-03
   amendment that removed it.
@@ -297,7 +297,19 @@ Negative:
   exported variable. This reverses the 2026-11-30 entry: that objection was a
   global `[env]` pointing a `pkg-config` platform at the MSVC tree, and there
   are no `pkg-config` platforms left. A real `FFMPEG_DIR` still wins over
-  `[env]`, which is how `scripts/static-ffmpeg.sh <triple>` names
+  `[env]`, which is how `cargo xtask static <triple>` names
   `prefix-<triple>` for a cross build and how a checkout sharing `target/` with
   another OS can point at its own prefix. The rustflags are target-scoped, so a
   Linux or macOS checkout is unaffected.
+- 2026-12-03: The build automation moved from `scripts/*.sh` to the `xtask`
+  crate, invoked as `cargo xtask` through an alias in `.cargo/config.toml`. The
+  tasks are `static`, `release`, `workflows` and `ffmpeg
+  resolve|prefix|build|pack|publish|fetch`; `ffmpeg-source.pin` moved to
+  `xtask/` and is embedded in the binary, so a task finds it from any
+  directory. Rust replaces the `sh`/`sed`/`cygpath`/`sha256sum`-or-`shasum`
+  plumbing with `std` and `sha2`, keeps `git`, `curl`, `tar`, `make`, `gh` and
+  `actionlint` as subprocesses, and puts the MSVC `link.exe` ahead of Git's the
+  same way `msvc-env.sh` did. Windows archives use `%SystemRoot%\System32\tar.exe`,
+  which writes zip and reads native paths where GNU tar would take a drive
+  letter for a remote host. `just` and CI call the tasks, so there is one
+  implementation rather than a shell wrapper and a Rust copy.

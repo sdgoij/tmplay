@@ -4,11 +4,17 @@
 # build script inherits this file's `[env]`. So a bare `cargo` -- rust-analyzer,
 # an editor task, the pre-commit hook -- works without an exported variable.
 # A real environment variable wins over `[env]`, which is how a cross build
-# (`scripts/static-ffmpeg.sh <triple>`) points at `prefix-<triple>` and how a
+# (`cargo xtask static <triple>`) points at `prefix-<triple>` and how a
 # checkout that shares `target/` with another OS exports its own prefix.
 #
 # The prefix is installed by `just static-fetch` (the published asset) or built
 # by `just static`; it is not committed.
+[alias]
+# `cargo xtask <task>` is the workspace's build automation; the tasks live in
+# `xtask/src/`. A bare `cargo` cannot pass arguments to an alias, so this is a
+# `run` rather than a subcommand.
+xtask = "run --quiet --package xtask --"
+
 [env]
 FFMPEG_DIR = { value = "target/ffmpeg-static/prefix", relative = true }
 

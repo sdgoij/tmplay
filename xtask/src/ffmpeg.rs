@@ -1,0 +1,582 @@
+//! The pinned static FFmpeg: where the prefix lives, how it is built, packed,
+//! published and installed, and how a build links it.
+
+use crate::util;
+use anyhow::{Context, Result, bail};
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The revision the static prefix is built from. Embedded so every task finds
+/// it from any directory.
+const PIN: &str = include_str!("../ffmpeg-source.pin");
+
+/// Part of the release name. Bump it when the configure flags or the staged
+/// files change: the pin alone does not describe those.
+const RECIPE: u32 = 1;
+
+const PARTS: [&str; 5] = ["avcodec", "avformat", "avutil", "swscale", "swresample"];
+
+const CONFIGURE: [&str; 12] = [
+    "--enable-static",
+    "--disable-shared",
+    "--enable-pic",
+    "--disable-programs",
+    "--disable-doc",
+    "--disable-avdevice",
+    "--disable-avfilter",
+    "--disable-network",
+    "--disable-autodetect",
+    "--disable-gpl",
+    "--disable-nonfree",
+    "--disable-version3",
+];
+
+struct Pin {
+    url: String,
+    branch: String,
+    commit: String,
+}
+
+struct Identity {
+    url: String,
+    branch: String,
+    commit: String,
+    target: String,
+    tag: String,
+    asset: String,
+}
+
+fn pin() -> Result<Pin> {
+    let mut url = None;
+    let mut branch = None;
+    let mut commit = None;
+    for line in PIN.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().to_owned();
+        match key.trim() {
+            "url" => url = Some(value),
+            "branch" => branch = Some(value),
+            "commit" => commit = Some(value),
+            _ => {}
+        }
+    }
+    Ok(Pin {
+        url: url.context("ffmpeg-source.pin has no url line")?,
+        branch: branch.context("ffmpeg-source.pin has no branch line")?,
+        commit: commit.context("ffmpeg-source.pin has no commit line")?,
+    })
+}
+
+fn target_arg(target: Option<&str>) -> Result<String> {
+    match target {
+        Some(target) if !target.is_empty() => Ok(target.to_owned()),
+        _ => util::host_triple(),
+    }
+}
+
+/// Refuses a target this host cannot build. Cross-compiling is set up for the
+/// two macOS architectures only; a Linux or Windows prefix is native.
+fn check_target(target: &str) -> Result<()> {
+    let host = util::host_triple()?;
+    if target == host {
+        return Ok(());
+    }
+    if util::host_os() == "macos" && matches!(target, "aarch64-apple-darwin" | "x86_64-apple-darwin") {
+        return Ok(());
+    }
+    bail!("{target} is not buildable on {host} (only the native triple and the two macOS architectures are supported)")
+}
+
+/// Sets the identity for a target: the pin, the triple the release names, and
+/// the tag and asset that carry it.
+fn identity(target: Option<&str>) -> Result<Identity> {
+    let pin = pin()?;
+    let target = target_arg(target)?;
+    let tag = format!("ffmpeg-stage1-{}-{target}-r{RECIPE}", pin.commit);
+    let asset = format!("ffmpeg-static-{}-{target}-r{RECIPE}.tar.gz", pin.commit);
+    Ok(Identity {
+        url: pin.url,
+        branch: pin.branch,
+        commit: pin.commit,
+        target,
+        tag,
+        asset,
+    })
+}
+
+fn cache_dir() -> Result<PathBuf> {
+    let dir = util::env_nonempty("TMPLAY_FFMPEG_CACHE")
+        .map_or_else(|| util::root().join("target").join("ffmpeg-static"), PathBuf::from);
+    Ok(if dir.is_absolute() { dir } else { util::root().join(dir) })
+}
+
+fn prefix_for(target: &str) -> Result<PathBuf> {
+    if let Some(prefix) = util::env_nonempty("TMPLAY_FFMPEG_STATIC") {
+        let prefix = PathBuf::from(prefix);
+        return Ok(if prefix.is_absolute() {
+            prefix
+        } else {
+            util::root().join(prefix)
+        });
+    }
+    let cache = cache_dir()?;
+    Ok(if target == util::host_triple()? {
+        cache.join("prefix")
+    } else {
+        cache.join(format!("prefix-{target}"))
+    })
+}
+
+/// The directory everything else must agree on. `release` asks rather than
+/// spelling it out, because a second idea of where the prefix lives is how the
+/// licence copy once looked under `target/` while the fetch had installed it
+/// under the runner's temp directory.
+pub fn prefix_path(target: &str) -> Result<PathBuf> {
+    check_target(target)?;
+    prefix_for(target)
+}
+
+fn lib_name() -> &'static str {
+    if cfg!(windows) { "avcodec.lib" } else { "libavcodec.a" }
+}
+
+fn ready(prefix: &Path) -> bool {
+    prefix.join("lib").join(lib_name()).is_file() && prefix.join("include").join("libavutil").join("avutil.h").is_file()
+}
+
+/// Prints `tag=` and `asset=` for a target, which is what the workflow reads.
+pub fn resolve(target: Option<&str>) -> Result<()> {
+    let id = identity(target)?;
+    println!("tag={}", id.tag);
+    println!("asset={}", id.asset);
+    Ok(())
+}
+
+pub fn prefix(target: Option<&str>) -> Result<()> {
+    let target = target_arg(target)?;
+    println!("{}", prefix_path(&target)?.display());
+    Ok(())
+}
+
+pub fn build(target: Option<&str>) -> Result<()> {
+    let target = target_arg(target)?;
+    check_target(&target)?;
+    let prefix = prefix_for(&target)?;
+    // An explicit TMPLAY_FFMPEG_STATIC asks for a rebuild into that directory,
+    // even when it already holds a prefix.
+    if util::env_nonempty("TMPLAY_FFMPEG_STATIC").is_none() && ready(&prefix) {
+        eprintln!("xtask: {} is already built", prefix.display());
+        return Ok(());
+    }
+    let id = identity(Some(&target))?;
+    if id.url.is_empty() || id.branch.is_empty() {
+        bail!("ffmpeg-source.pin needs url and branch");
+    }
+    if cfg!(windows) && (util::env_nonempty("INCLUDE").is_none() || util::env_nonempty("LIB").is_none()) {
+        bail!("INCLUDE and LIB are unset; run from an x64 Native Tools Command Prompt");
+    }
+
+    // Pin what the archive will run on. Without this the minimum macOS follows
+    // the runner's SDK, so a release would quietly stop running on older
+    // systems when GitHub moves its Xcode. 11.0 is Apple silicon's floor, and
+    // x86_64 matches it.
+    let deployment = (util::host_os() == "macos").then(|| {
+        util::env_nonempty("MACOSX_DEPLOYMENT_TARGET")
+            .map_or_else(|| "11.0".to_owned(), |value| value.to_string_lossy().into_owned())
+    });
+
+    // x86 FFmpeg's assembly needs an assembler. Configure falls back to
+    // `--disable-x86asm` without one, which is a crippled build a release
+    // should not ship.
+    if util::host_os() == "macos" && target.starts_with("x86_64-") {
+        let assembler = util::find_on_path("nasm").or_else(|| util::find_on_path("yasm"));
+        if assembler.is_none() {
+            bail!("nasm or yasm is required for {target} (brew install nasm)");
+        }
+    }
+
+    let cache = cache_dir()?;
+    util::ensure_dir(&cache)?;
+    let src = cache.join("src");
+    clone_source(&id, &src)?;
+    checkout_pin(&id, &src)?;
+
+    let mut flags: Vec<String> = CONFIGURE.iter().map(|flag| (*flag).to_owned()).collect();
+    if let Some(deployment) = &deployment {
+        flags.push(format!("--extra-cflags=-mmacosx-version-min={deployment}"));
+        flags.push(format!("--extra-ldflags=-mmacosx-version-min={deployment}"));
+    }
+    if target != util::host_triple()? {
+        // One SDK, two architectures: clang selects the slice with `--target`,
+        // and `--arch` tells FFmpeg which assembly to assemble.
+        let arch = match target.as_str() {
+            "aarch64-apple-darwin" => "aarch64",
+            "x86_64-apple-darwin" => "x86_64",
+            _ => bail!("no configure mapping for {target}"),
+        };
+        flags.push("--enable-cross-compile".to_owned());
+        flags.push(format!("--arch={arch}"));
+        flags.push("--target-os=darwin".to_owned());
+        flags.push(format!("--extra-cflags=--target={target}"));
+        flags.push(format!("--extra-ldflags=--target={target}"));
+    }
+
+    // A stale Makefile from another configure is worse than a rebuild.
+    let mut distclean = Command::new("make");
+    distclean
+        .arg("distclean")
+        .current_dir(&src)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // distclean fails on a fresh clone; the configure below is what matters.
+    let _ = distclean.status();
+
+    let mut configure = if cfg!(windows) {
+        let mut command = Command::new("sh");
+        command.arg("./configure").arg("--toolchain=msvc");
+        command
+    } else {
+        Command::new("./configure")
+    };
+    configure
+        .args(&flags)
+        .arg(format!("--prefix={}", util::msys(&prefix)))
+        .current_dir(&src);
+    if let Some(deployment) = &deployment {
+        configure.env("MACOSX_DEPLOYMENT_TARGET", deployment);
+    }
+    util::with_msvc_tools(&mut configure);
+    util::run(&mut configure, "configure")?;
+
+    let jobs = env::var("JOBS")
+        .ok()
+        .filter(|jobs| !jobs.is_empty())
+        .unwrap_or_else(|| "8".to_owned());
+    eprintln!("xtask: building FFmpeg");
+    let mut make = Command::new("make");
+    make.arg(format!("-j{jobs}")).current_dir(&src);
+    if let Some(deployment) = &deployment {
+        make.env("MACOSX_DEPLOYMENT_TARGET", deployment);
+    }
+    util::with_msvc_tools(&mut make);
+    util::run(&mut make, "make")?;
+
+    // `make install` is not used: FFmpeg's header-install rule passes a
+    // command line Git's `sh` truncates, and copying is uniform on both hosts.
+    let include = prefix.join("include");
+    util::remove_dir(&include)?;
+    util::ensure_dir(&prefix.join("lib"))?;
+    for part in PARTS {
+        let source = src.join(format!("lib{part}"));
+        let staged_include = include.join(format!("lib{part}"));
+        util::ensure_dir(&staged_include)?;
+        let library = if cfg!(windows) {
+            source.join(format!("{part}.lib"))
+        } else {
+            source.join(format!("lib{part}.a"))
+        };
+        let name = library.file_name().context("library has no file name")?;
+        util::copy(&library, &prefix.join("lib").join(name))?;
+        for entry in fs::read_dir(&source).with_context(|| format!("reading {}", source.display()))? {
+            let entry = entry?;
+            if entry.path().extension() == Some(OsStr::new("h")) {
+                util::copy(&entry.path(), &staged_include.join(entry.file_name()))?;
+            }
+        }
+    }
+    for licence in ["COPYING.LGPLv2.1", "COPYING.LGPLv3"] {
+        util::copy(&src.join(licence), &prefix.join(licence))?;
+    }
+    let marker = prefix.join(".ffmpeg-stage1");
+    fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
+
+    // The sys crate bundles the archives into its rlib. A prefix rebuilt after a
+    // configure change must not relink the old objects, so drop it and let the
+    // build regenerate the bindings and the bundle.
+    let mut clean = Command::new(util::cargo());
+    clean
+        .args(["clean", "-p", "ffmpeg-sys-next"])
+        .current_dir(util::root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Nothing to clean is not an error.
+    let _ = clean.status();
+
+    eprintln!("xtask: {} is ready for {}", prefix.display(), id.tag);
+    Ok(())
+}
+
+fn clone_source(id: &Identity, src: &Path) -> Result<()> {
+    if src.join(".git").is_dir() {
+        return Ok(());
+    }
+    eprintln!("xtask: cloning {} ({})", id.url, id.branch);
+    // Blobless, not shallow: the pin is a commit behind the branch tip, and
+    // GitHub will not serve that commit by hash alone to a shallow clone.
+    let mut clone = Command::new("git");
+    clone
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .arg("clone")
+        .arg("--filter=blob:none")
+        .arg("--single-branch")
+        .arg("--branch")
+        .arg(&id.branch)
+        .arg(&id.url)
+        .arg(src);
+    util::run(&mut clone, "git clone")
+}
+
+fn checkout(src: &Path, commit: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(src)
+        .arg("checkout")
+        .arg("--detach")
+        .arg(commit)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn fetch_commit(src: &Path, commit: &str) {
+    // A partial clone may not serve the pin; asking by the full id is the
+    // retry, and a clone that still lacks it is removed and made again.
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(src)
+        .arg("fetch")
+        .arg("--filter=blob:none")
+        .arg("origin")
+        .arg(commit)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn checkout_pin(id: &Identity, src: &Path) -> Result<()> {
+    if checkout(src, &id.commit) {
+        return Ok(());
+    }
+    eprintln!("xtask: {} has no {}; fetching it", src.display(), id.commit);
+    fetch_commit(src, &id.commit);
+    if checkout(src, &id.commit) {
+        return Ok(());
+    }
+    eprintln!("xtask: cloning again");
+    util::remove_dir(src)?;
+    clone_source(id, src)?;
+    fetch_commit(src, &id.commit);
+    if !checkout(src, &id.commit) {
+        bail!("{} does not serve {} on {}", id.url, id.commit, id.branch);
+    }
+    Ok(())
+}
+
+pub fn pack(target: Option<&str>) -> Result<()> {
+    let target = target_arg(target)?;
+    check_target(&target)?;
+    let prefix = prefix_for(&target)?;
+    let id = identity(Some(&target))?;
+    if !ready(&prefix) {
+        bail!("{} has no static FFmpeg to pack", prefix.display());
+    }
+    // `target/`, not `dist/`: the archive jobs upload `dist/*` for the release,
+    // and a packed prefix in there would be published as a release asset.
+    let out = util::root().join("target").join("ffmpeg-stage1");
+    util::remove_dir(&out)?;
+    util::ensure_dir(&out)?;
+    let asset = out.join(&id.asset);
+    let parent = prefix.parent().context("the prefix has no parent")?;
+    let name = prefix.file_name().context("the prefix has no file name")?;
+    let mut tar = Command::new(util::tar());
+    tar.arg("-czf").arg(&asset).arg("-C").arg(parent).arg(name);
+    util::run(&mut tar, "tar")?;
+    let digest = util::sha256_file(&asset)?;
+    let sums = out.join("SHA256SUMS");
+    fs::write(&sums, format!("{digest}  {}\n", id.asset)).with_context(|| format!("writing {}", sums.display()))?;
+    eprintln!("xtask: {}", asset.display());
+    Ok(())
+}
+
+pub fn publish(target: Option<&str>) -> Result<()> {
+    let id = identity(target)?;
+    let out = util::root().join("target").join("ffmpeg-stage1");
+    let asset = out.join(&id.asset);
+    let sums = out.join("SHA256SUMS");
+    if !asset.is_file() || !sums.is_file() {
+        bail!("run `cargo xtask ffmpeg pack` first");
+    }
+    let short: String = id.commit.chars().take(12).collect();
+    let notes = format!(
+        "Static FFmpeg prefix for tmplay, built from commit `{}` on `{}` with the `xtask` crate.\n\n- source: `{}`, `{}`\n- payload: the prefix directory (`include/`, `lib/` and the two COPYING files)\n- consumed by the archive jobs in `ci.yml` and by `cargo xtask ffmpeg fetch`",
+        id.commit, id.target, id.url, id.branch
+    );
+    let exists = Command::new("gh")
+        .arg("release")
+        .arg("view")
+        .arg(&id.tag)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    let mut gh = Command::new("gh");
+    gh.arg("release");
+    if exists {
+        gh.arg("upload").arg(&id.tag).arg(&asset).arg(&sums).arg("--clobber");
+    } else {
+        gh.arg("create")
+            .arg(&id.tag)
+            .arg(&asset)
+            .arg(&sums)
+            .arg("--prerelease")
+            .arg("--title")
+            .arg(format!("FFmpeg static {short} ({})", id.target))
+            .arg("--notes")
+            .arg(&notes);
+    }
+    util::run(&mut gh, "gh release")?;
+    eprintln!("xtask: published {}", id.tag);
+    Ok(())
+}
+
+pub fn fetch(target: Option<&str>) -> Result<()> {
+    let target = target_arg(target)?;
+    check_target(&target)?;
+    let prefix = prefix_for(&target)?;
+    let id = identity(Some(&target))?;
+    let installed = fs::read_to_string(prefix.join(".ffmpeg-stage1")).unwrap_or_default();
+    if installed.trim() == id.tag && ready(&prefix) {
+        eprintln!("xtask: {} is already installed at {}", id.tag, prefix.display());
+        return Ok(());
+    }
+
+    let base = match util::env_nonempty("TMPLAY_FFMPEG_STAGE1_BASE") {
+        Some(base) => base.to_string_lossy().into_owned(),
+        None => {
+            let repo = env::var("GITHUB_REPOSITORY").unwrap_or_else(|_| "sdgoij/tmplay".to_owned());
+            format!("https://github.com/{repo}/releases/download/{}", id.tag)
+        }
+    };
+    let base = base.trim_end_matches('/').to_owned();
+
+    let tmp = cache_dir()?.join("download");
+    util::remove_dir(&tmp)?;
+    util::ensure_dir(&tmp)?;
+    eprintln!("xtask: fetching {}", id.asset);
+    let asset = tmp.join(&id.asset);
+    let url = format!("{base}/{}", id.asset);
+    let downloaded = Command::new("curl")
+        .args(["--silent", "--show-error", "--location", "--fail", "--output"])
+        .arg(&asset)
+        .arg(&url)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !downloaded {
+        util::remove_dir(&tmp)?;
+        bail!(
+            "no published prefix at {url}; build one with `cargo xtask static`, or publish this pin with the FFmpeg stage1 workflow"
+        );
+    }
+    let sums = tmp.join("SHA256SUMS");
+    let sums_url = format!("{base}/SHA256SUMS");
+    let downloaded = Command::new("curl")
+        .args(["--silent", "--show-error", "--location", "--fail", "--output"])
+        .arg(&sums)
+        .arg(&sums_url)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !downloaded {
+        util::remove_dir(&tmp)?;
+        bail!("{base} has no SHA256SUMS");
+    }
+    let text = fs::read_to_string(&sums).with_context(|| format!("reading {}", sums.display()))?;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((expected, name)) = line.split_once(char::is_whitespace) else {
+            bail!("malformed SHA256SUMS line: {line}");
+        };
+        let name = name.trim().trim_start_matches('*');
+        let path = tmp.join(name);
+        if !path.is_file() {
+            bail!("SHA256SUMS names {name}, which is not in the download");
+        }
+        if !util::sha256_file(&path)?.eq_ignore_ascii_case(expected) {
+            util::remove_dir(&tmp)?;
+            bail!("checksum mismatch for {name}");
+        }
+    }
+
+    util::remove_dir(&prefix)?;
+    let parent = prefix.parent().context("the prefix has no parent")?;
+    util::ensure_dir(parent)?;
+    let mut tar = Command::new(util::tar());
+    tar.arg("-xzf").arg(&asset).arg("-C").arg(parent);
+    util::run(&mut tar, "tar")?;
+    util::remove_dir(&tmp)?;
+    if !ready(&prefix) {
+        bail!("{} did not contain lib/{}", id.asset, lib_name());
+    }
+    let marker = prefix.join(".ffmpeg-stage1");
+    fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
+    eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
+    Ok(())
+}
+
+/// Build tmplay with the static FFmpeg for a target (default: the host).
+pub fn static_build(target: Option<&str>) -> Result<()> {
+    let target = target_arg(target)?;
+    check_target(&target)?;
+    let prefix = prefix_for(&target)?;
+    if !ready(&prefix) {
+        build(Some(&target))?;
+    }
+    if !ready(&prefix) {
+        bail!("{} is missing the static FFmpeg prefix", prefix.display());
+    }
+
+    let host = util::host_triple()?;
+    if target != host {
+        // Installing an already-installed target is a no-op.
+        let listed = Command::new("rustup")
+            .args(["target", "list", "--installed"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        if !listed.lines().any(|line| line.trim() == target) {
+            eprintln!("xtask: installing the {target} standard library");
+            let mut add = Command::new("rustup");
+            add.args(["target", "add", &target]);
+            util::run(&mut add, "rustup target add")?;
+        }
+    }
+
+    let mut build = Command::new(util::cargo());
+    build
+        .args(["build", "--release", "-p", "tmplay", "--target", &target])
+        .current_dir(util::root())
+        // `.cargo/config.toml` already names the host prefix; this wins over
+        // `[env]` so a cross target gets its own `prefix-<triple>`.
+        .env("FFMPEG_DIR", util::msys(&prefix));
+    if util::host_os() == "macos" {
+        let deployment = util::env_nonempty("MACOSX_DEPLOYMENT_TARGET")
+            .map_or_else(|| "11.0".to_owned(), |value| value.to_string_lossy().into_owned());
+        build.env("MACOSX_DEPLOYMENT_TARGET", deployment);
+    }
+    util::with_msvc_tools(&mut build);
+    util::run(&mut build, "cargo build")?;
+    eprintln!(
+        "xtask: tmplay for {target} links FFmpeg statically (prefix {})",
+        prefix.display()
+    );
+    Ok(())
+}

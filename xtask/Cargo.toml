@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Build automation for tmplay: the static FFmpeg prefix, releases and the workflow linter"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+sha2.workspace = true
+
+# Developer tooling only. It does not inherit the workspace's `unwrap`/`expect`
+# ratchet, which exists for the player's runtime paths; xtask's invariants are
+# checked at the call site instead.
+[lints.rust]
+unsafe_code = "deny"

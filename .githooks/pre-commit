@@ -41,7 +41,7 @@ fi
 # A workflow file GitHub cannot parse produces a run with no jobs at all, so CI
 # reports nothing and the mistake costs a push. Optional, like `cargo-deny`.
 status=0
-sh scripts/actionlint.sh || status=$?
+cargo xtask workflows || status=$?
 case $status in
     0) ;;
     127) echo "pre-commit: skipping the workflow check" >&2 ;;

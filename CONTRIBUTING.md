@@ -246,7 +246,7 @@ writing one.
 | `docs/plan.md` | The implementation plan, milestones and acceptance criteria |
 | `docs/adr/` | Decisions that constrain future code |
 | `.agents/skills/` | Proven procedures, one area per skill |
-| `scripts/` | The static FFmpeg: `ffmpeg-source.pin` is the pinned revision, `ffmpeg-stage1.sh` builds, publishes and installs the prefix, and `static-ffmpeg.sh` links the executable against it; `release.sh` builds an archive. `.cargo/config.toml` names the prefix so a bare `cargo` finds it |
+| `xtask/` | Build automation behind `cargo xtask`: the pinned static FFmpeg (`ffmpeg-source.pin`, `ffmpeg build|pack|publish|fetch`), `static`, `release` and `workflows`. `.cargo/config.toml` aliases the command and names the prefix |
 | `packaging/` | Release notices, including the FFmpeg licence terms and relinking statement |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |

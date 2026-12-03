@@ -14,7 +14,7 @@ enable neither GPL nor nonfree components.
   which Apple does not provide as static libraries; what it does not need is a
   Homebrew FFmpeg. The libraries were built from FFmpeg
   revision `b19b76de5528db185d0887a931957afbb16d3194` (`release/9.1`) by
-  `scripts/ffmpeg-stage1.sh`,
+  `cargo xtask ffmpeg build`,
   configured with `--enable-static --disable-shared --enable-pic
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter
   --disable-network --disable-autodetect --disable-gpl --disable-nonfree
@@ -31,9 +31,9 @@ enable neither GPL nor nonfree components.
   build on request, so a recipient can rebuild with a modified FFmpeg.
 
 Corresponding source is at <https://github.com/FFmpeg/FFmpeg>; the static build
-script is `scripts/ffmpeg-stage1.sh` in the tmplay source tree, which
-`scripts/static-ffmpeg.sh` calls and which the FFmpeg stage1 workflow runs. The
-FFmpeg revision is pinned in `scripts/ffmpeg-source.pin`.
+is `cargo xtask ffmpeg build` in the tmplay source tree, which the FFmpeg
+stage1 workflow runs. The FFmpeg revision is pinned in
+`xtask/ffmpeg-source.pin`.
 
 No FFmpeg GPL or nonfree component is enabled: `ffmpeg-next`'s
 `build-license-gpl` and `build-license-nonfree` features are never used, and the
