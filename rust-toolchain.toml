@@ -1,4 +1,7 @@
+# GPUI 0.3.0 uses `std::ops::DropGuard`, which 1.98 still marks unstable and
+# 1.100 has stabilised. The workspace follows the framework: a front end cannot
+# be built on a toolchain the windowing library refuses.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

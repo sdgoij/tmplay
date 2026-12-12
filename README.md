@@ -59,6 +59,7 @@ want to test:
 ```sh
 just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
 just demo    # animated colour bars, scan line and progress bar
+just gui     # the same decoder in a GPUI window (ADR 010)
 just play crates/media/fixtures/av/av.mp4
 just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
@@ -154,6 +155,7 @@ just fast        # the inner loop
 just test-crate kitty
 just probe       # run the terminal capability probe
 just demo        # run the animated test pattern
+just gui FILE    # play in a window instead of a terminal
 just test-long   # release, --include-ignored (needs a terminal host)
 just static-fetch           # install the published static FFmpeg prefix
 cargo xtask release v0.1.0  # build, check --version, write dist/

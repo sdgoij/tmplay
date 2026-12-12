@@ -150,6 +150,17 @@ struct Cli {
     /// The starting visualisation for a file without video.
     #[arg(long, value_enum, default_value_t = VizArg::Spectrum, conflicts_with = "probe")]
     viz: VizArg,
+
+    /// Draw in a window instead of on this terminal.
+    ///
+    /// Without this flag the mode follows the process: a terminal gets the
+    /// terminal player, a launch with no terminal to draw on gets a window.
+    #[arg(long, conflicts_with_all = ["demo", "probe", "terminal"])]
+    gui: bool,
+
+    /// Draw on this terminal even when the process has no terminal attached.
+    #[arg(long)]
+    terminal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -551,6 +562,9 @@ const SEEK_STEP: i64 = 5;
 const VOLUME_STEP: i16 = 5;
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
+    if cli.gui || (!cli.terminal && !at_a_terminal()) {
+        return run_gui(path);
+    }
     require_terminal()?;
     let fallback = terminal_size()?;
     let tmux = in_tmux();
@@ -1822,8 +1836,21 @@ fn stepped_volume(current: u8, delta: i16) -> u8 {
     u8::try_from(stepped).unwrap_or(current)
 }
 
+fn run_gui(path: &Path) -> Result<(), Failure> {
+    gpui_player::play(path).map_err(|error| Failure::new(1, error.to_string()))
+}
+
+/// Whether this process was started at a prompt.
+///
+/// Without one there is no terminal to draw on: naming a file from a shell
+/// association, or from an editor's "open with", has to open the window
+/// instead. `--terminal` and `--gui` override the guess either way.
+fn at_a_terminal() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
 fn require_terminal() -> Result<(), Failure> {
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+    if at_a_terminal() {
         Ok(())
     } else {
         Err(Failure::not_a_terminal())

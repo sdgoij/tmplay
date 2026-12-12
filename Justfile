@@ -32,9 +32,9 @@ _ffmpeg:
 default:
     @just --list
 
-# Run the GPUI front end (a spike outside the workspace; see gui/README.md).
+# Run the window front end instead of this terminal.
 gui *args:
-    cd gui && {{cargo}} run --release -- {{args}}
+    {{cargo}} run --release -p tmplay -- --gui {{args}}
 
 # What building the static FFmpeg prefix needs on this host, and what is missing.
 doctor:

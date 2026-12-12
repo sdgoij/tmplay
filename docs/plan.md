@@ -996,3 +996,31 @@ URLs with buffering, Unicode placeholder mode, terminal-driven animation for
 short loops, sixel, 10-bit/HDR tone mapping, hardware decode through FFmpeg's
 hwaccel API, and a Windows console backend if Microsoft ever exposes a graphics
 protocol.
+
+### M10 — a window front end (in progress)
+
+The pipeline is surface-independent, and a window is its second surface
+(ADR 010). GPUI 0.3 draws on all three platforms, so the front end is a crate
+rather than a rewrite.
+
+- `crates/gpui_player`: a window that drives `media` and gates frames with
+  `player`'s `Clock`; the picture is fitted with `frame::fit` against a 1280x720
+  cap (done).
+- `tmplay --gui`, `--terminal`, and the mode following the process when neither
+  is given (done).
+- Workspace toolchain 1.100.0 for GPUI's `DropGuard`; the Linux jobs install
+  GPUI's X11, Wayland and font packages (done).
+- Audio next: `Media::start(size, true)` and `audio::Output`, with the player's
+  audio clock as master (ADR 004), so both surfaces agree on time.
+- Then the shared surface: the same `Status` text and key bindings, `--start`,
+  `--loop`, playlists and `--stats`, drawn as GPUI elements instead of rows.
+- Then the surface work: a reusable texture ring instead of a `RenderImage` per
+  frame, a custom element or `wgpu` texture for 4K, resize without restarting
+  the decoder, HiDPI, fullscreen and accelerators.
+- Tests: `gpui`'s `TestAppContext` for the pts gate and the mode switch; the
+  window itself is host-gated like the PTY and audio-device cases, because a
+  runner has no GPU surface.
+
+Exit: `tmplay file.mkv --gui` plays a file with sound and seek on all three
+platforms; `tmplay file.mkv` in a terminal behaves exactly as it does today; the
+mode switch is unit-tested; CI is green with the new packages.

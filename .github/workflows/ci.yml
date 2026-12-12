@@ -60,10 +60,17 @@ jobs:
       # static FFmpeg prefix when the pin has no published asset yet: nasm
       # assembles x86_64, and meson, ninja and pkg-config build dav1d, which the
       # FFmpeg configure links through pkg-config. Without them a pin bump fails
-      # the gate on every runner instead of building its prefix.
+      # the gate on every runner instead of building its prefix. The X11,
+      # Wayland and font packages are GPUI's: the window front end is a
+      # workspace member, so every job links it, and gpui's own CI installs the
+      # same set.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
       # The image already ships ninja and pkgconf (which provides pkg-config);
       # only meson is missing, and pipx keeps it off Homebrew's auto-update
       # path, which on the Intel runner builds meson's Python dependency from
@@ -196,11 +203,16 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show
       # The same tools the gate installs: this job builds the prefix too when
-      # the pin has no published asset, and dav1d needs meson, ninja and
-      # pkg-config as well as the assembler.
+      # the pin has no published asset, dav1d needs meson, ninja and pkg-config
+      # as well as the assembler, and GPUI's X11, Wayland and font packages are
+      # there because this job links the window front end.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
       # The same install as the gate: the image has ninja and pkgconf, and
       # meson comes from pipx so Homebrew never builds Python from source.
       - name: Install the FFmpeg build tools
@@ -405,12 +417,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show
-      # Every archive links FFmpeg statically, so `cpal`'s ALSA headers are the
-      # only development package Linux still needs; the assembler is only needed
-      # when the prefix has to be built (the archive job fetches it).
+      # Every archive links FFmpeg statically, so `cpal`'s ALSA headers and
+      # GPUI's X11, Wayland and font packages are the development packages Linux
+      # needs; the assembler is only needed when the prefix has to be built (the
+      # archive job fetches it).
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nasm yasm libasound2-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm yasm libasound2-dev \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
       # Windows needs the MSVC/SDK environment, GNU make and nasm when it has to
       # build the prefix. The archive then has no DLLs at all. v1 is the newest
       # major; its Node 20 runtime is upstream's to update.

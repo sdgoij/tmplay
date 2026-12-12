@@ -5,16 +5,13 @@ members = [
     "crates/kitty",
     "crates/terminal",
     "crates/player",
+    "crates/gpui_player",
     "crates/tmplay",
     "crates/media",
     "crates/audio",
     "crates/testkit",
     "xtask",
 ]
-# The GPUI front end is a spike with a manifest of its own (`gui/Cargo.toml`):
-# it depends on GPUI, which no other crate may see, so it stays outside the ring
-# until an ADR says it is a front end beside `tmplay`.
-exclude = ["gui"]
 # `cargo run` and `cargo build` at the root mean the player, not the diagnostic
 # `probe` binary in `terminal`. Commands that must cover everything (clippy,
 # test, doc) pass `--workspace` explicitly, as the Justfile does.
@@ -23,7 +20,7 @@ default-members = ["crates/tmplay"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["tmplay contributors"]
 publish = false
@@ -48,6 +45,7 @@ frame = { path = "crates/frame" }
 kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
+gpui-player = { path = "crates/gpui_player" }
 media = { path = "crates/media" }
 audio = { path = "crates/audio" }
 testkit = { path = "crates/testkit" }
