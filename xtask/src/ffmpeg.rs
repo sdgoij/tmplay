@@ -187,6 +187,20 @@ fn dav1d_lib_name() -> &'static str {
     if cfg!(windows) { "dav1d.lib" } else { "libdav1d.a" }
 }
 
+/// Meson installs a static target as `lib<name>.a` on every host, and its
+/// pkg-config file asks for `-l<name>`, which an MSVC link reads as
+/// `<name>.lib`. The two names coincide everywhere else, so the archive is
+/// renamed here instead of leaving configure to fail its link test with
+/// "dav1d >= 1.0.0 not found using pkg-config".
+fn name_staged_library(lib_dir: &Path) -> Result<()> {
+    let installed = lib_dir.join("libdav1d.a");
+    let wanted = lib_dir.join(dav1d_lib_name());
+    if installed == wanted || !installed.is_file() || wanted.is_file() {
+        return Ok(());
+    }
+    fs::rename(&installed, &wanted).with_context(|| format!("renaming {} to {}", installed.display(), wanted.display()))
+}
+
 /// A dav1d stage carrying the pinned revision. The stamp is what makes a pin
 /// bump rebuild the library: an unrelated recipe bump cannot copy the previous
 /// revision's archive into the new prefix.
@@ -480,6 +494,7 @@ fn build_dav1d(pin: &Pin, target: &str, deployment: Option<&str>) -> Result<()> 
     install.arg("install").arg("-C").arg(util::msys(&build_dir));
     util::with_msvc_tools(&mut install);
     util::run(&mut install, "meson install")?;
+    name_staged_library(&stage.join("lib"))?;
     let stamp = stage.join(".dav1d-revision");
     fs::write(&stamp, format!("{}\n", pin.commit)).with_context(|| format!("writing {}", stamp.display()))?;
     eprintln!("xtask: dav1d is staged at {}", stage.display());
@@ -854,5 +869,23 @@ mod tests {
     /// `pkgconfiglite` is the Windows package that provides `pkg-config`.
     fn installs(body: &str, tool: &str) -> bool {
         body.contains(tool) || (tool == "pkg-config" && body.contains("pkgconfiglite"))
+    }
+
+    #[test]
+    fn a_staged_dav1d_archive_is_named_for_the_linker() {
+        let dir = env::temp_dir().join(format!("tmplay-dav1d-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a lib directory");
+        fs::write(dir.join("libdav1d.a"), b"").expect("an archive");
+
+        name_staged_library(&dir).expect("a staged archive");
+
+        assert!(
+            dir.join(dav1d_lib_name()).is_file(),
+            "the archive is staged as {}, the name an MSVC link asks for",
+            dav1d_lib_name()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
