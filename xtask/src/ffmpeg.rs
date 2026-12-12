@@ -475,7 +475,13 @@ fn build_dav1d(pin: &Pin, target: &str, deployment: Option<&str>) -> Result<()> 
         .arg(format!("--prefix={}", util::msys(&stage)))
         .arg("--libdir=lib")
         .arg("--buildtype=release")
-        .arg("-Ddefault_library=static");
+        .arg("-Ddefault_library=static")
+        // Only the library is vendored. Leaving tools and tests on makes a
+        // cross build link dav1d's test executables with the host clang, which
+        // rejects the target's objects (observed for aarch64 on the Intel
+        // macOS runner).
+        .arg("-Denable_tools=false")
+        .arg("-Denable_tests=false");
     // The prefix is linked into a `crt-static` Rust binary and FFmpeg's own
     // objects use the static CRT, so dav1d has to as well. meson's release
     // default is `/MD`, which leaves every CRT symbol in the archive imported
@@ -522,8 +528,11 @@ fn meson_cross_file(target: &str, deployment: Option<&str>) -> Result<String> {
         _ => bail!("no meson cross mapping for {target}"),
     };
     let min = deployment.unwrap_or("11.0");
+    // `c_link_args` carries the target too: clang selects the slice at link
+    // time as well, so an executable built during the cross configure does not
+    // fall back to the host architecture.
     Ok(format!(
-        "[binaries]\nc = 'clang'\nar = 'ar'\nstrip = 'strip'\n\n[host_machine]\nsystem = 'darwin'\ncpu_family = '{family}'\ncpu = '{cpu}'\nendian = 'little'\n\n[properties]\nc_args = ['--target={target}', '-mmacosx-version-min={min}']\n"
+        "[binaries]\nc = 'clang'\nar = 'ar'\nstrip = 'strip'\n\n[host_machine]\nsystem = 'darwin'\ncpu_family = '{family}'\ncpu = '{cpu}'\nendian = 'little'\n\n[built-in options]\nc_args = ['--target={target}', '-mmacosx-version-min={min}']\nc_link_args = ['--target={target}', '-mmacosx-version-min={min}']\n"
     ))
 }
 
