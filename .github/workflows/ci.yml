@@ -116,6 +116,11 @@ jobs:
       # cache restored afterwards would put the old artifacts back. The fetch
       # also gets to use the cached registry and `xtask` build.
       - uses: Swatinem/rust-cache@v2
+        with:
+          # An artifact linked against another prefix must not be restored: its
+          # path is the same, so only the key can tell the two apart. The pin
+          # files and the recipe are the whole of what makes a prefix.
+          key: ${{ hashFiles('xtask/ffmpeg-source.pin', 'xtask/dav1d-source.pin', 'xtask/src/ffmpeg.rs') }}
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -240,6 +245,8 @@ jobs:
       # drops the sys crate when the prefix moved, and a cache restored
       # afterwards would put the old artifacts back.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('xtask/ffmpeg-source.pin', 'xtask/dav1d-source.pin', 'xtask/src/ffmpeg.rs') }}
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -429,8 +436,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Two macOS jobs, one per architecture: a shared key would make them
-          # overwrite each other's `target/`.
-          key: ${{ matrix.target }}
+          # overwrite each other's `target/`. The prefix key keeps artifacts from
+          # meeting a prefix they were not linked against.
+          key: ${{ matrix.target }}-${{ hashFiles('xtask/ffmpeg-source.pin', 'xtask/dav1d-source.pin', 'xtask/src/ffmpeg.rs') }}
       # The prefix is published once per pin and target: fetching it is seconds
       # where building it is minutes (`cargo xtask ffmpeg build`).
       # `TMPLAY_FFMPEG_CACHE` keeps it out of `target/`, where the rust cache

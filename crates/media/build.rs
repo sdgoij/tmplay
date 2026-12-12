@@ -6,11 +6,16 @@
 //! path only. The prefix stages `libdav1d.a` into `lib/` next to the FFmpeg
 //! archives (ADR 009), and the sys crate's own link search names that
 //! directory, so one directive puts dav1d on every link that goes through
-//! `media`: a build script's link directives ride to the final binary and
-//! test, after the sys crate's own, so the static archives resolve left to
-//! right.
+//! `media`.
+//!
+//! The archive is taken whole (`+whole-archive`) because GNU ld resolves
+//! archives left to right: a build script's `-l` lands before the rlibs, so a
+//! plain `-ldav1d` is scanned while nothing references dav1d yet and its
+//! objects are dropped, leaving `libdav1d.o` from `ffmpeg_sys_next` with every
+//! `dav1d_*` undefined. Including the whole archive defines them first, and
+//! `--gc-sections` still drops what nothing uses.
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
-    println!("cargo:rustc-link-lib=static=dav1d");
+    println!("cargo:rustc-link-lib=static:+whole-archive=dav1d");
 }
