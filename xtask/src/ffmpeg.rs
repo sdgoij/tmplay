@@ -473,6 +473,14 @@ fn build_dav1d(pin: &Pin, target: &str, deployment: Option<&str>) -> Result<()> 
         .arg("--libdir=lib")
         .arg("--buildtype=release")
         .arg("-Ddefault_library=static");
+    // The prefix is linked into a `crt-static` Rust binary and FFmpeg's own
+    // objects use the static CRT, so dav1d has to as well. meson's release
+    // default is `/MD`, which leaves every CRT symbol in the archive imported
+    // from the DLL; FFmpeg's configure then fails its link test on
+    // `__imp__aligned_malloc` and reports dav1d missing rather than mismatched.
+    if cfg!(windows) {
+        setup.arg("-Db_vscrt=mt");
+    }
     if target != util::host_triple()? {
         let cross = dir.join(format!("meson-{target}.ini"));
         fs::write(&cross, meson_cross_file(target, deployment)?)
