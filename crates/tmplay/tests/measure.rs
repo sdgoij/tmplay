@@ -28,6 +28,10 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/testsrc/1080p30.mp4")
 }
 
+fn av1_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/av1/av1_10bit.mkv")
+}
+
 struct Measured {
     /// Open, decoder build and the first decoded-and-scaled frame.
     startup: Duration,
@@ -38,9 +42,9 @@ struct Measured {
     peak_kb: Option<u64>,
 }
 
-fn measure(compression: Compression) -> Measured {
+fn measure(path: PathBuf, compression: Compression) -> Measured {
     let started = Instant::now();
-    let mut media = Media::open(fixture()).expect("the fixture opens");
+    let mut media = Media::open(path).expect("the fixture opens");
     media.start(TARGET, false).expect("the decode thread starts");
 
     let mut first = None;
@@ -147,13 +151,24 @@ fn peak_rss_kb() -> Option<u64> {
 #[test]
 #[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
 fn measure_a_1080p30_file_at_800x480_without_compression() {
-    report("none", &measure(Compression::None));
+    report("none", &measure(fixture(), Compression::None));
 }
 
 #[test]
 #[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
 fn measure_a_1080p30_file_at_800x480_with_zlib() {
-    report("zlib-1", &measure(Compression::Zlib { level: 1 }));
+    report("zlib-1", &measure(fixture(), Compression::Zlib { level: 1 }));
+}
+
+/// The AV1 10-bit fixture through dav1d: the decode path the H.264 rows above
+/// do not cover, 160x90 scaled up to the reference geometry.
+#[test]
+#[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+fn measure_the_av1_ten_bit_file_at_800x480_with_zlib() {
+    report(
+        "av1-10bit zlib-1",
+        &measure(av1_fixture(), Compression::Zlib { level: 1 }),
+    );
 }
 
 /// Decode, scale and encode at the sizes a resizing window passes through,

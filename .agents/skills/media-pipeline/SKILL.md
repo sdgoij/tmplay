@@ -215,6 +215,12 @@ it, and the clock would need a rebase it does not need.
   `non-exhaustive-enums` for that case. Its wildcard arm panics on an unknown
   type, so `media` checks a side data's payload length first and only converts
   a known 36-byte display matrix.
+- **AV1 decodes through vendored dav1d.** The pinned static FFmpeg enables
+  `libdav1d` (ADR 009); building the prefix needs meson, ninja and pkg-config
+  beside the C toolchain. The fixtures are `crates/media/fixtures/av1/`:
+  8-bit, 10-bit and an HDR clip whose colour lives in the container, because
+  SVT-AV1 writes only the matrix coefficients into the sequence header — the
+  fixture README records both generation passes.
 - **`unsafe` stays out of our code.** Use the safe wrapper. A direct
   `ffmpeg::ffi` call needs an ADR, a scoped allow and a `SAFETY:` note.
 - **The build links one static FFmpeg.** The prefix is

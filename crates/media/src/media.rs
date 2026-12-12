@@ -57,6 +57,23 @@ pub struct VideoInfo {
     pub rotation: Rotation,
     /// The video codec's short name, for a status line or an error.
     pub codec: &'static str,
+    /// The sample depth of the decoded picture: 8, 10 or 12.
+    pub bit_depth: u8,
+    /// The wide-gamut transfer the stream carries, when it carries one.
+    pub hdr: Option<Hdr>,
+}
+
+/// A wide-gamut transfer the pipeline names but does not tone-map.
+///
+/// The detection reads the stream's colour description at open, so the
+/// player can warn before the first frame; the picture plays as it decodes
+/// (M9, ADR 009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hdr {
+    /// SMPTE ST 2084 (PQ).
+    Pq,
+    /// ARIB STD-B67 (HLG).
+    Hlg,
 }
 
 /// The stream properties of the audio track.
@@ -380,6 +397,8 @@ impl State {
                     frame_rate: track.rate(),
                     rotation,
                     codec: track.codec(),
+                    bit_depth: track.bit_depth(),
+                    hdr: track.hdr(),
                 }
             }),
             audio: audio.as_ref().map(|track| AudioInfo {

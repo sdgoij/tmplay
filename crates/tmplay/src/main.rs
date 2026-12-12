@@ -19,7 +19,7 @@ use audio::{Analyzer, Output, Playhead};
 use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
-use media::{AudioChunk, FrameRate, Media, MediaError, Poll, VideoFrame};
+use media::{AudioChunk, FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
 use player::Clock;
 use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
@@ -573,6 +573,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     // exists once the first one plays.
     let mut item = Item::open(&queue[0])?;
     note_missing_cover(cli, &item, &mut warnings);
+    note_hdr(&item, &mut warnings);
 
     // The device is opened before the alternate screen so a missing one is one
     // line on the normal screen, never a mid-playback surprise (ADR 004). A
@@ -696,6 +697,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
 
             item = Item::open(&queue[index])?;
             note_missing_cover(cli, &item, &mut warnings);
+            note_hdr(&item, &mut warnings);
             presentation = prepare(
                 cli,
                 kind,
@@ -811,6 +813,18 @@ fn note_missing_cover(cli: &Cli, item: &Item, warnings: &mut Vec<String>) {
     if item.info.video.is_none() && cli.viz == VizArg::Cover && !item.media.has_cover() {
         warnings.push("this file has no embedded cover; using the spectrum visualisation".to_owned());
     }
+}
+
+/// Notes a file that opens as HDR. The pipeline plays the picture as it
+/// decodes, so the warning is the player telling the truth about the one
+/// thing it does not yet do: tone-map it.
+fn note_hdr(item: &Item, warnings: &mut Vec<String>) {
+    let transfer = match item.info.video.as_ref().and_then(|video| video.hdr) {
+        Some(Hdr::Pq) => "SMPTE ST 2084",
+        Some(Hdr::Hlg) => "HLG",
+        None => return,
+    };
+    warnings.push(format!("this file is HDR ({transfer}) and plays without tone mapping"));
 }
 
 /// The output device, opened once and reused by every queued item.

@@ -72,7 +72,7 @@ pub fn run(target: Option<String>, tag: Option<String>) -> Result<()> {
     util::copy(&root.join("packaging").join("NOTICE.md"), &stage.join("NOTICE.md"))?;
 
     let prefix = ffmpeg::prefix_path(&target)?;
-    for licence in ["COPYING.LGPLv2.1", "COPYING.LGPLv3"] {
+    for licence in ["COPYING.LGPLv2.1", "COPYING.LGPLv3", "COPYING.dav1d"] {
         let source = prefix.join(licence);
         if !source.is_file() {
             bail!("{} is missing from the static build", source.display());

@@ -19,6 +19,8 @@ const AV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures
 // Five seconds long, so the queue case has time to send its keys before an item
 // ends on its own.
 const LONG_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/testsrc/1080p30.mp4");
+const AV1_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av1/av1_10bit.mkv");
+const AV1_HDR_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av1/av1_hdr.mkv");
 const AUDIO_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
 const COVER_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone-cover.mp3");
 
@@ -470,6 +472,81 @@ fn an_escape_in_a_file_name_cannot_reach_the_terminal() {
     assert!(status.success(), "playback failed: {output}");
     assert!(output.contains("evil?[31m.mp4"), "the label is missing: {output}");
     assert!(!output.contains("evil\x1b[31m.mp4"), "the escape escaped: {output}");
+}
+
+#[test]
+fn an_av1_ten_bit_file_plays_end_to_end() {
+    let mut terminal = FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &[AV1_FIXTURE, "--loop"], 80, 24, (10, 20))
+        .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"a=T", Duration::from_secs(5)),
+        "the AV1 file never placed a frame: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"> av1_10bit.mkv ", Duration::from_secs(10)),
+        "no status row: {}",
+        terminal.captured_text()
+    );
+    // Pause before quitting for the reason the other video cases give: the pty
+    // loses the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    assert!(
+        output.contains("a=T,f=24,s=800,v=450"),
+        "wrong frame geometry: {output}"
+    );
+    assert!(output.contains("a=d,d=I,i=1,q=2"), "no image delete: {output}");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
+fn an_hdr_file_warns_once_and_plays() {
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[AV1_HDR_FIXTURE, "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"a=T", Duration::from_secs(5)),
+        "the HDR file never placed a frame: {}",
+        terminal.captured_text()
+    );
+    // Pause before quitting for the reason the other video cases give: the pty
+    // loses the tail of a busy player when the child exits.
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    let output = terminal.captured_text();
+
+    assert!(status.success(), "playback failed: {output}");
+    // The warning lands on stderr before the alternate screen, and the pty
+    // merges stderr with stdout.
+    assert!(
+        output.contains("tmplay: this file is HDR (SMPTE ST 2084)"),
+        "no HDR warning: {output}"
+    );
 }
 
 #[test]

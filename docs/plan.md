@@ -1,11 +1,13 @@
 # tmplay implementation plan
 
-Status: M0–M8 complete. `crates/frame`, `crates/kitty`, `crates/terminal`,
+Status: M0–M9 complete.
+`crates/frame`, `crates/kitty`, `crates/terminal`,
 `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay` and the
 dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
 video and audio with the audio device as the master clock, in a kitty terminal
-or with the truecolor half-block fallback, and `tmplay song.flac` plays an
-audio-only file as a retro visualisation.
+or with the truecolor half-block fallback, `tmplay song.flac` plays an
+audio-only file as a retro visualisation, and AV1 — 10-bit among them —
+decodes through the vendored dav1d (ADR 009).
 
 ## Goal
 
@@ -759,6 +761,138 @@ the extension filter, the walk depth, the recursive order, the hidden-entry
 skip, the seeded shuffle, the wrapping rule, each playlist format, the HLS
 distinction, relative/file-URI resolution and the cycle and skip warnings.
 
+### M9 — AV1 10-bit playback (done)
+
+The probe names AV1 and the README claims the containers FFmpeg decodes, but
+the pinned static FFmpeg cannot decode it. The pin (release/9.1) configures
+FFmpeg with no external libraries and no hardware acceleration, so its only
+AV1 decoder is the native `av1` one — and in 9.1 that decoder is hwaccel-only:
+`get_pixel_format` in `av1dec.c` offers the hardware formats, calls
+`ff_get_format`, and returns `ENOSYS` when no hwaccel is attached ("Your
+platform doesn't support hardware accelerated AV1 decoding"). The static build
+enables no AV1 hwaccel — VideoToolbox, D3D12VA, NVDEC and Vulkan are all off —
+so every AV1 packet fails, 8-bit and 10-bit alike, measured on the r1 prefix
+for aarch64-apple-darwin:
+
+```text
+media: failed after 0 frames: decoding av1 failed: Function not implemented
+```
+
+`media::codecs()` still answers `av1=yes`, because `decoder::find` locates the
+native decoder: the probe is honest about registration and lies about
+capability, and the gap is only visible at decode time. The goal is that AV1
+plays through the linked static FFmpeg — no system library, no sidecar — with
+10-bit as the headline case; 12-bit and 4:2:2/4:4:4 ride the same path.
+
+The decision is vendored dav1d, recorded in an ADR (0009). The alternatives:
+
+| Option | Why it loses |
+|---|---|
+| Enable an AV1 hwaccel (VideoToolbox, D3D12VA, NVDEC) | Not a rival: the planned follow-up (Future work, ADR 003) that stacks on dav1d. It stays out of this milestone — ffmpeg-next 9.1 has no hardware device context, headless CI carries no AV1 GPU, and the hwaccels need their own build flags. See "What this leaves for hwaccel" below. |
+| `libaom` instead of dav1d | Also LGPL-compatible, but slower and a cmake build; no advantage here. |
+| Bump the pin hoping the native decoder grows a software path | 9.1's `av1dec.c` says it does not ("Since now the av1 decoder doesn't support native decode"); cheap to try, unverifiable until a release says otherwise. |
+| Pure-Rust AV1 decoding | There is no software AV1 decoder in Rust; the dav1d bindings are still C. |
+
+dav1d is BSD-2-Clause, decodes 8/10/12-bit 4:2:0/4:2:2/4:4:4 in software, and
+FFmpeg's `libdav1d` wrapper keeps the build LGPL. The registration order
+favours it: `codec_list.c` follows `allcodecs.c`'s extern order, where
+`ff_libdav1d_decoder` sits ahead of `ff_av1_decoder`, so once dav1d is enabled
+`decoder::find(AV1)` resolves to it. dav1d is pinned like FFmpeg — a
+`dav1d-source.pin` with url, branch and full commit id, cloned blobless — and
+built per target before FFmpeg's configure: meson, release build, static
+library, staged under `target/ffmpeg-static/dav1d/`. FFmpeg's configure gets
+`--enable-libdav1d`; configure locates dav1d through pkg-config, and the build
+points `PKG_CONFIG_PATH` at the staged `dav1d.pc`, so no system libdav1d is
+involved. `RECIPE` moves 1 → 2, which renames the published prefix and
+republishes the five stage1 releases; the stage1 workflow installs meson,
+ninja and pkg-config beside nasm. dav1d's licence text joins the prefix's
+COPYING files and `packaging/NOTICE.md`.
+
+The decode path needs no format change: `VideoFilter` already builds swscale
+from the decoder's own format, and swscale converts `YUV420P10LE` to RGB24. The
+Rust additions are open-time metadata only — the sample depth from the
+decoder's format, and the container's colour for the HDR warning (the one
+`unsafe` read ADR 009's amendment records) — and neither touches the
+conversion path.
+
+1. **xtask** — `dav1d-source.pin`; the dav1d build and staging step in
+   `ffmpeg build`; `--enable-libdav1d` and its flags in the configure line;
+   the licence copy; `RECIPE` 2; the stage1 workflow's new prerequisites; the
+   README and CONTRIBUTING note that building the prefix now needs meson,
+   ninja and python3 (and nasm for x86_64, as before).
+2. **The switch, verified** — rebuild the host prefix and decode a 10-bit
+   fixture through `Media`; the failure above is the watched red, and the
+   `av1=yes` probe is now truthful.
+3. **Fixtures** — `crates/media/fixtures/av1/`: `av1_10bit.mkv` (SDR,
+   `yuv420p10le`, the headline case), `av1_8bit.mkv` (the path that must not
+   change) and `av1_hdr.mkv` (BT.2020 primaries with a SMPTE ST 2084 transfer,
+   master display and content light written by the encoder). Each is 160×90,
+   10 fps, one second of `testsrc2`, keyframes every five frames, generated
+   once with a full local FFmpeg — the LGPL build links no AV1 encoder, the
+   same reason `1080p30.mp4` exists — and pinned by SHA-256 in a README
+   beside it, generation command included:
+
+   ```sh
+   ffmpeg -hide_banner -loglevel error \
+     -f lavfi -i "testsrc2=size=160x90:rate=10" \
+     -t 1 -pix_fmt yuv420p10le -c:v libsvtav1 \
+     -g 5 -keyint_min 5 -sc_threshold 0 \
+     crates/media/fixtures/av1/av1_10bit.mkv
+   ```
+
+4. **media** — integration cases for the 10-bit fixture (probe values, ten
+   frames at the target, PTS, content, a seek, a restart from a finished
+   playback) and the HDR fixture's detection; `VideoInfo` gains the bit depth
+   and an HDR flag; the `codecs()` test asserts `av1` beside `h264` and `aac`;
+   the HDR rule is a unit case over hand-built colour values — BT.2020
+   primaries with a PQ or HLG transfer is HDR, anything else is not.
+5. **tmplay** — one warning when a file opens as HDR, on the missing-device
+   pattern: a stderr line naming the transfer, and the picture plays.
+   `--probe` needs no change. A PTY case plays the 10-bit fixture end to end,
+   Unix-only like the other PTY cases.
+6. **Docs** — this milestone flipped to done; the README's codec claims and
+   build prerequisites; `packaging/NOTICE.md`; a 10-bit decode measurement in
+   `docs/perf.md`; the media-pipeline skill's fixture note.
+
+HDR is named, not tone-mapped, in this milestone. 10-bit AV1 in the wild is
+usually HDR, and the risk table already carries the rule: "a libav tonemap
+filter or a named refusal, never a silent colour shift". The static build
+disables avfilter, so there is no libav tonemap filter to reach and a
+hand-written tonemap is a milestone of its own; the detection half ships
+here. Tone mapping stays in future work.
+
+What this leaves for hwaccel. Hardware decode is the plan's own future work,
+and ADR 003 says it arrives as an hwaccel configuration behind the same
+decoder port. For AV1 that is a win-win over this milestone: the native
+decoder's 9.1 format table offers VideoToolbox, D3D12VA and NVDEC for 10-bit
+4:2:0, so the follow-up decodes in hardware where the machine has an AV1 GPU
+and dav1d remains the floor everywhere else. It stays out of M9 because
+`ffmpeg-next` 9.1 exposes no hardware device context — the follow-up's first
+act is an `ffmpeg::ffi` exception under the workspace rule or an upstream API
+— headless CI carries no AV1 GPU, and the hwaccels need their own build
+flags. ADR 009 records the rest: the native decoder stays registered, second
+in order, and `decoder::find_by_name("av1")` is the safe-API door the
+follow-up walks through.
+
+Exit: `tmplay av1_10bit.mkv` plays ten frames at the target geometry in a kitty
+terminal and in half-block, with real PTS and a clean `q`; the integration
+suite decodes all three fixtures through the linked decoder, and before dav1d
+is linked the 10-bit case fails with `Function not implemented` — that failure
+was watched; an HDR file opens with one named warning and plays, an SDR 10-bit
+file opens without one; a clean host's `just static-fetch` installs the r2
+prefix; `just gate` is green and the release archives relink against it.
+12-bit and 4:2:2/4:4:4 need no code of their own: if the first 12-bit file
+exposes a swscale gap, it is recorded as a follow-up, not silently fixed.
+
+What landed, beside the plan: dav1d 1.5.5 is the pin. SVT-AV1 4.3.0 writes
+only the matrix coefficients into the AV1 sequence header, so `av1_hdr.mkv`
+carries its colour in the container's Colour element and was remuxed once
+with the colour options; the fixture README records both passes. The bit
+depth and the HDR flag are read from the decoder context at open, before the
+first frame, so the warning lands on the clean screen. `ffmpeg build` now
+refuses a prefix installed at another recipe, so the r2 bump rebuilds rather
+than relinking r1's objects.
+
 ## Repository layout (target)
 
 ```text
@@ -812,7 +946,9 @@ crate that needs it.
 `ffmpeg-next` links FFmpeg through `ffmpeg-sys-next`; there is no
 `ffmpeg`/`ffprobe` process. The workspace links one pinned static FFmpeg prefix,
 found through `FFMPEG_DIR` in `.cargo/config.toml`, with GPL components
-disabled; there is no shared-library or `pkg-config` build. Release artifacts
+disabled. There is no shared-library or system-`pkg-config` FFmpeg; configure
+uses `pkg-config` only to locate the dav1d staged beside it (ADR 009). Release
+artifacts
 ship FFmpeg's LGPL notices and the relinking terms for the static linkage
 (ADR 003).
 
@@ -826,13 +962,13 @@ ship FFmpeg's LGPL notices and the relinking terms for the static linkage
 | Audio device latency or drift | audio playhead clock, 50 ms resync, fake-clock tests, monotonic fallback |
 | FFmpeg version or codec set differs | pin the supported major in `media`, print it in `--probe`, exit 4 with the codec name when it is absent, keep the pinned static prefix as the reproducible build |
 | A decoder bug aborts the process | pinned FFmpeg, fixtures and fuzzed metadata inputs, a dedicated decode thread; a C abort/segfault is an accepted in-process risk, not a handled error |
-| Build prerequisites block a contributor | document the C toolchain and `just static-fetch`, and keep the gate error message actionable |
+| Build prerequisites block a contributor | document the C toolchain, meson, ninja, pkg-config and `just static-fetch`, and keep the gate error message actionable |
 | LGPL compliance for a shipped binary | release links the pinned LGPL-only static FFmpeg, ships notices and relinking terms, and records the FFmpeg configure line |
 | Terminal is slow or over SSH | target-size decode, zlib level 1, frame dropping, `--fps` cap |
 | tmux eats the APC | `allow-passthrough` check, wrapper unit test, half-block fallback |
 | Untrusted metadata injects escapes | sanitise every string before it reaches a control sequence or the OSD |
 | VFR/rotation changes the grid | PTS-driven scheduling, rotation-aware probe, integration fixture |
-| HDR/10-bit input looks wrong | v1 accepts SDR 8-bit; a libav tonemap filter or a named refusal, never a silent colour shift |
+| HDR/10-bit input looks wrong | 10-bit decodes and plays; an HDR file is named once at open and plays untonemapped (the static build has no tonemap filter), so a silent colour shift becomes a warning |
 
 ## Open questions
 

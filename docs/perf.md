@@ -274,3 +274,30 @@ Decode is per pixel, so it is the comparable number: about 12 ns/pixel for base6
 Both sides now favour PNG for photographic content, so `--encode auto` (the default) uses it when the probe's `a=q,e=T,f=100` query is answered `OK`, and RGB24 otherwise. A terminal that does not implement `f=100` is detected by the query rather than guessed from its name, the same rule as placeholders and the cursor policy. `--encode rgb` and `--encode png` force either choice.
 
 `--compress` does not apply to a PNG frame: a PNG is already deflated, and wrapping it in `o=z` again (`S=` pre-compression size) would add a second deflate for at most a few percent. The renderer forces `Compression::None` for a PNG frame.
+
+## 2026-12-12 — AV1 10-bit through dav1d at 800x480
+
+M9 adds AV1 decode through the vendored dav1d (ADR 009). The measurement is
+the AV1 case in the pipeline harness:
+
+```sh
+cargo test -p tmplay --release --test measure -- --ignored --nocapture \
+  --exact measure_the_av1_ten_bit_file_at_800x480_with_zlib
+```
+
+Host: Apple M1 Pro (arm64), macOS 26.2, rustc 1.98.0, release profile. Fixture:
+the committed `crates/media/fixtures/av1/av1_10bit.mkv`, 160x90 at 10 fps, ten
+frames of 10-bit AV1 from SVT-AV1, decoded by dav1d 1.5.5 and scaled to 800x480.
+
+| Compression | Startup | Frames after startup | Per frame | Throughput | Bytes/frame |
+|---|---|---|---|---|---|
+| zlib level 1 | 8.2 ms | 9 | 12.0 ms | 83 fps | 369 237 |
+
+Against the budgets: startup is 8.2 ms against < 500 ms, and 12.0 ms per frame
+is well inside a 33.3 ms interval, so the decode, scale and encode path has
+about 21 ms of headroom on this host. Peak RSS is not sampled on macOS.
+
+Caveat: the fixture is 160x90, so the measured decode is small and most of the
+12 ms is swscale plus zlib at 800x480. This records the AV1 path's cost, not
+the cost of a full-resolution AV1 file; a camera-sized AV1 benchmark would need
+a larger committed fixture.

@@ -58,12 +58,13 @@ jobs:
         run: rustup show
       - name: Install the FFmpeg build tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nasm yasm
+        run: sudo apt-get update && sudo apt-get install -y nasm yasm meson ninja-build pkg-config
       # x86_64's assembly needs an assembler; configure would otherwise build a
-      # crippled library. Apple silicon's assembly is built by clang.
+      # crippled library. Apple silicon's assembly is built by clang. meson,
+      # ninja and pkg-config build dav1d, which the FFmpeg configure links.
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm
+        run: brew install nasm meson ninja pkg-config
       # v1 is the newest major; its Node 20 runtime is upstream's to update.
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
@@ -81,9 +82,13 @@ jobs:
           $link = Join-Path (Split-Path $cl) 'link.exe'
           if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      # dav1d is meson-based; pip carries meson and ninja, and pkg-config is
+      # how the FFmpeg configure finds the staged dav1d.
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
-        run: choco install nasm make -y --no-progress
+        run: |
+          choco install nasm make pkgconfiglite -y --no-progress
+          python -m pip install meson ninja
       - name: Resolve the release and asset
         id: identity
         shell: bash

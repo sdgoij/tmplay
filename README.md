@@ -49,6 +49,10 @@ truecolor half-block renderer. The milestones are in
 exists, not when the plan names it; see
 [ADR 001](docs/adr/0001-workspace-layering.md).
 
+AV1 decodes in software through the vendored dav1d, 8- and 10-bit among them
+(ADR 009); a file that opens as HDR warns once on stderr and plays
+untonemapped, because the static build carries no tonemap filter.
+
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:
 
@@ -160,9 +164,10 @@ names it in `.cargo/config.toml` as `FFMPEG_DIR`, so `just` and a bare `cargo`
 agree and nothing has to be exported. The `just` recipes install the prefix on
 first use: the published asset for this pin and host, or a source build when
 the pin has none yet (`just static-fetch` installs without building). Building
-the prefix needs a C toolchain and, for x86_64, `nasm`; on Windows it needs an
-x64 Native Tools Command Prompt. There is no `pkg-config`, Homebrew or
-distribution FFmpeg to install.
+the prefix needs a C toolchain, `python3`, `meson`, `ninja` and `pkg-config` —
+dav1d, the AV1 decoder, is built beside FFmpeg (ADR 009) — and, for x86_64,
+`nasm`; on Windows it needs an x64 Native Tools Command Prompt. There is no
+Homebrew or distribution FFmpeg to install.
 
 `default-members` makes the root's `cargo run` mean the player:
 
@@ -212,18 +217,21 @@ decisions in `docs/adr/`.
 tmplay is MIT OR Apache-2.0. See [`LICENSE.md`](LICENSE.md).
 
 tmplay links FFmpeg in-process (ADR 003). FFmpeg is LGPL-2.1-or-later when
-built without `--enable-gpl`, and no GPL or nonfree component is enabled. A
-release archive carries [`packaging/NOTICE.md`](packaging/NOTICE.md), and the
+built without `--enable-gpl`, and no GPL or nonfree component is enabled. The
+static prefix also carries dav1d 1.5.5 (BSD-2-Clause), the AV1 decoder FFmpeg
+links through `libdav1d` (ADR 009); its licence text travels with the archive
+beside FFmpeg's. A release archive carries
+[`packaging/NOTICE.md`](packaging/NOTICE.md), and the
 static linkage terms are: FFmpeg is linked statically into the executable, so
 the archive ships no DLLs, Linux needs no libav packages and macOS needs no
 Homebrew. The archives cover Linux (`x86_64` and `aarch64`), Windows (`x86_64`)
 and macOS (`x86_64` and `arm64`), each built from the revision named here by
 the same task. Each archive
-carries FFmpeg's licence texts and names the source revision and the build
-task (`cargo xtask ffmpeg build`), and the project provides the object files
-and static libraries used for the build on request, so a modified FFmpeg can be
-relinked. Apple's system frameworks are still loaded dynamically; macOS provides
-no static libSystem.
+carries FFmpeg's and dav1d's licence texts and names the source revisions and
+the build task (`cargo xtask ffmpeg build`), and the project provides the
+object files and static libraries used for the build on request, so a modified
+FFmpeg can be relinked. Apple's system frameworks are still loaded
+dynamically; macOS provides no static libSystem.
 
 `cargo xtask release [--target <triple>]` packages the binary, `LICENSE.md`,
 `README.md` and the notices, and refuses to write an archive unless the tag is

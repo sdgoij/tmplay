@@ -13,16 +13,20 @@ use std::process::{Command, Stdio};
 /// it from any directory.
 const PIN: &str = include_str!("../ffmpeg-source.pin");
 
+/// The dav1d revision the prefix links, pinned like the FFmpeg source.
+const DAV1D_PIN: &str = include_str!("../dav1d-source.pin");
+
 /// Part of the release name. Bump it when the configure flags or the staged
 /// files change: the pin alone does not describe those.
-const RECIPE: u32 = 1;
+const RECIPE: u32 = 2;
 
 const PARTS: [&str; 5] = ["avcodec", "avformat", "avutil", "swscale", "swresample"];
 
-const CONFIGURE: [&str; 12] = [
+const CONFIGURE: [&str; 13] = [
     "--enable-static",
     "--disable-shared",
     "--enable-pic",
+    "--enable-libdav1d",
     "--disable-programs",
     "--disable-doc",
     "--disable-avdevice",
@@ -49,11 +53,11 @@ struct Identity {
     asset: String,
 }
 
-fn pin() -> Result<Pin> {
+fn pin_from(name: &str, text: &str) -> Result<Pin> {
     let mut url = None;
     let mut branch = None;
     let mut commit = None;
-    for line in PIN.lines() {
+    for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -70,10 +74,20 @@ fn pin() -> Result<Pin> {
         }
     }
     Ok(Pin {
-        url: url.context("ffmpeg-source.pin has no url line")?,
-        branch: branch.context("ffmpeg-source.pin has no branch line")?,
-        commit: commit.context("ffmpeg-source.pin has no commit line")?,
+        url: url.context(format!("{name} has no url line"))?,
+        branch: branch.context(format!("{name} has no branch line"))?,
+        commit: commit.context(format!("{name} has no commit line"))?,
     })
+}
+
+/// The FFmpeg revision the prefix is built from.
+fn pin() -> Result<Pin> {
+    pin_from("ffmpeg-source.pin", PIN)
+}
+
+/// The dav1d revision the prefix links.
+fn dav1d_pin() -> Result<Pin> {
+    pin_from("dav1d-source.pin", DAV1D_PIN)
 }
 
 fn target_arg(target: Option<&str>) -> Result<String> {
@@ -136,6 +150,48 @@ fn prefix_for(target: &str) -> Result<PathBuf> {
     })
 }
 
+/// Where dav1d's source, build tree and staged prefix live. dav1d is a
+/// dependency of the FFmpeg configure, so it gets its own trees under the
+/// cache, one pair per target like the prefix.
+fn dav1d_dir() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("dav1d"))
+}
+
+fn dav1d_src() -> Result<PathBuf> {
+    Ok(dav1d_dir()?.join("src"))
+}
+
+fn dav1d_prefix(target: &str) -> Result<PathBuf> {
+    let dir = dav1d_dir()?;
+    Ok(if target == util::host_triple()? {
+        dir.join("prefix")
+    } else {
+        dir.join(format!("prefix-{target}"))
+    })
+}
+
+fn dav1d_build_dir(target: &str) -> Result<PathBuf> {
+    let dir = dav1d_dir()?;
+    Ok(if target == util::host_triple()? {
+        dir.join("build")
+    } else {
+        dir.join(format!("build-{target}"))
+    })
+}
+
+fn dav1d_lib_name() -> &'static str {
+    if cfg!(windows) { "dav1d.lib" } else { "libdav1d.a" }
+}
+
+/// A dav1d stage carrying the pinned revision. The stamp is what makes a pin
+/// bump rebuild the library: an unrelated recipe bump cannot copy the previous
+/// revision's archive into the new prefix.
+fn dav1d_ready(prefix: &Path, commit: &str) -> bool {
+    prefix.join("lib").join(dav1d_lib_name()).is_file()
+        && prefix.join("include").join("dav1d").join("dav1d.h").is_file()
+        && fs::read_to_string(prefix.join(".dav1d-revision")).is_ok_and(|stamp| stamp.trim() == commit)
+}
+
 /// The directory everything else must agree on. `release` asks rather than
 /// spelling it out, because a second idea of where the prefix lives is how the
 /// licence copy once looked under `target/` while the fetch had installed it
@@ -151,6 +207,21 @@ fn lib_name() -> &'static str {
 
 fn ready(prefix: &Path) -> bool {
     prefix.join("lib").join(lib_name()).is_file() && prefix.join("include").join("libavutil").join("avutil.h").is_file()
+}
+
+/// The stage tag a prefix was built or installed at, when it says.
+fn installed_tag(prefix: &Path) -> Option<String> {
+    fs::read_to_string(prefix.join(".ffmpeg-stage1"))
+        .ok()
+        .map(|tag| tag.trim().to_owned())
+}
+
+/// A prefix that is complete and current: the recipe that built it is the
+/// one that links it, so a configure change never relinks a stale one.
+fn fresh(prefix: &Path, tag: &str) -> bool {
+    ready(prefix)
+        && prefix.join("lib").join(dav1d_lib_name()).is_file()
+        && installed_tag(prefix).as_deref() == Some(tag)
 }
 
 /// Prints `tag=` and `asset=` for a target, which is what the workflow reads.
@@ -171,15 +242,17 @@ pub fn build(target: Option<&str>) -> Result<()> {
     let target = target_arg(target)?;
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
-    // An explicit TMPLAY_FFMPEG_STATIC asks for a rebuild into that directory,
-    // even when it already holds a prefix.
-    if util::env_nonempty("TMPLAY_FFMPEG_STATIC").is_none() && ready(&prefix) {
-        eprintln!("xtask: {} is already built", prefix.display());
-        return Ok(());
-    }
     let id = identity(Some(&target))?;
     if id.url.is_empty() || id.branch.is_empty() {
         bail!("ffmpeg-source.pin needs url and branch");
+    }
+    // An explicit TMPLAY_FFMPEG_STATIC asks for a rebuild into that directory,
+    // even when it already holds a prefix. A prefix at another recipe is not
+    // current: a configure change must not link the objects a previous
+    // recipe staged.
+    if util::env_nonempty("TMPLAY_FFMPEG_STATIC").is_none() && fresh(&prefix, &id.tag) {
+        eprintln!("xtask: {} is already built", prefix.display());
+        return Ok(());
     }
     if cfg!(windows) && (util::env_nonempty("INCLUDE").is_none() || util::env_nonempty("LIB").is_none()) {
         bail!("INCLUDE and LIB are unset; run from an x64 Native Tools Command Prompt");
@@ -209,6 +282,10 @@ pub fn build(target: Option<&str>) -> Result<()> {
     let src = cache.join("src");
     clone_source(&id, &src)?;
     checkout_pin(&id, &src)?;
+
+    // dav1d before FFmpeg: the configure below links it through pkg-config,
+    // and configure fails outright without it.
+    build_dav1d(&dav1d_pin()?, &target, deployment.as_deref())?;
 
     let mut flags: Vec<String> = CONFIGURE.iter().map(|flag| (*flag).to_owned()).collect();
     if let Some(deployment) = &deployment {
@@ -254,6 +331,12 @@ pub fn build(target: Option<&str>) -> Result<()> {
     if let Some(deployment) = &deployment {
         configure.env("MACOSX_DEPLOYMENT_TARGET", deployment);
     }
+    // FFmpeg's configure finds libdav1d through pkg-config, and the staged
+    // dav1d.pc names its own stage directory.
+    configure.env(
+        "PKG_CONFIG_PATH",
+        util::msys(&dav1d_prefix(&target)?.join("lib").join("pkgconfig")),
+    );
     util::with_msvc_tools(&mut configure);
     util::run(&mut configure, "configure")?;
 
@@ -296,6 +379,15 @@ pub fn build(target: Option<&str>) -> Result<()> {
     for licence in ["COPYING.LGPLv2.1", "COPYING.LGPLv3"] {
         util::copy(&src.join(licence), &prefix.join(licence))?;
     }
+    // dav1d is BSD-2-Clause; its text travels under its own name.
+    util::copy(&dav1d_src()?.join("COPYING"), &prefix.join("COPYING.dav1d"))?;
+    // FFmpeg's libavcodec.a carries dav1d's wrapper, and the sys crate links
+    // the prefix's five core libraries but not dav1d; media's build script
+    // links it from this same directory, so it travels in the prefix.
+    util::copy(
+        &dav1d_prefix(&target)?.join("lib").join(dav1d_lib_name()),
+        &prefix.join("lib").join(dav1d_lib_name()),
+    )?;
     let marker = prefix.join(".ffmpeg-stage1");
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
 
@@ -313,6 +405,93 @@ pub fn build(target: Option<&str>) -> Result<()> {
 
     eprintln!("xtask: {} is ready for {}", prefix.display(), id.tag);
     Ok(())
+}
+
+/// Builds dav1d for a target and stages its static library and headers.
+///
+/// dav1d is meson-based and pinned like FFmpeg. The stage is what
+/// `PKG_CONFIG_PATH` points at when FFmpeg's configure looks for it, and
+/// the library is what the FFmpeg link then resolves `-ldav1d` against.
+fn build_dav1d(pin: &Pin, target: &str, deployment: Option<&str>) -> Result<()> {
+    let stage = dav1d_prefix(target)?;
+    if dav1d_ready(&stage, &pin.commit) {
+        eprintln!("xtask: {} is already built", stage.display());
+        return Ok(());
+    }
+    for tool in ["meson", "ninja", "pkg-config"] {
+        if util::find_on_path(tool).is_none() {
+            bail!(
+                "{tool} is required to build dav1d (brew install meson ninja pkg-config, or apt-get install meson ninja-build pkg-config)"
+            );
+        }
+    }
+
+    let dir = dav1d_dir()?;
+    let src = dav1d_src()?;
+    util::ensure_dir(&dir)?;
+    let id = Identity {
+        url: pin.url.clone(),
+        branch: pin.branch.clone(),
+        commit: pin.commit.clone(),
+        target: target.to_owned(),
+        tag: String::new(),
+        asset: String::new(),
+    };
+    clone_source(&id, &src)?;
+    checkout_pin(&id, &src)?;
+
+    let build_dir = dav1d_build_dir(target)?;
+    util::remove_dir(&build_dir)?;
+    util::remove_dir(&stage)?;
+    let mut setup = Command::new("meson");
+    setup
+        .arg("setup")
+        .arg(util::msys(&build_dir))
+        .arg(util::msys(&src))
+        .arg(format!("--prefix={}", util::msys(&stage)))
+        .arg("--libdir=lib")
+        .arg("--buildtype=release")
+        .arg("-Ddefault_library=static");
+    if target != util::host_triple()? {
+        let cross = dir.join(format!("meson-{target}.ini"));
+        fs::write(&cross, meson_cross_file(target, deployment)?)
+            .with_context(|| format!("writing {}", cross.display()))?;
+        setup.arg(format!("--cross-file={}", util::msys(&cross)));
+    }
+    if let Some(deployment) = deployment {
+        setup.env("MACOSX_DEPLOYMENT_TARGET", deployment);
+    }
+    util::with_msvc_tools(&mut setup);
+    util::run(&mut setup, "meson setup")?;
+
+    let mut compile = Command::new("meson");
+    compile.arg("compile").arg("-C").arg(util::msys(&build_dir));
+    util::with_msvc_tools(&mut compile);
+    util::run(&mut compile, "meson compile")?;
+
+    let mut install = Command::new("meson");
+    install.arg("install").arg("-C").arg(util::msys(&build_dir));
+    util::with_msvc_tools(&mut install);
+    util::run(&mut install, "meson install")?;
+    let stamp = stage.join(".dav1d-revision");
+    fs::write(&stamp, format!("{}\n", pin.commit)).with_context(|| format!("writing {}", stamp.display()))?;
+    eprintln!("xtask: dav1d is staged at {}", stage.display());
+    Ok(())
+}
+
+/// A meson cross file for the second macOS architecture, the same one-SDK,
+/// two-slices trick the FFmpeg configure uses: clang selects the slice with
+/// `--target`, and the deployment floor travels with it.
+fn meson_cross_file(target: &str, deployment: Option<&str>) -> Result<String> {
+    let (family, cpu) = match target {
+        "aarch64-apple-darwin" => ("aarch64", "aarch64"),
+        "x86_64-apple-darwin" => ("x86_64", "x86_64"),
+        _ => bail!("no meson cross mapping for {target}"),
+    };
+    let min = deployment.unwrap_or("11.0");
+    Ok(format!(
+        "[binaries]\nc = 'clang'\nar = 'ar'\nstrip = 'strip'\n\n[host_machine]\nsystem = 'darwin'\ncpu_family = '{family}'\ncpu = '{cpu}'\nendian = 'little'\n\n[properties]\nc_args = ['--target={target}', '-mmacosx-version-min={min}']\n"
+    ))
 }
 
 fn clone_source(id: &Identity, src: &Path) -> Result<()> {
@@ -388,8 +567,12 @@ pub fn pack(target: Option<&str>) -> Result<()> {
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    if !ready(&prefix) {
-        bail!("{} has no static FFmpeg to pack", prefix.display());
+    if !fresh(&prefix, &id.tag) {
+        bail!(
+            "{} has no current {} prefix; run `cargo xtask ffmpeg build` first",
+            prefix.display(),
+            id.tag
+        );
     }
     // `target/`, not `dist/`: the archive jobs upload `dist/*` for the release,
     // and a packed prefix in there would be published as a release asset.
@@ -419,7 +602,7 @@ pub fn publish(target: Option<&str>) -> Result<()> {
     }
     let short: String = id.commit.chars().take(12).collect();
     let notes = format!(
-        "Static FFmpeg prefix for tmplay, built from commit `{}` on `{}` with the `xtask` crate.\n\n- source: `{}`, `{}`\n- payload: the prefix directory (`include/`, `lib/` and the two COPYING files)\n- consumed by the archive jobs in `ci.yml` and by `cargo xtask ffmpeg fetch`",
+        "Static FFmpeg prefix for tmplay, built from commit `{}` on `{}` with the `xtask` crate.\n\n- source: `{}`, `{}`\n- payload: the prefix directory (`include/`, `lib/` and the licence copies)\n- consumed by the archive jobs in `ci.yml` and by `cargo xtask ffmpeg fetch`",
         id.commit, id.target, id.url, id.branch
     );
     let exists = Command::new("gh")
@@ -526,6 +709,9 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     if !ready(&prefix) {
         bail!("{} did not contain lib/{}", id.asset, lib_name());
     }
+    if !prefix.join("lib").join(dav1d_lib_name()).is_file() {
+        bail!("{} did not contain lib/{}", id.asset, dav1d_lib_name());
+    }
     let marker = prefix.join(".ffmpeg-stage1");
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
@@ -537,7 +723,8 @@ pub fn static_build(target: Option<&str>) -> Result<()> {
     let target = target_arg(target)?;
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
-    if !ready(&prefix) {
+    let id = identity(Some(&target))?;
+    if !fresh(&prefix, &id.tag) {
         build(Some(&target))?;
     }
     if !ready(&prefix) {
@@ -579,4 +766,25 @@ pub fn static_build(target: Option<&str>) -> Result<()> {
         prefix.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dav1d_stage_at_another_revision_is_not_ready() {
+        let dir = env::temp_dir().join(format!("tmplay-dav1d-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib")).expect("a lib directory");
+        fs::create_dir_all(dir.join("include").join("dav1d")).expect("a header directory");
+        fs::write(dir.join("lib").join(dav1d_lib_name()), b"").expect("an archive");
+        fs::write(dir.join("include").join("dav1d").join("dav1d.h"), b"").expect("a header");
+        fs::write(dir.join(".dav1d-revision"), "aaa\n").expect("a stamp");
+
+        assert!(dav1d_ready(&dir, "aaa"), "the staged revision is current");
+        assert!(!dav1d_ready(&dir, "bbb"), "another revision rebuilds");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -4,16 +4,23 @@
 //! `Send`, so it is created on the decode thread, where the frames live; the
 //! track itself is what moves between threads.
 
+// The one exception to the workspace's denied `unsafe`: the HDR detection
+// reads the stream's colour description from its codec parameters before the
+// decoder opens (ADR 009, amendment).
+#![allow(unsafe_code)]
+
 use std::collections::VecDeque;
 
 use ffmpeg::codec::decoder;
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{self, Flags};
+use ffmpeg::util::color::{Primaries, TransferCharacteristic};
 use ffmpeg::{Error, Packet, Rational};
 use ffmpeg_next as ffmpeg;
 use frame::{Frame as PixelFrame, PixelFormat, Rotation, Size};
 
 use crate::error::MediaError;
+use crate::media::Hdr;
 use crate::rate::{FrameRate, rescale_nanos};
 
 /// One decoded frame with its presentation time.
@@ -31,6 +38,8 @@ pub(crate) struct VideoTrack {
     time_base: Rational,
     rate: Option<FrameRate>,
     rotation: Rotation,
+    bit_depth: u8,
+    hdr: Option<Hdr>,
     decoder: decoder::Video,
     /// Frames before this timestamp are seek residue and are discarded.
     floor: Option<u64>,
@@ -54,6 +63,22 @@ impl VideoTrack {
         if decoder::find(id).is_none() {
             return Err(MediaError::codec_unavailable(codec));
         }
+
+        // What the container claims about the picture's colour, read before
+        // the decoder opens: dav1d overwrites the context's colour fields
+        // from the bitstream's sequence header when it initialises, and an
+        // encoder may write less there than the container does — SVT-AV1
+        // writes only the matrix coefficients — so the parameters are the
+        // only source that names the primaries and the transfer (ADR 009).
+        let (primaries, transfer) = {
+            // SAFETY: `as_ptr` points at the stream's `AVCodecParameters`,
+            // kept alive by the handle's owner; the two fields are copied
+            // out before the handle moves into the decoder context.
+            let par = unsafe { &*parameters.as_ptr() };
+            (par.color_primaries, par.color_trc)
+        };
+        let hdr = hdr(Primaries::from(primaries), TransferCharacteristic::from(transfer));
+
         let mut decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
             .map_err(|error| MediaError::decoder(codec, error))?
             .decoder()
@@ -64,12 +89,18 @@ impl VideoTrack {
         // shift the first frame and loses its PTS.
         decoder.set_packet_time_base(time_base);
 
+        // The sample depth of the picture that actually decodes; the decoder
+        // knows it from the stream, and the container does not have to.
+        let bit_depth = bit_depth(decoder.format());
+
         Ok(Self {
             stream,
             codec,
             time_base,
             rate,
             rotation,
+            bit_depth,
+            hdr,
             decoder,
             floor: None,
             fallback_base: 0,
@@ -93,6 +124,14 @@ impl VideoTrack {
 
     pub(crate) fn coded_size(&self) -> Size {
         Size::new(self.decoder.width(), self.decoder.height())
+    }
+
+    pub(crate) fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
+    pub(crate) fn hdr(&self) -> Option<Hdr> {
+        self.hdr
     }
 
     /// Sends a packet, or returns it when the decoder wants a drain first.
@@ -325,4 +364,51 @@ pub(crate) fn copy_rows(video: &ffmpeg::frame::Video, size: Size) -> Result<Pixe
 
 pub(crate) fn is_again(error: &Error) -> bool {
     matches!(error, Error::Other { errno } if *errno == ffmpeg::error::EAGAIN)
+}
+
+/// The sample depth a decoded pixel format carries.
+fn bit_depth(format: Pixel) -> u8 {
+    match format {
+        Pixel::YUV420P10LE | Pixel::YUV422P10LE | Pixel::YUV444P10LE | Pixel::P010LE | Pixel::P210LE => 10,
+        Pixel::YUV420P12LE | Pixel::YUV422P12LE | Pixel::YUV444P12LE => 12,
+        _ => 8,
+    }
+}
+
+/// The wide-gamut transfer a colour description names.
+fn hdr(primaries: Primaries, transfer: TransferCharacteristic) -> Option<Hdr> {
+    if primaries != Primaries::BT2020 {
+        return None;
+    }
+    match transfer {
+        TransferCharacteristic::SMPTE2084 => Some(Hdr::Pq),
+        TransferCharacteristic::ARIB_STD_B67 => Some(Hdr::Hlg),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bit_depth_follows_the_pixel_format() {
+        assert_eq!(bit_depth(Pixel::YUV420P), 8);
+        assert_eq!(bit_depth(Pixel::RGB24), 8);
+        assert_eq!(bit_depth(Pixel::YUV420P10LE), 10);
+        assert_eq!(bit_depth(Pixel::P010LE), 10);
+        assert_eq!(bit_depth(Pixel::YUV422P12LE), 12);
+    }
+
+    #[test]
+    fn only_a_wide_gamut_transfer_is_hdr() {
+        assert_eq!(hdr(Primaries::BT2020, TransferCharacteristic::SMPTE2084), Some(Hdr::Pq));
+        assert_eq!(
+            hdr(Primaries::BT2020, TransferCharacteristic::ARIB_STD_B67),
+            Some(Hdr::Hlg)
+        );
+        assert_eq!(hdr(Primaries::BT2020, TransferCharacteristic::BT709), None);
+        assert_eq!(hdr(Primaries::BT709, TransferCharacteristic::SMPTE2084), None);
+        assert_eq!(hdr(Primaries::Unspecified, TransferCharacteristic::Unspecified), None);
+    }
 }

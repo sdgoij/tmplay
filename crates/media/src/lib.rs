@@ -20,7 +20,7 @@ mod video;
 
 pub use audio::{AudioChunk, CHANNELS, SAMPLE_RATE};
 pub use error::MediaError;
-pub use media::{AudioInfo, Media, MediaInfo, Poll, VideoInfo};
+pub use media::{AudioInfo, Hdr, Media, MediaInfo, Poll, VideoInfo};
 pub use rate::FrameRate;
 pub use video::VideoFrame;
 
@@ -48,7 +48,7 @@ pub struct Codec {
 
 /// The decoders tmplay relies on, in `--probe` order.
 ///
-/// H.264 and AAC are the committed A/V fixture's codecs, the audio names are
+/// H.264, AAC and AV1 are the committed fixtures' codecs, the audio names are
 /// the containers the README claims play, and the rest are the video codecs it
 /// names. A build missing one still runs, and the probe is how the gap is seen
 /// before a file fails with exit 4.
@@ -130,9 +130,10 @@ mod tests {
                 .expect("a named codec")
                 .available
         };
-        // The committed fixtures are H.264 with AAC; a build without these
-        // cannot run the integration tests either.
+        // The committed fixtures are H.264 with AAC and AV1; a build without
+        // these cannot run the integration tests either.
         assert!(available("h264"), "the H.264 decoder is missing");
         assert!(available("aac"), "the AAC decoder is missing");
+        assert!(available("av1"), "the AV1 decoder is missing");
     }
 }

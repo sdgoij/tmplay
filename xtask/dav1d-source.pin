@@ -1,0 +1,10 @@
+# dav1d source for the static prefix (ADR 009).
+#
+# The AV1 decoder the FFmpeg build links through pkg-config: the native AV1
+# decoder is a front end for hardware acceleration, and the static build
+# enables none of those, so without dav1d an AV1 file fails with "Function
+# not implemented" at the first packet. Pinned like the FFmpeg source, with
+# the full commit id, because the clone is blobless.
+url=https://github.com/videolan/dav1d
+branch=1.5.5
+commit=6c7bee685677fd997a431302be4fea8ea4017606

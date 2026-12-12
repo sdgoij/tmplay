@@ -14,6 +14,7 @@ and what was rejected.
 | [006](0006-kitty-encoding.md) | The encoder's protocol subset and per-frame strategy |
 | [007](0007-tmux-passthrough.md) | Wrap each APC in tmux's DCS passthrough; never guess a pane's terminal |
 | [008](0008-audio-visualisation.md) | Analyse audio in `audio`, draw the visualisation in `player`, keep the float there |
+| [009](0009-av1-dav1d.md) | AV1 decodes through vendored dav1d in the static build |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

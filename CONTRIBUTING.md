@@ -247,7 +247,7 @@ writing one.
 | `docs/plan.md` | The implementation plan, milestones and acceptance criteria |
 | `docs/adr/` | Decisions that constrain future code |
 | `.agents/skills/` | Proven procedures, one area per skill |
-| `xtask/` | Build automation behind `cargo xtask`: the pinned static FFmpeg (`ffmpeg-source.pin`, `ffmpeg build|pack|publish|fetch`), `static`, `release` and `workflows`. `.cargo/config.toml` aliases the command and names the prefix |
+| `xtask/` | Build automation behind `cargo xtask`: the pinned static FFmpeg (`ffmpeg-source.pin`, `ffmpeg build|pack|publish|fetch`) with its vendored dav1d (`dav1d-source.pin`), `static`, `release` and `workflows`. Building the prefix needs a C toolchain plus `python3`, `meson`, `ninja` and `pkg-config` (and `nasm` for x86_64). `.cargo/config.toml` aliases the command and names the prefix |
 | `packaging/` | Release notices, including the FFmpeg licence terms and relinking statement |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/kitty` | The graphics-protocol encoder |
