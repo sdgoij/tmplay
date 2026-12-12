@@ -804,7 +804,7 @@ library, staged under `target/ffmpeg-static/dav1d/`. FFmpeg's configure gets
 `--enable-libdav1d`; configure locates dav1d through pkg-config, and the build
 points `PKG_CONFIG_PATH` at the staged `dav1d.pc`, so no system libdav1d is
 involved. `RECIPE` moves 1 → 2, which renames the published prefix and
-republishes the five stage1 releases; the stage1 workflow installs meson,
+republishes the five FFmpeg releases; the FFmpeg workflow installs meson,
 ninja and pkg-config beside nasm. dav1d's licence text joins the prefix's
 COPYING files and `packaging/NOTICE.md`.
 
@@ -817,7 +817,7 @@ conversion path.
 
 1. **xtask** — `dav1d-source.pin`; the dav1d build and staging step in
    `ffmpeg build`; `--enable-libdav1d` and its flags in the configure line;
-   the licence copy; `RECIPE` 2; the stage1 workflow's new prerequisites; the
+   the licence copy; `RECIPE` 2; the FFmpeg workflow's new prerequisites; the
    README and CONTRIBUTING note that building the prefix now needs meson,
    ninja and python3 (and nasm for x86_64, as before).
 2. **The switch, verified** — rebuild the host prefix and decode a 10-bit

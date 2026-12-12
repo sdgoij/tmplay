@@ -8,7 +8,7 @@
 # The full commit id, not an abbreviation: the clone is blobless and
 # `git checkout <short>` cannot ask a partial clone for an object it does not
 # have, only a full id can. The id also names the published prefix
-# (`ffmpeg-stage1-<commit>-<host>-r<recipe>`).
+# (`ffmpeg-<commit>-<host>-r<recipe>`).
 url=https://github.com/FFmpeg/FFmpeg
 branch=release/9.1
 commit=b19b76de5528db185d0887a931957afbb16d3194

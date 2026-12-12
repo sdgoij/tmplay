@@ -113,8 +113,8 @@ static *target:
 alias static-windows := static
 
 # Install the static FFmpeg prefix published for this pin and target, instead of
-# building FFmpeg from source (`cargo xtask ffmpeg fetch`). The FFmpeg stage1
-# workflow publishes one per pin and target; CI uses this and so can a
+# building FFmpeg from source (`cargo xtask ffmpeg fetch`). The FFmpeg workflow
+# publishes one per pin and target; CI uses this and so can a
 # developer.
 static-fetch *target:
     {{xtask}} ffmpeg fetch {{target}}

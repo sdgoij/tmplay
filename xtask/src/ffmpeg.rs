@@ -20,6 +20,10 @@ const DAV1D_PIN: &str = include_str!("../dav1d-source.pin");
 /// files change: the pin alone does not describe those.
 const RECIPE: u32 = 2;
 
+/// The file in a prefix that names the release it was built or installed from.
+/// A prefix at another tag is stale, whatever its libraries look like.
+const MARKER: &str = ".ffmpeg-static";
+
 const PARTS: [&str; 5] = ["avcodec", "avformat", "avutil", "swscale", "swresample"];
 
 const CONFIGURE: [&str; 13] = [
@@ -115,7 +119,7 @@ fn check_target(target: &str) -> Result<()> {
 fn identity(target: Option<&str>) -> Result<Identity> {
     let pin = pin()?;
     let target = target_arg(target)?;
-    let tag = format!("ffmpeg-stage1-{}-{target}-r{RECIPE}", pin.commit);
+    let tag = format!("ffmpeg-{}-{target}-r{RECIPE}", pin.commit);
     let asset = format!("ffmpeg-static-{}-{target}-r{RECIPE}.tar.gz", pin.commit);
     Ok(Identity {
         url: pin.url,
@@ -209,9 +213,9 @@ fn ready(prefix: &Path) -> bool {
     prefix.join("lib").join(lib_name()).is_file() && prefix.join("include").join("libavutil").join("avutil.h").is_file()
 }
 
-/// The stage tag a prefix was built or installed at, when it says.
+/// The tag a prefix was built or installed at, when it says.
 fn installed_tag(prefix: &Path) -> Option<String> {
-    fs::read_to_string(prefix.join(".ffmpeg-stage1"))
+    fs::read_to_string(prefix.join(MARKER))
         .ok()
         .map(|tag| tag.trim().to_owned())
 }
@@ -388,7 +392,7 @@ pub fn build(target: Option<&str>) -> Result<()> {
         &dav1d_prefix(&target)?.join("lib").join(dav1d_lib_name()),
         &prefix.join("lib").join(dav1d_lib_name()),
     )?;
-    let marker = prefix.join(".ffmpeg-stage1");
+    let marker = prefix.join(MARKER);
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
 
     // The sys crate bundles the archives into its rlib. A prefix rebuilt after a
@@ -421,7 +425,10 @@ fn build_dav1d(pin: &Pin, target: &str, deployment: Option<&str>) -> Result<()> 
     for tool in ["meson", "ninja", "pkg-config"] {
         if util::find_on_path(tool).is_none() {
             bail!(
-                "{tool} is required to build dav1d (brew install meson ninja pkg-config, or apt-get install meson ninja-build pkg-config)"
+                "{tool} is required to build dav1d. Install meson, ninja and pkg-config: \
+                 `apt-get install meson ninja-build pkg-config` on Debian, \
+                 `brew install meson ninja pkg-config` on macOS, \
+                 `python -m pip install meson ninja` and `choco install pkgconfiglite` on Windows"
             );
         }
     }
@@ -575,8 +582,9 @@ pub fn pack(target: Option<&str>) -> Result<()> {
         );
     }
     // `target/`, not `dist/`: the archive jobs upload `dist/*` for the release,
-    // and a packed prefix in there would be published as a release asset.
-    let out = util::root().join("target").join("ffmpeg-stage1");
+    // and a packed prefix in there would be published as a release asset. The
+    // name is not `ffmpeg-static`: that is the source and prefix cache.
+    let out = util::root().join("target").join("ffmpeg-asset");
     util::remove_dir(&out)?;
     util::ensure_dir(&out)?;
     let asset = out.join(&id.asset);
@@ -594,7 +602,7 @@ pub fn pack(target: Option<&str>) -> Result<()> {
 
 pub fn publish(target: Option<&str>) -> Result<()> {
     let id = identity(target)?;
-    let out = util::root().join("target").join("ffmpeg-stage1");
+    let out = util::root().join("target").join("ffmpeg-asset");
     let asset = out.join(&id.asset);
     let sums = out.join("SHA256SUMS");
     if !asset.is_file() || !sums.is_file() {
@@ -638,13 +646,13 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    let installed = fs::read_to_string(prefix.join(".ffmpeg-stage1")).unwrap_or_default();
+    let installed = fs::read_to_string(prefix.join(MARKER)).unwrap_or_default();
     if installed.trim() == id.tag && ready(&prefix) {
         eprintln!("xtask: {} is already installed at {}", id.tag, prefix.display());
         return Ok(());
     }
 
-    let base = match util::env_nonempty("TMPLAY_FFMPEG_STAGE1_BASE") {
+    let base = match util::env_nonempty("TMPLAY_FFMPEG_BASE") {
         Some(base) => base.to_string_lossy().into_owned(),
         None => {
             let repo = env::var("GITHUB_REPOSITORY").unwrap_or_else(|_| "sdgoij/tmplay".to_owned());
@@ -668,7 +676,7 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     if !downloaded {
         util::remove_dir(&tmp)?;
         bail!(
-            "no published prefix at {url}; build one with `cargo xtask static`, or publish this pin with the FFmpeg stage1 workflow"
+            "no published prefix at {url}; build one with `cargo xtask static`, or publish this pin with the FFmpeg workflow"
         );
     }
     let sums = tmp.join("SHA256SUMS");
@@ -712,7 +720,7 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     if !prefix.join("lib").join(dav1d_lib_name()).is_file() {
         bail!("{} did not contain lib/{}", id.asset, dav1d_lib_name());
     }
-    let marker = prefix.join(".ffmpeg-stage1");
+    let marker = prefix.join(MARKER);
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
     Ok(())
@@ -786,5 +794,65 @@ mod tests {
         assert!(!dav1d_ready(&dir, "bbb"), "another revision rebuilds");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A job that can build the prefix can build dav1d too, so it has to install
+    /// the tools that build takes. The gate installed `nasm` and `make` only, so
+    /// moving the pin to a recipe with dav1d in it failed every runner at
+    /// `meson is required` instead of building the prefix.
+    #[test]
+    fn a_job_that_builds_the_prefix_installs_the_dav1d_tools() {
+        let workflows = [
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            ("ffmpeg.yml", include_str!("../../.github/workflows/ffmpeg.yml")),
+        ];
+        let mut checked = 0;
+        for (file, text) in workflows {
+            for (job, body) in job_blocks(text) {
+                if !body.contains("xtask ffmpeg build") {
+                    continue;
+                }
+                checked += 1;
+                for tool in ["meson", "ninja", "pkg-config"] {
+                    assert!(
+                        installs(&body, tool),
+                        "`{file}` job `{job}` runs `cargo xtask ffmpeg build` but never installs {tool}"
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "no job builds the prefix, so the scan proves nothing");
+    }
+
+    /// The workflow's jobs with their own bodies. A job is a key at the file's
+    /// second indentation, `  gate:`, so a step's `name:` is not one. Comments
+    /// are dropped: one that mentions the build is not a build, and one that
+    /// mentions a tool does not install it.
+    fn job_blocks(text: &str) -> Vec<(String, String)> {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            let header = line
+                .strip_prefix("  ")
+                .and_then(|rest| rest.strip_suffix(':'))
+                .filter(|name| !name.is_empty() && !name.contains(' ') && !name.starts_with('#'));
+            match header {
+                Some(name) => jobs.push((name.to_owned(), String::new())),
+                None => {
+                    if let Some((_, body)) = jobs.last_mut() {
+                        body.push_str(line);
+                        body.push('\n');
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// `pkgconfiglite` is the Windows package that provides `pkg-config`.
+    fn installs(body: &str, tool: &str) -> bool {
+        body.contains(tool) || (tool == "pkg-config" && body.contains("pkgconfiglite"))
     }
 }

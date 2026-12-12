@@ -32,7 +32,7 @@ enable neither GPL nor nonfree components.
 
 Corresponding source is at <https://github.com/FFmpeg/FFmpeg>; the static build
 is `cargo xtask ffmpeg build` in the tmplay source tree, which the FFmpeg
-stage1 workflow runs. The FFmpeg revision is pinned in
+workflow runs. The FFmpeg revision is pinned in
 `xtask/ffmpeg-source.pin`.
 
 No FFmpeg GPL or nonfree component is enabled: `ffmpeg-next`'s

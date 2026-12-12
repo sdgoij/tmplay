@@ -323,7 +323,19 @@ Negative:
   a cross build: the same configure line builds the static prefix on the
   target's own host, and `check_target` needs no new case. The arm64 runner also
   joins the full suite, so the architecture is exercised rather than only
-  packaged. Its prefix is published by the stage1 workflow like the other
+  packaged. Its prefix is published by the FFmpeg workflow like the other
   targets, and a pin with no asset builds it on the runner. The macOS arm64
   archive continues to be cross-built on the Intel runner, where one SDK holds
   both slices.
+- 2026-12-12: Nothing about the published prefix is a "stage1" -- that word
+  borrowed the bootstrap compiler's shape from minixrs, where the artifact
+  really is one -- so it is renamed as what it is. The release is
+  `ffmpeg-<commit>-<host>-r<recipe>`, the workflow is
+  `.github/workflows/ffmpeg.yml`, the marker inside a prefix is
+  `.ffmpeg-static`, the pack directory is `target/ffmpeg-asset` so it no
+  longer shares a name with the source cache, and the release-location
+  override is `TMPLAY_FFMPEG_BASE`. `ci.yml` also triggers the build
+  from the missing release itself, on `main` as well as on a tag: a pin bump
+  used to leave the prefixes unpublished, and every runner then failed the gate
+  trying to build one inline without meson. A pull request still cannot publish
+  (a fork has no write token) and keeps building inline.

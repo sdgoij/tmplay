@@ -44,15 +44,17 @@ jobs:
       # the toolchain CI uses; there is no second version to keep in sync.
       - name: Install the pinned toolchain
         run: rustup show
-      # `cpal` needs ALSA's headers on Linux. The assembler and, on Windows, the
-      # MSVC environment and GNU make are for building the static FFmpeg prefix
-      # when the pin has no published asset yet.
+      # `cpal` needs ALSA's headers on Linux. The rest are for building the
+      # static FFmpeg prefix when the pin has no published asset yet: nasm
+      # assembles x86_64, and meson, ninja and pkg-config build dav1d, which the
+      # FFmpeg configure links through pkg-config. Without them a pin bump fails
+      # the gate on every runner instead of building its prefix.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm
+        run: brew install nasm meson ninja pkg-config
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -71,7 +73,9 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
-        run: choco install nasm make -y --no-progress
+        run: |
+          choco install nasm make pkgconfiglite -y --no-progress
+          python -m pip install meson ninja
       # The workspace links one static FFmpeg. A pin with a published prefix
       # downloads it in seconds; a pin bump builds it here, so a pull request
       # that moves the pin still gates. It stays out of `target/`, where the
@@ -144,12 +148,15 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show
+      # The same tools the gate installs: this job builds the prefix too when
+      # the pin has no published asset, and dav1d needs meson, ninja and
+      # pkg-config as well as the assembler.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm
+        run: brew install nasm meson ninja pkg-config
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -168,7 +175,9 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
       - name: Install the FFmpeg build tools
         if: runner.os == 'Windows'
-        run: choco install nasm make -y --no-progress
+        run: |
+          choco install nasm make pkgconfiglite -y --no-progress
+          python -m pip install meson ninja
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -235,7 +244,7 @@ jobs:
           esac
 
   # The static prefix is the expensive part of an archive, and it depends only
-  # on the pin in `xtask/ffmpeg-source.pin` and the host. `ffmpeg-stage1.yml`
+  # on the pin in `xtask/ffmpeg-source.pin` and the host. `ffmpeg.yml`
   # builds it once per pin and host and publishes it, so this decides whether
   # anything has to be built before the archive jobs fetch one.
   pin:
@@ -270,24 +279,29 @@ jobs:
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
 
   # One prefix per pin and host, built by the workflow an operator can also run
-  # by hand, so the build and its publishing rules keep one home. Each entry
-  # skips itself when its release exists, so this costs a minute when the pin
-  # has not moved.
-  stage1:
-    name: FFmpeg stage1
+  # by hand, so the build and its publishing rules keep one home. The trigger is
+  # the missing release, not a moved pin: a pin can legitimately name a commit
+  # whose prefix was published before the pin moved, and a run that publishes
+  # the missing release makes every later run a no-op here. Each entry in the
+  # called workflow also skips itself when its own release exists.
+  ffmpeg:
+    name: FFmpeg
     needs: pin
+    # A release needs a write token, which a pull request from a fork cannot
+    # have. A PR that moves the pin therefore builds its prefix inline in the
+    # gate instead, and only `main` (and a tag, or a manual run) publishes one.
     if: >-
       needs.pin.outputs.needed == 'true' &&
-      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     # The called workflow writes a release, so the caller has to allow that much.
     permissions:
       contents: write
-    uses: ./.github/workflows/ffmpeg-stage1.yml
+    uses: ./.github/workflows/ffmpeg.yml
 
   archive:
     name: Archive (${{ matrix.os }})
-    needs: [preflight, pin, stage1, gate, long]
-    # `stage1` is *skipped* whenever the pin already has its prefixes. A skipped
+    needs: [preflight, pin, ffmpeg, gate, long]
+    # `ffmpeg` is *skipped* whenever the pin already has its prefixes. A skipped
     # dependency skips everything that needs it, whatever the condition says,
     # unless the condition uses a status function -- `!cancelled()` lifts that
     # rule without running after a cancellation. The results are then named one
@@ -298,7 +312,7 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.gate.result == 'success' &&
       needs.long.result == 'success' &&
-      (needs.stage1.result == 'success' || needs.stage1.result == 'skipped')
+      (needs.ffmpeg.result == 'success' || needs.ffmpeg.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -403,7 +417,7 @@ jobs:
   publish:
     name: Publish the archives
     needs: archive
-    # `stage1` is skipped when every prefix is already published, and a skipped
+    # `ffmpeg` is skipped when every prefix is already published, and a skipped
     # dependency skips everything that needs it unless the condition uses a
     # status function. `!cancelled()` lifts that, and naming the archive's
     # result keeps a failed archive from publishing a partial release.
