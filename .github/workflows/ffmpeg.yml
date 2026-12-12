@@ -61,11 +61,29 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y nasm yasm meson ninja-build pkg-config
       # x86_64's assembly needs an assembler; configure would otherwise build a
-      # crippled library. Apple silicon's assembly is built by clang. meson,
-      # ninja and pkg-config build dav1d, which the FFmpeg configure links.
+      # crippled library. Apple silicon's assembly is built by clang. The image
+      # already ships ninja and pkgconf (which provides pkg-config), so only
+      # meson and, for the x86_64 slice, nasm are installed here. meson comes
+      # from pipx rather than Homebrew: on the Intel runner Homebrew has no
+      # bottle for meson's Python dependency and tries to build it from source,
+      # which leaves the job in this step for most of its timeout.
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm meson ninja pkg-config
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          set -eu
+          pipx install meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            brew install nasm
+          fi
+          meson --version
+          ninja --version
+          pkg-config --version
       # v1 is the newest major; its Node 20 runtime is upstream's to update.
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
