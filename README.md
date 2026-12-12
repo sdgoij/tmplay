@@ -166,8 +166,11 @@ first use: the published asset for this pin and host, or a source build when
 the pin has none yet (`just static-fetch` installs without building). Building
 the prefix needs a C toolchain, `python3`, `meson`, `ninja` and `pkg-config` —
 dav1d, the AV1 decoder, is built beside FFmpeg (ADR 009) — and, for x86_64,
-`nasm`; on Windows it needs an x64 Native Tools Command Prompt. There is no
-Homebrew or distribution FFmpeg to install.
+`nasm`. On Windows the C toolchain is Visual Studio's "Desktop development with
+C++" workload: `cargo xtask` finds it with `vswhere` and imports its
+environment, so no Native Tools prompt is needed. `just doctor` reports what a
+source build needs on this host and what is missing. There is no Homebrew or
+distribution FFmpeg to install.
 
 `default-members` makes the root's `cargo run` mean the player:
 

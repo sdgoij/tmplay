@@ -341,3 +341,10 @@ Negative:
   on that job, so a bump publishes one prefix instead of nine runners racing to
   build their own. A pull request still cannot publish (a fork has no write
   token) and keeps building inline.
+- 2026-12-12: The build finds its own MSVC environment. `cargo xtask ffmpeg
+  build` refused to run unless it was started from an x64 Native Tools prompt,
+  which left a clean clone buildable in CI and nowhere else on Windows;
+  `vswhere` now locates the C++ toolset and `vcvars64.bat`'s environment is
+  adopted for the C steps, so any shell works. `cargo xtask doctor` reports what
+  a source build needs on the host and what is missing, which is the one place
+  the answer to "what do I need to build this" lives.

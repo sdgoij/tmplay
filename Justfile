@@ -32,6 +32,10 @@ _ffmpeg:
 default:
     @just --list
 
+# What building the static FFmpeg prefix needs on this host, and what is missing.
+doctor:
+    {{xtask}} doctor
+
 # Check formatting and whitespace. This is the whole gate for docs-only changes.
 fmt:
     {{cargo}} fmt --all --check

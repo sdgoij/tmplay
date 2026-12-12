@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// The workspace root: the parent of this crate's manifest directory.
 pub fn root() -> PathBuf {
@@ -78,29 +79,117 @@ pub fn run(command: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Prefix a child's `PATH` with the directory holding the MSVC compiler.
+/// Prefix a child's `PATH` with the directory holding the MSVC compiler, and
+/// give it the environment that compiler needs.
 ///
-/// Git for Windows ships its own `link.exe` (the hardlink helper) in
-/// `/usr/bin` and puts it ahead of the toolset `vcvars` selected; rustc calls
-/// `link.exe` by name, so every link would run the hardlink helper. The
-/// compiler's own directory has to come first. A no-op elsewhere, and when
-/// `cl` is not on `PATH`.
+/// A developer's ordinary shell has no `INCLUDE`, `LIB` or SDK paths, so the
+/// C steps of the prefix build would fail unless the shell happens to be an x64
+/// Native Tools prompt. `vcvars64.bat` is located through `vswhere` and its
+/// environment is adopted, so `cargo xtask ffmpeg build` works from any shell.
+///
+/// The compiler's own directory also has to come first: Git for Windows ships
+/// its own `link.exe` (the hardlink helper) and puts it ahead of the toolset
+/// `vcvars` selected, and rustc calls `link.exe` by name, so every link would
+/// run the hardlink helper instead.
 pub fn with_msvc_tools(command: &mut Command) {
     if !cfg!(windows) {
         return;
     }
-    let Some(compiler) = find_on_path("cl") else {
+    if let Some(environment) = msvc_environment() {
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+    }
+    let Some(dir) = find_on_path("cl").and_then(|compiler| compiler.parent().map(Path::to_path_buf)) else {
         return;
     };
-    let Some(dir) = compiler.parent() else {
-        return;
-    };
-    let mut entries = vec![dir.to_path_buf()];
+    let mut entries = vec![dir];
     let existing = env::var_os("PATH").unwrap_or_default();
     entries.extend(env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty()));
     if let Ok(path) = env::join_paths(entries) {
         command.env("PATH", path);
     }
+}
+
+/// Whether an MSVC build environment can be had at all: either this process
+/// already has one, or `vcvars64.bat` can supply it.
+pub fn msvc_ready() -> bool {
+    !cfg!(windows)
+        || (env_nonempty("INCLUDE").is_some() && env_nonempty("LIB").is_some())
+        || msvc_environment().is_some()
+}
+
+/// The environment `vcvars64.bat` produces, resolved once per process. `None`
+/// when Visual Studio's C++ toolset is not installed.
+pub fn msvc_environment() -> Option<&'static [(OsString, OsString)]> {
+    static ENVIRONMENT: OnceLock<Option<Vec<(OsString, OsString)>>> = OnceLock::new();
+    ENVIRONMENT.get_or_init(resolve_msvc_environment).as_deref()
+}
+
+fn resolve_msvc_environment() -> Option<Vec<(OsString, OsString)>> {
+    let vcvars = vcvars_path()?;
+    // A script rather than one command line: the path holds spaces, and `cmd`
+    // has no useful way to quote a `call` and `&&` in a single argument.
+    let script = env::temp_dir().join(format!("tmplay-vcvars-{}.cmd", std::process::id()));
+    fs::write(&script, format!("@call \"{}\" >nul\n@set\n", vcvars.display())).ok()?;
+    let output = Command::new("cmd").arg("/d").arg("/c").arg(&script).output().ok();
+    let _ = fs::remove_file(&script);
+    let output = output?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let environment = parse_set_output(&text);
+    (!environment.is_empty()).then_some(environment)
+}
+
+/// `set` prints `NAME=value`; a pseudo-variable's name starts with `=`
+/// (`=C:=C:\...`) and is dropped.
+fn parse_set_output(text: &str) -> Vec<(OsString, OsString)> {
+    text.lines()
+        .filter(|line| !line.starts_with('='))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+}
+
+fn vcvars_path() -> Option<PathBuf> {
+    let vswhere = env::var_os("ProgramFiles(x86)")
+        .or_else(|| env::var_os("ProgramFiles"))
+        .map(PathBuf::from)?
+        .join("Microsoft Visual Studio")
+        .join("Installer")
+        .join("vswhere.exe");
+    if !vswhere.is_file() {
+        return None;
+    }
+    let output = Command::new(vswhere)
+        .args([
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+            "-nologo",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let install = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if install.is_empty() {
+        return None;
+    }
+    let vcvars = Path::new(&install)
+        .join("VC")
+        .join("Auxiliary")
+        .join("Build")
+        .join("vcvars64.bat");
+    vcvars.is_file().then_some(vcvars)
 }
 
 /// Find an executable on `PATH`, with the `.exe` suffix on Windows.
@@ -156,4 +245,24 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buffer[..read]);
     }
     Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drive's current directory is printed as `=C:=C:\...`, which is not an
+    /// environment variable and must not become one.
+    #[test]
+    fn a_vcvars_dump_keeps_the_variables_and_drops_the_drive_states() {
+        let text = "=C:=C:\\work\r\nINCLUDE=C:\\SDK\\include\r\nLIB=C:\\SDK\\lib;D:\\other\r\n\r\n";
+        let environment = parse_set_output(text);
+
+        let names: Vec<&str> = environment
+            .iter()
+            .map(|(name, _)| name.to_str().unwrap_or(""))
+            .collect();
+        assert_eq!(names, ["INCLUDE", "LIB"]);
+        assert_eq!(environment[1].1, OsString::from("C:\\SDK\\lib;D:\\other"));
+    }
 }

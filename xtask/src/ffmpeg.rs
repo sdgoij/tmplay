@@ -272,8 +272,11 @@ pub fn build(target: Option<&str>) -> Result<()> {
         eprintln!("xtask: {} is already built", prefix.display());
         return Ok(());
     }
-    if cfg!(windows) && (util::env_nonempty("INCLUDE").is_none() || util::env_nonempty("LIB").is_none()) {
-        bail!("INCLUDE and LIB are unset; run from an x64 Native Tools Command Prompt");
+    if !util::msvc_ready() {
+        bail!(
+            "no MSVC build environment: install Visual Studio's \"Desktop development with C++\" workload \
+             (cl, INCLUDE and LIB), or run from an x64 Native Tools Command Prompt"
+        );
     }
 
     // Pin what the archive will run on. Without this the minimum macOS follows
@@ -747,6 +750,70 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
     Ok(())
+}
+
+/// Reports what the prefix needs on this host and which of it is missing.
+///
+/// The fetch path needs almost nothing and a source build needs a C toolchain,
+/// so a missing tool is reported rather than treated as an error: which of the
+/// two a caller wants is theirs to decide.
+pub fn doctor() -> Result<()> {
+    let target = util::host_triple()?;
+    println!("host: {target}");
+    let prefix = prefix_for(&target)?;
+    let id = identity(Some(&target))?;
+    println!("prefix: {} ({})", prefix.display(), state(&prefix, &id.tag));
+
+    let mut missing = Vec::new();
+    println!("fetch: {}", report(&["curl", "tar"], &mut missing));
+    let mut tools = vec!["meson", "ninja", "pkg-config"];
+    if target.starts_with("x86_64") {
+        tools.push("nasm");
+    }
+    if cfg!(windows) {
+        tools.extend(["cl", "sh", "make"]);
+    }
+    let mut missing = Vec::new();
+    println!("build: {}", report(&tools, &mut missing));
+    if !missing.is_empty() {
+        println!("install: {}", install_hint());
+    }
+    Ok(())
+}
+
+fn state(prefix: &Path, tag: &str) -> &'static str {
+    if fresh(prefix, tag) {
+        "current"
+    } else if ready(prefix) {
+        "stale: another pin or recipe"
+    } else {
+        "absent"
+    }
+}
+
+fn report(tools: &[&str], missing: &mut Vec<String>) -> String {
+    tools
+        .iter()
+        .map(|tool| match util::find_on_path(tool) {
+            Some(_) => format!("{tool} ok"),
+            None => {
+                missing.push((*tool).to_owned());
+                format!("{tool} MISSING")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn install_hint() -> &'static str {
+    match util::host_os() {
+        "windows" => {
+            "Visual Studio's \"Desktop development with C++\" for cl; py -m pip install meson ninja; \
+             choco install pkgconfiglite nasm make"
+        }
+        "macos" => "brew install meson ninja pkg-config nasm",
+        _ => "sudo apt-get install meson ninja-build pkg-config nasm yasm",
+    }
 }
 
 /// Build tmplay with the static FFmpeg for a target (default: the host).

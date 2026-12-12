@@ -36,6 +36,8 @@ enum Task {
     },
     /// Lint the workflow files with actionlint.
     Workflows,
+    /// Report what building the static FFmpeg prefix needs on this host.
+    Doctor,
 }
 
 #[derive(Subcommand)]
@@ -71,5 +73,6 @@ fn main() -> Result<()> {
             Ffmpeg::Fetch { target } => ffmpeg::fetch(target.as_deref()),
         },
         Task::Workflows => workflows::run(),
+        Task::Doctor => ffmpeg::doctor(),
     }
 }
