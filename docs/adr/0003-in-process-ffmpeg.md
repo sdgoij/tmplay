@@ -348,3 +348,10 @@ Negative:
   adopted for the C steps, so any shell works. `cargo xtask doctor` reports what
   a source build needs on the host and what is missing, which is the one place
   the answer to "what do I need to build this" lives.
+- 2026-12-12: A replaced prefix relinks the tree. `FFMPEG_DIR` keeps its path
+  when a prefix is republished, so cargo saw nothing changed and a `target/`
+  restored from a cache kept binaries linked against the previous archive: a
+  cached CI run executed AV1 tests from the r1 era and reported `Function not
+  implemented` although the installed prefix decoded. `fetch` and `build` record
+  the tag they linked in `target/.ffmpeg-prefix` and drop `ffmpeg-sys-next` when
+  it differs.

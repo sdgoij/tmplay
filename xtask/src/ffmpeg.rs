@@ -411,21 +411,50 @@ pub fn build(target: Option<&str>) -> Result<()> {
     )?;
     let marker = prefix.join(MARKER);
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
+    // A rebuild in place must relink even though the tag did not move: the
+    // configure line may have changed while the release name did not.
+    relink(&id.tag, true)?;
 
-    // The sys crate bundles the archives into its rlib. A prefix rebuilt after a
-    // configure change must not relink the old objects, so drop it and let the
-    // build regenerate the bindings and the bundle.
+    eprintln!("xtask: {} is ready for {}", prefix.display(), id.tag);
+    Ok(())
+}
+
+/// The prefix a `target/` directory was last linked against.
+fn linked_stamp() -> PathBuf {
+    util::root().join("target").join(".ffmpeg-prefix")
+}
+
+/// Whether the tree has to relink: a prefix at another tag, or none recorded.
+fn needs_relink(linked: Option<&str>, tag: &str, force: bool) -> bool {
+    force || linked.map(str::trim) != Some(tag)
+}
+
+/// Drops the sys crate so the next build links this prefix.
+///
+/// `FFMPEG_DIR` keeps its path when a prefix is republished -- only the files
+/// change -- so cargo sees no reason to relink. A `target/` restored from a
+/// cache then keeps a binary linked against the previous archive, which is how
+/// a cached CI target ran its AV1 tests against an r1-era binary and reported
+/// `Function not implemented`.
+fn relink(tag: &str, force: bool) -> Result<()> {
+    let stamp = linked_stamp();
+    let linked = fs::read_to_string(&stamp).ok();
+    if !needs_relink(linked.as_deref(), tag, force) {
+        return Ok(());
+    }
+    // Best effort: the `cargo run` that started this task may hold the lock, and
+    // nothing to clean is not a failure. Only a clean that ran records the tag,
+    // so a skipped one is retried next time.
     let mut clean = Command::new(util::cargo());
     clean
         .args(["clean", "-p", "ffmpeg-sys-next"])
         .current_dir(util::root())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Nothing to clean is not an error.
-    let _ = clean.status();
-
-    eprintln!("xtask: {} is ready for {}", prefix.display(), id.tag);
-    Ok(())
+    if !clean.status().is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    fs::write(&stamp, format!("{tag}\n")).with_context(|| format!("writing {}", stamp.display()))
 }
 
 /// Builds dav1d for a target and stages its static library and headers.
@@ -683,6 +712,7 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     let id = identity(Some(&target))?;
     let installed = fs::read_to_string(prefix.join(MARKER)).unwrap_or_default();
     if installed.trim() == id.tag && ready(&prefix) {
+        relink(&id.tag, false)?;
         eprintln!("xtask: {} is already installed at {}", id.tag, prefix.display());
         return Ok(());
     }
@@ -757,6 +787,7 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     }
     let marker = prefix.join(MARKER);
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
+    relink(&id.tag, false)?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
     Ok(())
 }
@@ -948,6 +979,17 @@ mod tests {
             }
         }
         jobs
+    }
+
+    #[test]
+    fn a_prefix_at_another_tag_relinks_the_tree() {
+        assert!(needs_relink(None, "ffmpeg-a", false), "no stamp was recorded");
+        assert!(!needs_relink(Some("ffmpeg-a\n"), "ffmpeg-a", false), "the same prefix");
+        assert!(
+            needs_relink(Some("ffmpeg-a\n"), "ffmpeg-b", false),
+            "a republished prefix"
+        );
+        assert!(needs_relink(Some("ffmpeg-a\n"), "ffmpeg-a", true), "a rebuild in place");
     }
 
     /// `pkgconfiglite` is the Windows package that provides `pkg-config`.
