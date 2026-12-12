@@ -562,7 +562,14 @@ const SEEK_STEP: i64 = 5;
 const VOLUME_STEP: i16 = 5;
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
-    if cli.gui || (!cli.terminal && !at_a_terminal()) {
+    let window_possible = a_window_is_possible();
+    if cli.gui && !window_possible {
+        return Err(Failure::new(
+            1,
+            "no display for a window; --terminal draws on this terminal instead",
+        ));
+    }
+    if mode(cli.gui, cli.terminal, at_a_terminal(), window_possible) == Mode::Window {
         return run_gui(path);
     }
     require_terminal()?;
@@ -1840,6 +1847,30 @@ fn run_gui(path: &Path) -> Result<(), Failure> {
     gpui_player::play(path).map_err(|error| Failure::new(1, error.to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Terminal,
+    Window,
+}
+
+/// Which surface to draw on, from the flags and the process.
+///
+/// The flags win. Without one, a terminal attached to both ends is a person
+/// who asked for the terminal player; anything else wanted a window, and gets
+/// the terminal's own "not a terminal" error when no window can exist — a
+/// headless machine, or a pipe under a session with no display.
+fn mode(gui: bool, terminal: bool, at_a_terminal: bool, window_possible: bool) -> Mode {
+    if gui {
+        Mode::Window
+    } else if terminal || at_a_terminal {
+        Mode::Terminal
+    } else if window_possible {
+        Mode::Window
+    } else {
+        Mode::Terminal
+    }
+}
+
 /// Whether this process was started at a prompt.
 ///
 /// Without one there is no terminal to draw on: naming a file from a shell
@@ -1847,6 +1878,18 @@ fn run_gui(path: &Path) -> Result<(), Failure> {
 /// instead. `--terminal` and `--gui` override the guess either way.
 fn at_a_terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+/// Whether a window could be opened here at all.
+///
+/// Windows and macOS always have a surface; X11 and Wayland name theirs in the
+/// environment, and a host that names neither would hang in the window's event
+/// loop rather than say so.
+fn a_window_is_possible() -> bool {
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        return true;
+    }
+    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn require_terminal() -> Result<(), Failure> {
@@ -2302,5 +2345,35 @@ mod tests {
         );
         assert_eq!(encoding_label(ImageEncoding::Png, CompressionArg::Fast, pixels), "png");
         assert_eq!(encoding_label(ImageEncoding::Png, CompressionArg::Off, pixels), "png");
+    }
+
+    #[test]
+    fn a_flag_names_the_surface_it_asks_for() {
+        assert_eq!(mode(true, false, true, true), Mode::Window);
+        assert_eq!(mode(false, true, true, true), Mode::Terminal);
+        assert_eq!(mode(false, true, false, false), Mode::Terminal);
+    }
+
+    #[test]
+    fn the_terminal_wins_when_both_ends_are_one() {
+        assert_eq!(mode(false, false, true, true), Mode::Terminal);
+    }
+
+    #[test]
+    fn a_launch_without_a_terminal_opens_a_window_when_it_can() {
+        assert_eq!(mode(false, false, false, true), Mode::Window);
+    }
+
+    #[test]
+    fn a_launch_without_a_terminal_or_a_display_draws_where_it_cannot_draw() {
+        // The caller reports "not a terminal" rather than hanging in a window
+        // event loop that will never see a surface.
+        assert_eq!(mode(false, false, false, false), Mode::Terminal);
+    }
+
+    #[test]
+    fn gui_and_terminal_are_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--gui", "--terminal"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--gui", "--probe"]).is_err());
     }
 }
