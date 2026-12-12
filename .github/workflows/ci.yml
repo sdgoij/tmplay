@@ -111,6 +111,11 @@ jobs:
       # stays out of `target/`, where the rust cache would carry it between
       # runs, and FFMPEG_DIR -- which wins over `.cargo/config.toml`'s `[env]`
       # -- names the installed copy.
+      # Before the prefix, not after: when the pin's prefix moved, the install
+      # below drops the sys crate so the next build links the new archive, and a
+      # cache restored afterwards would put the old artifacts back. The fetch
+      # also gets to use the cached registry and `xtask` build.
+      - uses: Swatinem/rust-cache@v2
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -129,7 +134,6 @@ jobs:
           # `just` also installs the prefix; point it at this cache so it is a
           # no-op instead of a second download under `target/`.
           printf 'TMPLAY_FFMPEG_CACHE=%s\n' "$TMPLAY_FFMPEG_CACHE" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
           just-version: "1.59.0"
@@ -232,6 +236,10 @@ jobs:
         run: |
           choco install nasm make pkgconfiglite -y --no-progress
           python -m pip install meson ninja
+      # Before the prefix, for the same reason as the gate job: the install
+      # drops the sys crate when the prefix moved, and a cache restored
+      # afterwards would put the old artifacts back.
+      - uses: Swatinem/rust-cache@v2
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -250,7 +258,6 @@ jobs:
           # `just` also installs the prefix; point it at this cache so it is a
           # no-op instead of a second download under `target/`.
           printf 'TMPLAY_FFMPEG_CACHE=%s\n' "$TMPLAY_FFMPEG_CACHE" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
       - uses: extractions/setup-just@v4
         with:
           just-version: "1.59.0"
