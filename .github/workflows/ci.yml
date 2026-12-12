@@ -64,9 +64,27 @@ jobs:
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
+      # The image already ships ninja and pkgconf (which provides pkg-config);
+      # only meson is missing, and pipx keeps it off Homebrew's auto-update
+      # path, which on the Intel runner builds meson's Python dependency from
+      # source. nasm is only needed for x86_64.
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm meson ninja pkg-config
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          set -eu
+          pipx install meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            brew install nasm
+          fi
+          meson --version
+          ninja --version
+          pkg-config --version
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -174,9 +192,25 @@ jobs:
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev nasm yasm meson ninja-build pkg-config
+      # The same install as the gate: the image has ninja and pkgconf, and
+      # meson comes from pipx so Homebrew never builds Python from source.
       - name: Install the FFmpeg build tools
         if: runner.os == 'macOS'
-        run: brew install nasm meson ninja pkg-config
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          set -eu
+          pipx install meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            brew install nasm
+          fi
+          meson --version
+          ninja --version
+          pkg-config --version
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
