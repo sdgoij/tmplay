@@ -32,6 +32,10 @@ _ffmpeg:
 default:
     @just --list
 
+# Run the GPUI front end (a spike outside the workspace; see gui/README.md).
+gui *args:
+    cd gui && {{cargo}} run --release -- {{args}}
+
 # What building the static FFmpeg prefix needs on this host, and what is missing.
 doctor:
     {{xtask}} doctor

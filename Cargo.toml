@@ -11,6 +11,10 @@ members = [
     "crates/testkit",
     "xtask",
 ]
+# The GPUI front end is a spike with a manifest of its own (`gui/Cargo.toml`):
+# it depends on GPUI, which no other crate may see, so it stays outside the ring
+# until an ADR says it is a front end beside `tmplay`.
+exclude = ["gui"]
 # `cargo run` and `cargo build` at the root mean the player, not the diagnostic
 # `probe` binary in `terminal`. Commands that must cover everything (clippy,
 # test, doc) pass `--workspace` explicitly, as the Justfile does.
