@@ -337,5 +337,7 @@ Negative:
   override is `TMPLAY_FFMPEG_BASE`. `ci.yml` also triggers the build
   from the missing release itself, on `main` as well as on a tag: a pin bump
   used to leave the prefixes unpublished, and every runner then failed the gate
-  trying to build one inline without meson. A pull request still cannot publish
-  (a fork has no write token) and keeps building inline.
+  trying to build one inline without meson. The gate and the full suite depend
+  on that job, so a bump publishes one prefix instead of nine runners racing to
+  build their own. A pull request still cannot publish (a fork has no write
+  token) and keeps building inline.

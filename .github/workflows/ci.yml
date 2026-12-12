@@ -27,8 +27,20 @@ permissions:
   contents: read
 
 jobs:
+  # The prefix is a dependency, not a race. `ffmpeg` above publishes one for a
+  # pin it has not seen before, and these suites must not start until it is
+  # there: starting them first means every runner builds its own copy, which is
+  # how a pin bump turned into nine concurrent FFmpeg builds. A pull request
+  # cannot publish (a fork has no write token), so `ffmpeg` is skipped there and
+  # the step below builds the prefix inline instead. The results are named one
+  # by one because the status function disables the implicit `success()`.
   gate:
     name: Gate (${{ matrix.os }})
+    needs: [pin, ffmpeg]
+    if: >-
+      !cancelled() &&
+      needs.pin.result == 'success' &&
+      (needs.ffmpeg.result == 'success' || needs.ffmpeg.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -76,11 +88,11 @@ jobs:
         run: |
           choco install nasm make pkgconfiglite -y --no-progress
           python -m pip install meson ninja
-      # The workspace links one static FFmpeg. A pin with a published prefix
-      # downloads it in seconds; a pin bump builds it here, so a pull request
-      # that moves the pin still gates. It stays out of `target/`, where the
-      # rust cache would carry it between runs, and FFMPEG_DIR -- which wins
-      # over `.cargo/config.toml`'s `[env]` -- names the installed copy.
+      # This pin's prefix is published by now, so this is a download; a pull
+      # request, which cannot publish, lands in the fallback and builds one. It
+      # stays out of `target/`, where the rust cache would carry it between
+      # runs, and FFMPEG_DIR -- which wins over `.cargo/config.toml`'s `[env]`
+      # -- names the installed copy.
       - name: Install the pinned static FFmpeg
         shell: bash
         env:
@@ -135,6 +147,14 @@ jobs:
   # for a pty or a speaker it does not have.
   long:
     name: Full tests (${{ matrix.os }})
+    # The same dependency as the gate: no suite starts before the prefix this
+    # pin needs is published, and a skipped `ffmpeg` (a pull request) builds it
+    # inline below.
+    needs: [pin, ffmpeg]
+    if: >-
+      !cancelled() &&
+      needs.pin.result == 'success' &&
+      (needs.ffmpeg.result == 'success' || needs.ffmpeg.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
