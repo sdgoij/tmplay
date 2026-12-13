@@ -578,6 +578,16 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 const INPUT_POLL: Duration = Duration::from_millis(50);
 /// How often the loop wakes while it waits for the next frame.
 const AUDIO_POLL: Duration = Duration::from_millis(10);
+/// How late a frame may be and still be shown. A slow first frame leaves the
+/// audio clock ahead of the video; within this bound the frame is presented (the
+/// video is behind but visible, as the window presents it), and past it the
+/// surface cannot keep up and the frame is dropped to bound the backlog.
+const LATE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Whether a frame the pacer would drop is still within the late limit.
+fn show_late(late: Duration) -> bool {
+    late <= LATE_LIMIT
+}
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let window_possible = a_window_is_possible();
@@ -1122,6 +1132,7 @@ impl<'a> Player<'a> {
                 continue;
             };
             let due = Duration::from_nanos(frame.pts_nanos);
+            let now = self.master.now(self.started.elapsed());
 
             // Without audio the first frame defines zero, so a file whose
             // first PTS is not zero still starts at once.
@@ -1138,21 +1149,26 @@ impl<'a> Player<'a> {
                 continue;
             }
 
-            match decide(self.master.now(self.started.elapsed()), due, interval) {
-                Decision::Drop => {
-                    self.drops = self.drops.saturating_add(1);
-                    timeout = Duration::ZERO;
-                }
-                Decision::Show => {
-                    self.renderer.render(&frame.image, &self.presentation.layout)?;
-                    self.frames = self.frames.saturating_add(1);
-                    self.write_status()?;
-                    self.last_shown = Some(due);
-                    timeout = Duration::ZERO;
-                }
+            match decide(now, due, interval) {
                 Decision::Wait(_) => {
                     self.pending = Some(frame);
                     timeout = AUDIO_POLL;
+                }
+                decision => {
+                    // Show a late frame within the bound: a first frame slower
+                    // than realtime leaves the clock ahead, and dropping would
+                    // black the video entirely.
+                    let late = now.saturating_sub(due);
+                    if matches!(decision, Decision::Drop) && !show_late(late) {
+                        self.drops = self.drops.saturating_add(1);
+                        timeout = Duration::ZERO;
+                    } else {
+                        self.renderer.render(&frame.image, &self.presentation.layout)?;
+                        self.frames = self.frames.saturating_add(1);
+                        self.write_status()?;
+                        self.last_shown = Some(due);
+                        timeout = Duration::ZERO;
+                    }
                 }
             }
         }
@@ -2022,6 +2038,21 @@ mod tests {
             "an unset --viz asks for the cover, which falls back to the spectrum without artwork"
         );
         assert!(Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "bars"]).is_err());
+    }
+
+    #[test]
+    fn a_late_frame_is_shown_within_the_limit() {
+        // A 1080p first frame slower than realtime leaves the clock ~700 ms
+        // ahead; the frame must still be shown, not dropped into a black video.
+        assert!(
+            show_late(Duration::from_millis(700)),
+            "a slow first frame stays visible"
+        );
+        assert!(show_late(LATE_LIMIT), "the limit itself is shown");
+        assert!(
+            !show_late(LATE_LIMIT + Duration::from_millis(1)),
+            "a bigger backlog is dropped so a slow surface cannot fall behind"
+        );
     }
 
     #[test]
