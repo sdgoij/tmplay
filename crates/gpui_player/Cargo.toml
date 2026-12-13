@@ -16,6 +16,7 @@ gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image = "0.25"
 media.workspace = true
+playback.workspace = true
 player.workspace = true
 
 [lints]
