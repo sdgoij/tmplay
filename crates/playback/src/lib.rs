@@ -5,12 +5,18 @@
 //! moves, how a volume change clamps. This crate owns that vocabulary so each
 //! front end keeps only its own key map and its own drawing.
 //!
-//! It starts with the action vocabulary and the pure rules that read it. The
-//! playback loop, the audio feed and the queue join it as the milestone that
-//! gives them a second caller lands them.
+//! It also owns the clock switch, the audio feed and the device port they write
+//! to. The wall time is an argument, never an `Instant` hidden in the shared
+//! types, so a surface supplies `Instant::elapsed` and a test supplies numbers.
 
 pub mod action;
+pub mod feed;
+pub mod master;
 pub mod queue;
+pub mod sink;
 
 pub use action::{Action, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
+pub use feed::Feed;
+pub use master::Master;
 pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};
+pub use sink::Sink;

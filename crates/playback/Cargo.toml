@@ -8,7 +8,14 @@ publish.workspace = true
 description = "Surface-independent playback actions and rules for tmplay"
 
 [dependencies]
+audio.workspace = true
+media.workspace = true
 player.workspace = true
+
+[dev-dependencies]
+# Only the fixture tests need `Media::start`'s target rectangle; no playback
+# type names a frame.
+frame.workspace = true
 
 [lints]
 workspace = true

@@ -13,16 +13,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use audio::{Analyzer, Output, Playhead};
+use audio::Output;
 use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
-use media::{AudioChunk, FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
+use media::{FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
 use playback::queue::{Options, Queue, queue, shuffle};
 use playback::{
-    Action, Departure, SEEK_STEP, VOLUME_STEP, advance, clamp_position, item_label, starts_new_cycle, stepped_volume,
+    Action, Departure, Feed, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position, item_label,
+    starts_new_cycle, stepped_volume,
 };
-use player::Clock;
 use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{Layout, LayoutOptions, Scale};
@@ -556,8 +556,6 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 const INPUT_POLL: Duration = Duration::from_millis(50);
 /// How often the loop wakes while it waits for the next frame.
 const AUDIO_POLL: Duration = Duration::from_millis(10);
-/// Push audio until this much is queued ahead of the device.
-const AUDIO_HIGH: Duration = Duration::from_millis(150);
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let window_possible = a_window_is_possible();
@@ -687,7 +685,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             let departure = player.departure();
             frames = frames.saturating_add(player.frames());
             drops = drops.saturating_add(player.drops());
-            device.restore(player.into_audio());
+            device.restore(player.into_sink());
             let cleared = renderer.clear();
 
             match played {
@@ -814,7 +812,7 @@ fn note_hdr(item: &Item, warnings: &mut Vec<String>) {
 
 /// The output device, opened once and reused by every queued item.
 struct Device {
-    output: Option<Output>,
+    sink: Option<Box<dyn Sink>>,
     /// A device that failed to open is not retried for the next item.
     failed: bool,
 }
@@ -822,7 +820,7 @@ struct Device {
 impl Device {
     const fn new() -> Self {
         Self {
-            output: None,
+            sink: None,
             failed: false,
         }
     }
@@ -830,13 +828,13 @@ impl Device {
     /// Opens the device before the screen changes, so a missing one is one
     /// line on the normal screen (ADR 004).
     fn prepare(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) {
-        if !needs || self.output.is_some() || self.failed {
+        if !needs || self.sink.is_some() || self.failed {
             return;
         }
         match Output::open() {
             Ok(output) => {
                 output.set_muted(mute);
-                self.output = Some(output);
+                self.sink = Some(Box::new(output));
             }
             Err(error) => {
                 self.failed = true;
@@ -846,17 +844,17 @@ impl Device {
     }
 
     /// The device for one item; a file with no audio leaves it for the next.
-    fn take(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) -> Option<Output> {
+    fn take(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) -> Option<Box<dyn Sink>> {
         self.prepare(needs, mute, warnings);
-        needs.then(|| self.output.take()).flatten()
+        needs.then(|| self.sink.take()).flatten()
     }
 
     /// Returns the device after an item, dropping audio that belongs to the
     /// file that queued it.
-    fn restore(&mut self, output: Option<Output>) {
-        if let Some(output) = output {
-            output.discard();
-            self.output = Some(output);
+    fn restore(&mut self, sink: Option<Box<dyn Sink>>) {
+        if let Some(sink) = sink {
+            sink.discard();
+            self.sink = Some(sink);
         }
     }
 }
@@ -972,212 +970,14 @@ impl Presentation {
     }
 }
 
-/// Which clock the scheduler reads (ADR 004).
-enum Master {
-    /// The device's played-frame count, divided by the sample rate.
-    Audio(Playhead),
-    /// Wall time since the last base, for a file without audio.
-    Wall { clock: Clock, origin: Instant },
-}
-
-impl Master {
-    fn wall(position: Duration) -> Self {
-        let mut clock = Clock::new();
-        clock.set(position, Duration::ZERO);
-        Self::Wall {
-            clock,
-            origin: Instant::now(),
-        }
-    }
-
-    fn now(&self) -> Duration {
-        match self {
-            Self::Audio(playhead) => playhead.now(),
-            Self::Wall { clock, origin } => clock.now(origin.elapsed()),
-        }
-    }
-
-    fn set(&mut self, position: Duration) {
-        match self {
-            Self::Audio(playhead) => playhead.set_base(position),
-            Self::Wall { clock, origin } => clock.set(position, origin.elapsed()),
-        }
-    }
-
-    fn pause(&mut self) {
-        if let Self::Wall { clock, origin } = self {
-            clock.pause(origin.elapsed());
-        }
-    }
-
-    fn resume(&mut self) {
-        if let Self::Wall { clock, origin } = self {
-            clock.resume(origin.elapsed());
-        }
-    }
-}
-
-/// The audio ring, its analyser, and what has been decoded but not yet queued.
-struct AudioFeed {
-    output: Option<Output>,
-    /// The visualisation's input. An audio-only file needs it even with no
-    /// device, so it is independent of `output`.
-    analyzer: Option<Analyzer>,
-    pending: Option<AudioChunk>,
-    /// Samples of `pending` already accepted by the ring.
-    offset: usize,
-    /// The next chunk's timestamp becomes the clock base.
-    awaiting_base: bool,
-}
-
-impl AudioFeed {
-    fn new(output: Option<Output>, muted: bool, analyze: bool) -> Self {
-        if let Some(output) = &output {
-            output.set_muted(muted);
-        }
-        Self {
-            awaiting_base: output.is_some(),
-            analyzer: analyze.then(Analyzer::new),
-            output,
-            pending: None,
-            offset: 0,
-        }
-    }
-
-    const fn enabled(&self) -> bool {
-        self.output.is_some()
-    }
-
-    fn take_failure(&self) -> Option<String> {
-        self.output.as_ref().and_then(Output::take_failure)
-    }
-
-    /// How much audio the device still has queued.
-    fn buffered(&self) -> Duration {
-        self.output.as_ref().map_or(Duration::ZERO, Output::buffered)
-    }
-
-    /// Whether an audio-only playback has consumed every chunk it decoded.
-    /// A device-backed playback also has to empty the ring.
-    fn drained(&self) -> bool {
-        self.pending.is_none() && self.buffered().is_zero()
-    }
-
-    /// The analyser's latest levels and wave, or empty when there is no
-    /// visualisation.
-    fn analysis(&self) -> (&[u8], [i8; audio::WAVE_SAMPLES]) {
-        match &self.analyzer {
-            Some(analyzer) => (analyzer.bands().as_slice(), analyzer.wave()),
-            None => (&[], [0; audio::WAVE_SAMPLES]),
-        }
-    }
-
-    /// Drops queued audio; a seek must not play the old position.
-    fn discard(&mut self) {
-        if let Some(output) = &self.output {
-            let _ = output.discard();
-        }
-        if let Some(analyzer) = &mut self.analyzer {
-            analyzer.reset();
-        }
-        self.pending = None;
-        self.offset = 0;
-    }
-
-    /// Tops the ring up to [`AUDIO_HIGH`], pushing audio before video.
-    fn feed(&mut self, media: &Media, master: &mut Master) -> Result<(), Failure> {
-        let Self {
-            output,
-            analyzer,
-            pending,
-            offset,
-            awaiting_base,
-        } = self;
-
-        let Some(output) = output.as_mut() else {
-            // The thread only decodes audio while a device exists, but a device
-            // lost mid-playback leaves chunks in the queue: discard them so the
-            // video queue is not starved. An audio-only playback instead feeds
-            // them to the analyser, paced against the clock: without a device
-            // there is nothing else to throttle the decode thread, and the
-            // visualisation would jump to the end of the file.
-            if analyzer.is_none() {
-                while let Poll::Ready(_) = media.audio(Duration::ZERO) {}
-                return Ok(());
-            }
-            let horizon = analysis_horizon(master.now());
-            loop {
-                if pending.is_none() {
-                    match media.audio(Duration::ZERO) {
-                        Poll::Ready(chunk) => *pending = Some(chunk),
-                        Poll::Failed(error) => return Err(Failure::from(error)),
-                        Poll::Empty => return Ok(()),
-                    }
-                }
-                if pending
-                    .as_ref()
-                    .is_some_and(|chunk| !analysable(chunk.pts_nanos, horizon))
-                {
-                    return Ok(());
-                }
-                if let Some(chunk) = pending.take()
-                    && let Some(analyzer) = analyzer.as_mut()
-                {
-                    analyzer.push(&chunk.samples);
-                }
-            }
-        };
-
-        loop {
-            if let Some(chunk) = pending.take() {
-                let accepted = output.push(&chunk.samples[*offset..]);
-                if let Some(analyzer) = analyzer.as_mut() {
-                    analyzer.push(&chunk.samples[*offset..*offset + accepted]);
-                }
-                *offset = offset.saturating_add(accepted);
-                if *offset < chunk.samples.len() {
-                    // The ring is full; the rest is retried next iteration.
-                    *pending = Some(chunk);
-                    return Ok(());
-                }
-                *offset = 0;
-            }
-
-            if output.buffered() >= AUDIO_HIGH {
-                return Ok(());
-            }
-            match media.audio(Duration::ZERO) {
-                Poll::Ready(chunk) => {
-                    if *awaiting_base {
-                        master.set(Duration::from_nanos(chunk.pts_nanos));
-                        *awaiting_base = false;
-                    }
-                    *pending = Some(chunk);
-                }
-                Poll::Failed(error) => return Err(Failure::from(error)),
-                Poll::Empty => return Ok(()),
-            }
-        }
-    }
-}
-
-/// The latest stream time the analyser may run ahead of the clock. Without a
-/// device nothing else throttles the decode thread, so this is what keeps an
-/// audio-only visualisation at wall speed.
-fn analysis_horizon(now: Duration) -> u64 {
-    u64::try_from(now.saturating_add(AUDIO_HIGH).as_nanos()).unwrap_or(u64::MAX)
-}
-
-fn analysable(pts_nanos: u64, horizon: u64) -> bool {
-    pts_nanos <= horizon
-}
-
 /// The file playback loop.
 struct Player<'a> {
     cli: &'a Cli,
     media: &'a mut Media,
-    audio: AudioFeed,
+    audio: Feed,
     master: Master,
+    /// The playback's wall origin; every `Master` reading is relative to it.
+    started: Instant,
     presentation: Presentation,
     reader: &'a InputReader,
     parser: &'a mut InputParser,
@@ -1210,29 +1010,31 @@ impl<'a> Player<'a> {
     fn new(
         cli: &'a Cli,
         media: &'a mut Media,
-        audio: Option<Output>,
+        audio: Option<Box<dyn Sink>>,
         presentation: Presentation,
         reader: &'a InputReader,
         parser: &'a mut InputParser,
         renderer: &'a mut dyn Surface,
     ) -> Self {
+        let started = Instant::now();
         let master = match &audio {
-            Some(output) => Master::Audio(output.playhead()),
+            Some(sink) => Master::Audio(sink.playhead()),
             None => Master::wall(Duration::ZERO),
         };
         // The device outlives the item: a queue reuses it, so the gain it
         // already carries is the volume the next item starts at.
         let volume = audio
             .as_ref()
-            .map_or(100, |output| u8::try_from(output.volume()).unwrap_or(100));
+            .map_or(100, |sink| u8::try_from(sink.volume()).unwrap_or(100));
         let analyze = presentation.info.video.is_none();
         let cover = media.take_cover();
         let visual = analyze.then(|| Visualizer::with_cover(cli.viz.into(), cover));
         Self {
             cli,
             media,
-            audio: AudioFeed::new(audio, cli.mute, analyze),
+            audio: Feed::new(audio, cli.mute, analyze),
             master,
+            started,
             presentation,
             reader,
             parser,
@@ -1272,8 +1074,8 @@ impl<'a> Player<'a> {
     }
 
     /// Returns the device to the queue so the next item reuses it.
-    fn into_audio(self) -> Option<Output> {
-        self.audio.output
+    fn into_sink(self) -> Option<Box<dyn Sink>> {
+        self.audio.into_sink()
     }
 
     fn run(&mut self) -> Result<Option<String>, Failure> {
@@ -1308,11 +1110,11 @@ impl<'a> Player<'a> {
 
             if let Some(failure) = self.audio.take_failure() {
                 warning = Some(format!("the audio device failed ({failure}); continuing without sound"));
-                self.degrade();
+                self.degrade(self.started.elapsed());
             }
 
             if !self.paused {
-                self.audio.feed(self.media, &mut self.master)?;
+                self.audio.feed(self.media, &mut self.master, self.started.elapsed())?;
             }
 
             if self.handle_input(timeout)? {
@@ -1347,7 +1149,7 @@ impl<'a> Player<'a> {
             // Without audio the first frame defines zero, so a file whose
             // first PTS is not zero still starts at once.
             if self.first_video && !self.audio.enabled() {
-                self.master.set(due);
+                self.master.set(due, self.started.elapsed());
                 self.first_video = false;
             }
 
@@ -1359,7 +1161,7 @@ impl<'a> Player<'a> {
                 continue;
             }
 
-            match decide(self.master.now(), due, interval) {
+            match decide(self.master.now(self.started.elapsed()), due, interval) {
                 Decision::Drop => {
                     self.drops = self.drops.saturating_add(1);
                     timeout = Duration::ZERO;
@@ -1385,7 +1187,7 @@ impl<'a> Player<'a> {
     /// not a device is present.
     fn run_visual(&mut self) -> Result<Option<String>, Failure> {
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(self.cli.fps.max(1)));
-        let mut next = Instant::now();
+        let mut next = self.started.elapsed();
         let mut warning = None;
 
         loop {
@@ -1394,28 +1196,28 @@ impl<'a> Player<'a> {
             if let Some(target) = self.seek_to.take() {
                 let target = clamp_position(target, self.presentation.info.duration);
                 self.seek(target);
-                next = Instant::now();
+                next = self.started.elapsed();
             }
 
             if let Some(failure) = self.audio.take_failure() {
                 warning = Some(format!("the audio device failed ({failure}); continuing without sound"));
-                self.degrade();
+                self.degrade(self.started.elapsed());
             }
 
             if !self.paused {
-                self.audio.feed(self.media, &mut self.master)?;
+                self.audio.feed(self.media, &mut self.master, self.started.elapsed())?;
             }
 
-            let now = Instant::now();
+            let now = self.started.elapsed();
             let timeout = if self.paused {
                 INPUT_POLL
             } else {
-                next.saturating_duration_since(now).min(INPUT_POLL)
+                next.saturating_sub(now).min(INPUT_POLL)
             };
             if self.handle_input(timeout)? {
                 break;
             }
-            if self.paused || Instant::now() < next {
+            if self.paused || self.started.elapsed() < next {
                 continue;
             }
 
@@ -1430,11 +1232,11 @@ impl<'a> Player<'a> {
                     .presentation
                     .info
                     .duration
-                    .is_none_or(|duration| self.master.now() >= duration);
+                    .is_none_or(|duration| self.master.now(self.started.elapsed()) >= duration);
             if self.frames > 0 && at_end && self.media.finished() && self.audio.drained() {
                 if self.restart_at_end {
                     self.seek_to = Some(Duration::ZERO);
-                    next = Instant::now();
+                    next = self.started.elapsed();
                     continue;
                 }
                 break;
@@ -1447,9 +1249,11 @@ impl<'a> Player<'a> {
 
             // Coalesce missed deadlines instead of rendering faster than
             // `--fps` to catch up.
-            next = next.checked_add(interval).unwrap_or_else(|| Instant::now() + interval);
-            if next < Instant::now() {
-                next = Instant::now();
+            next = next
+                .checked_add(interval)
+                .unwrap_or_else(|| self.started.elapsed() + interval);
+            if next < self.started.elapsed() {
+                next = self.started.elapsed();
             }
         }
 
@@ -1523,44 +1327,44 @@ impl<'a> Player<'a> {
 
     /// Applies a seek to both decoders, the ring and the clock.
     fn seek(&mut self, target: Duration) {
-        self.audio.discard();
-        self.audio.awaiting_base = self.audio.enabled();
+        self.audio.begin_seek();
         self.media.seek(target);
-        self.master.set(target);
+        self.master.set(target, self.started.elapsed());
         self.pending = None;
         self.last_shown = None;
         self.first_video = true;
     }
 
     /// Loses the device and keeps playing on wall time from here.
-    fn degrade(&mut self) {
-        let position = self.master.now();
-        self.audio.output = None;
-        self.audio.pending = None;
-        self.audio.offset = 0;
+    fn degrade(&mut self, wall: Duration) {
+        let position = self.master.now(wall);
+        self.audio.lose_device();
         self.master = Master::wall(position);
+        // Re-anchor the new wall clock at this moment so it continues from the
+        // position the audio clock reached, not from the wall origin.
+        self.master.set(position, wall);
         self.first_video = false;
     }
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         if self.paused {
-            self.master.pause();
-            if let Some(output) = &self.audio.output {
-                let _ = output.pause();
+            self.master.pause(self.started.elapsed());
+            if let Some(sink) = self.audio.sink() {
+                let _ = sink.pause();
             }
         } else {
-            self.master.resume();
-            if let Some(output) = &self.audio.output {
-                let _ = output.play();
+            self.master.resume(self.started.elapsed());
+            if let Some(sink) = self.audio.sink() {
+                let _ = sink.play();
             }
         }
     }
 
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        if let Some(output) = &self.audio.output {
-            output.set_muted(self.muted);
+        if let Some(sink) = self.audio.sink() {
+            sink.set_muted(self.muted);
         }
     }
 
@@ -1572,9 +1376,9 @@ impl<'a> Player<'a> {
         let volume = stepped_volume(self.volume, delta);
         self.volume = volume;
         self.muted = false;
-        if let Some(output) = &self.audio.output {
-            output.set_volume(u32::from(volume));
-            output.set_muted(false);
+        if let Some(sink) = self.audio.sink() {
+            sink.set_volume(u32::from(volume));
+            sink.set_muted(false);
         }
     }
 
@@ -1622,7 +1426,7 @@ impl<'a> Player<'a> {
             .min(self.cli.fps);
         let status = Status {
             label: self.presentation.label.clone(),
-            elapsed: self.master.now(),
+            elapsed: self.master.now(self.started.elapsed()),
             duration: self.presentation.info.duration,
             fps,
             paused: self.paused,
@@ -1716,7 +1520,7 @@ impl<'a> Player<'a> {
                 }
             }
             Action::Seek(seconds) => {
-                let position = self.master.now();
+                let position = self.master.now(self.started.elapsed());
                 let step = Duration::from_secs(seconds.unsigned_abs());
                 let target = if seconds < 0 {
                     position.saturating_sub(step)
@@ -2175,15 +1979,15 @@ mod tests {
     }
 
     #[test]
-    fn the_analyser_does_not_run_far_ahead_of_the_clock() {
-        let horizon = analysis_horizon(Duration::ZERO);
-        assert!(analysable(0, horizon));
-        assert!(analysable(100_000_000, horizon));
-        assert!(!analysable(200_000_000, horizon));
-
-        let later = analysis_horizon(Duration::from_millis(500));
-        assert!(analysable(600_000_000, later));
-        assert!(!analysable(700_000_000, later));
+    fn a_device_is_not_opened_without_an_audio_stream() {
+        // A video-only item leaves the device for the next one, and a missing
+        // device is never opened speculatively (ADR 004).
+        let mut device = Device::new();
+        let mut warnings = Vec::new();
+        assert!(device.take(false, false, &mut warnings).is_none());
+        assert!(device.sink.is_none());
+        assert!(!device.failed);
+        assert!(warnings.is_empty());
     }
 
     #[test]
