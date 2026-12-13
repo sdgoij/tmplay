@@ -1012,7 +1012,8 @@ enabled; a window that names the file and draws its own title bar where GPUI
 says the application owns the chrome (`window_decorations()`), which is what
 gave WSLg a close button; and a static prefix that holds one archive set per
 target, so a shared `target/` no longer re-downloads FFmpeg on every host
-switch.
+switch. `crates/playback` now holds the shared actions, queue, clock, audio feed
+and item core (ADR 011).
 
 The window still plays video and nothing else. The terminal has the rules the
 window lacks — sound and its clock, pause and seek, an OSD, a key map and an
@@ -1043,7 +1044,7 @@ surfaces can run it.
 | Stats | `--stats` | — | M10.8 |
 | An error after open | status line, exit code | stderr, then exit | M10.9 |
 
-#### Package 0 — one playback core (`crates/playback`, new)
+#### Package 0 — one playback core (`crates/playback`, landed)
 
 ADR 001 deferred moving `Master`, `AudioFeed` and the loop
 "until a second front end (a future GUI or a library user) needs the loop
@@ -1108,9 +1109,15 @@ vocabulary below; ADR 001's amendment log points at it.
   ```
 
   `SEEK_STEP`, `SHORT_SEEK_STEP`, `LONG_SEEK_STEP` and `VOLUME_STEP` live with
-  it. `tmplay` keeps the terminal key parse that produces it; `gpui-player`
+  `tmplay` keeps the terminal key parse that produces it; `gpui-player`
   gains a GPUI one. Each adapter is a pure `key -> Option<Action>` function with
   its own cases.
+
+Landed in four commits: the vocabulary, the queue, the clock with the `Sink`
+port and the feed, and `Core`. The terminal adopted the first three over its
+existing loop; extracting that loop into `Core` was rejected because its cadence
+is the renderer's and the input poll's, so `Core` is the window's loop and the
+terminal's rules. ADR 011 records the ring and the choice.
 
 Exit: `cargo test -p player` still builds without FFmpeg; `cargo test -p
 playback` runs the moved rules, the pure queue cases and the fake-sink cases;

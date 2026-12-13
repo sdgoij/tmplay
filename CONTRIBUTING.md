@@ -255,6 +255,8 @@ writing one.
 | `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures; either stream may be absent |
 | `crates/audio` | cpal output at f32 stereo 48 kHz, lock-free ring, playhead clock, mute, the FFT band and wave analysis for visualisations |
 | `crates/player` | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, demo pattern, retro audio visualisations |
+| `crates/playback` | The surface-independent half: actions and their rules, the queue and playlist readers, the master clock, the audio feed and the `Sink` port, and one open item's core (ADR 011) |
+| `crates/gpui_player` | The GPUI window front end (ADR 010) |
 | `crates/tmplay` | The `tmplay` binary: video and audio-only playback, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | The fake terminal (kitty, or sizes only for the fallback) and PTY harness (dev only) |
 

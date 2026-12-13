@@ -119,3 +119,8 @@ Negative:
   changed: the half-block renderer writes ANSI text through the same
   `terminal`-independent writer, and the resize uses `media`'s existing
   `set_target` command. `player` still sees no media or audio type.
+- 2026-12-13: M10 added the window front end and, with it, the second consumer
+  the deferral above waited for. `crates/playback` now sits between the decoders
+  and both surfaces (`playback -> frame, player, media, audio`); `player` still
+  sees neither `media` nor `audio`. ADR 011 records the ring, the `Sink` port and
+  why the two loops stay separate while their rules are shared.
