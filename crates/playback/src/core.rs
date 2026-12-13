@@ -151,8 +151,16 @@ impl Core {
         Ok(None)
     }
 
+    /// The media position for the OSD and a relative seek, never past the
+    /// container's end.
+    ///
+    /// The clock keeps running so the frame gate stays monotonic, but a
+    /// finished file must not report more than it holds: the status row would
+    /// read `00:03.9 / 00:01.0` for a one-second clip, and a seek from that
+    /// position would push further past the end.
     pub fn position(&self, wall: Duration) -> Duration {
-        self.master.now(wall)
+        let now = self.master.now(wall);
+        self.info.duration.map_or(now, |duration| now.min(duration))
     }
 
     pub const fn paused(&self) -> bool {
@@ -390,6 +398,24 @@ mod tests {
             core.position(Duration::from_secs(1)),
             Duration::from_secs(1),
             "the wall clock advances from the first frame"
+        );
+    }
+
+    #[test]
+    fn a_finished_file_never_reports_a_position_past_its_end() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+        let _ = wait_for_frame(&mut core, Duration::ZERO);
+
+        let duration = core.info().duration.expect("the fixture has a duration");
+        let wall = Duration::from_secs(5);
+        let _ = core.tick(wall).expect("the playback ticks");
+
+        assert!(duration < wall, "the fixture ends before the wall time");
+        assert_eq!(
+            core.position(wall),
+            duration,
+            "a finished file reports its end, not the wall clock"
         );
     }
 
