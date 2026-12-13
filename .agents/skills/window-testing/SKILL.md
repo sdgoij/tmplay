@@ -64,9 +64,11 @@ starts the window and returns the shell.
 Build inside WSL, launch the window detached as above, and drive it from
 Windows. WSLg titles the window `FILE (distro)` — for example
 `av.mp4 (Ubuntu-24.04)` — so find it by a title prefix. `EnumWindows` and
-`GetWindowText` locate it, `SetForegroundWindow` gives it the keyboard,
-`SendKeys.SendWait` exercises the keys, and `Graphics.CopyFromScreen` over
-`GetWindowRect` captures it.
+`GetWindowText` locate it, `SetForegroundWindow` brings it forward, and
+`Graphics.CopyFromScreen` over `GetWindowRect` captures it. Do not rely on
+`SendKeys` to drive the keys: on native Windows it does not reach the GPUI
+window at all (see the quirks below), and assume the same on WSLg until shown
+otherwise.
 
 ```powershell
 Add-Type -AssemblyName System.Windows.Forms
@@ -96,7 +98,8 @@ $hwnd = $found.hwnd
 if ($hwnd -eq [IntPtr]::Zero) { throw "no window titled $file" }
 
 [void][Win]::SetForegroundWindow($hwnd)
-[System.Windows.Forms.SendKeys]::SendWait(' ')   # pause, so the OSD stays up
+# SendKeys does not reach the GPUI window; press a key by hand to hold the OSD
+# up if the capture needs it (the OSD hides 2.5 s after the last input).
 Start-Sleep -Milliseconds 300
 
 $r = New-Object Win+RECT
@@ -114,23 +117,25 @@ wrapped in braces.
 
 ## Windows
 
-The native window is an ordinary HWND. The same finder, `SendKeys` and capture
-apply, and `MoveWindow` resizes it — the native frame is a real window bounds
-change, unlike a WSLg host resize. Pause first with a synthetic Space: the OSD
-hides 2.5 s after the last input while playing, and a paused window keeps it.
+The native window is an ordinary HWND. The same finder and capture apply, and
+`MoveWindow` resizes it — the native frame is a real window bounds change,
+unlike a WSLg host resize. Pause first with a real key press: the OSD hides
+2.5 s after the last input while playing, and a paused window keeps it.
 
 ```powershell
 # the same $hwnd lookup as above
 [void][Win]::MoveWindow($hwnd, 100, 100, 1024, 600, $true)
 Start-Sleep -Milliseconds 300
-[void][Win]::SetForegroundWindow($hwnd)
-[System.Windows.Forms.SendKeys]::SendWait(' ')
-Start-Sleep -Milliseconds 300
-# GetWindowRect and CopyFromScreen as above
+# GetWindowRect and CopyFromScreen as above; press a key by hand to hold the OSD
 ```
 
 ## Platform quirks
 
+- **Synthetic keys do not reach the window.** `SendKeys.SendWait` and
+  `AppActivate` did not change a native Windows window in testing (a `q` left
+  the process alive); GPUI appears to read input the synthetic path does not
+  feed. Locate and capture with these scripts, but drive keys by hand or rely
+  on the `action_for` and `Visualizer` unit tests.
 - **WSLg clips a host resize.** Resizing the window from Windows clips the
   Wayland surface instead of reconfiguring it, so the picture does not refit;
   verify resize on Windows, where the bounds change reaches the player.
