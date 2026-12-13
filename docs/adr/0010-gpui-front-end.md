@@ -51,6 +51,11 @@ The workspace toolchain moves to 1.100.0: GPUI 0.3.0 uses
   features are named, and with neither it starts headless without saying so: an
   event loop, a tick, and no window. `gpui-player` names both; the features
   resolve to nothing on Windows and macOS, whose platforms are not optional.
+- The window chrome follows GPUI's answer. `window_decorations()` says who draws
+  the title bar, and it is client-side on Linux: the player draws its own there
+  -- the file's name, a drag region and a close button -- because a compositor is
+  under no obligation to decorate a client-side window and WSLg's does not.
+  Windows and macOS keep the native title bar, which the same title names.
 - The render path is deliberately not shared with the terminal: a cell grid and
   a window want different resampling, and a cell renderer's placement rules mean
   nothing in a window. What is shared is what carries rules — the decoder, the

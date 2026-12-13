@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Size};
 use gpui::{
-    App, AsyncApp, Bounds, Context, ImageSource, ObjectFit, Render, RenderImage, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, img, prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, Decorations, ImageSource, MouseButton, ObjectFit, Render, RenderImage,
+    SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, size,
 };
 use media::{Media, Poll};
 use player::Clock;
@@ -58,6 +58,7 @@ impl From<media::MediaError> for Error {
 /// Opens `path` in a window and returns when the window closes.
 pub fn play(path: &Path) -> Result<(), Error> {
     let player = Player::open(path)?;
+    let title = player.title.clone();
     let (width, height) = window_size(player.size);
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -74,6 +75,10 @@ pub fn play(path: &Path) -> Result<(), Error> {
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.clone()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |_window, cx| {
@@ -123,6 +128,16 @@ fn window_size(picture: Size) -> (u32, u32) {
     (rect.width, rect.height)
 }
 
+/// The window's name: the file's name, or the whole path when it has none.
+fn title_for(path: &Path) -> SharedString {
+    path.file_name()
+        .map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+        .into()
+}
+
 /// A decoded frame as GPUI draws it: BGRA, four bytes a pixel.
 fn render_image(image: &PixelFrame) -> Option<Arc<RenderImage>> {
     let size = image.size();
@@ -141,6 +156,8 @@ fn render_image(image: &PixelFrame) -> Option<Arc<RenderImage>> {
 }
 
 struct Player {
+    /// What the window is called: the file's name.
+    title: SharedString,
     media: Media,
     /// The media clock: 0 at the first frame, advanced by the window's own
     /// wall time. Audio would drive it through `set` once it plays.
@@ -167,6 +184,7 @@ impl Player {
         let size = Size::new(width, height);
         media.start(size, false)?;
         Ok(Self {
+            title: title_for(path),
             media,
             clock: Clock::new(),
             pending: None,
@@ -203,7 +221,7 @@ impl Player {
 }
 
 impl Render for Player {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let picture = match &self.showing {
             Some(image) => img(ImageSource::Render(image.clone()))
                 .size_full()
@@ -211,7 +229,53 @@ impl Render for Player {
                 .into_any_element(),
             None => div().size_full().into_any_element(),
         };
-        div().size_full().bg(gpui::black()).child(picture)
+        let screen = div().size_full().bg(gpui::black()).child(picture);
+
+        // GPUI says who draws the chrome: the platform (Windows, macOS, X11
+        // with a window manager) or the application (Wayland and X11 default
+        // to client-side). The compositor is under no obligation to decorate a
+        // client-side window, and WSLg's does not, so the window would arrive
+        // as a bare picture.
+        match window.window_decorations() {
+            Decorations::Server => screen.into_any_element(),
+            Decorations::Client { .. } => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.title_bar())
+                .child(div().flex_1().child(screen))
+                .into_any_element(),
+        }
+    }
+}
+
+impl Player {
+    /// A title bar for the platforms where the application owns the chrome:
+    /// the file's name, a close button, and a drag region like a native one.
+    fn title_bar(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .py_2()
+            .px_3()
+            .bg(gpui::rgb(0x1e1e1e))
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(gpui::rgb(0xd4d4d4))
+                    .child(self.title.clone())
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .text_sm()
+                    .text_color(gpui::rgb(0xd4d4d4))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.remove_window()),
+            )
     }
 }
 
@@ -237,5 +301,19 @@ mod tests {
     #[test]
     fn a_square_picture_is_limited_by_height() {
         assert_eq!(window_size(Size::new(16, 16)), (720, 720));
+    }
+
+    #[test]
+    fn the_window_is_named_for_the_file_it_plays() {
+        assert_eq!(
+            title_for(Path::new("/videos/bad.day.2026.mkv")).as_ref(),
+            "bad.day.2026.mkv"
+        );
+        assert_eq!(title_for(Path::new("av.mp4")).as_ref(), "av.mp4");
+    }
+
+    #[test]
+    fn a_path_without_a_name_is_the_whole_title() {
+        assert_eq!(title_for(Path::new("/")).as_ref(), "/");
     }
 }
