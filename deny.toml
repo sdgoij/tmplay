@@ -18,14 +18,20 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
-# Both are "unmaintained", not vulnerable, and both arrive through GPUI's tree
+# These are "unmaintained", not vulnerable, and all arrive through GPUI's tree
 # (ADR 010) rather than through anything this workspace calls: `paste` is a
-# proc-macro under rav1e, which `image` uses to encode AVIF, and `ttf-parser`
-# is how gpui reads the fonts it draws. The window front end cannot be built
-# without them, and neither is on a path that parses untrusted media.
+# proc-macro under rav1e, which `image` uses to encode AVIF; `ttf-parser` is
+# how gpui reads the fonts it draws; and the `zbus` family is the D-Bus client
+# under the Linux backends' accessibility bridge and desktop portal. The last
+# three were folded into `zbus` 6, which gpui does not use yet; there is no
+# upgrade to take until it does. The window front end cannot be built without
+# them, and none is on a path that parses untrusted media.
 ignore = [
     "RUSTSEC-2024-0436", # paste: unmaintained, via image -> ravif -> rav1e
     "RUSTSEC-2026-0192", # ttf-parser: unmaintained, via gpui's font loading
+    "RUSTSEC-2026-0370", # zvariant: unmaintained, via gpui's Linux backends
+    "RUSTSEC-2026-0371", # zbus_names: unmaintained, via gpui's Linux backends
+    "RUSTSEC-2026-0372", # zvariant_derive: unmaintained, via gpui's Linux backends
 ]
 
 [licenses]

@@ -174,6 +174,13 @@ environment, so no Native Tools prompt is needed. `just doctor` reports what a
 source build needs on this host and what is missing. There is no Homebrew or
 distribution FFmpeg to install.
 
+A window front end links GPUI (ADR 010), so a Linux build also needs the
+display servers' development packages: `libwayland-dev`, `libxkbcommon-dev`,
+`libxkbcommon-x11-dev`, `libxcb-randr0-dev`, `libxcb-xfixes0-dev`,
+`libx11-xcb-dev` and `libfontconfig-dev` on Debian, or `wayland-devel`,
+`libxkbcommon-devel`, `libxkbcommon-x11-devel`, `libxcb-devel`, `libX11-devel`
+and `fontconfig-devel` on Fedora. It is the same set GPUI's own CI installs.
+
 `default-members` makes the root's `cargo run` mean the player:
 
 ```sh

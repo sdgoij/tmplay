@@ -47,6 +47,10 @@ The workspace toolchain moves to 1.100.0: GPUI 0.3.0 uses
   release is built without it, which is the one build that must have a window.
 - Geometry stays integer. The window size is `frame::fit` against a 1280x720
   cap, not a float scale, and `float_arithmetic` stays denied.
+- `gpui_platform` compiles no display backend unless its `wayland` and `x11`
+  features are named, and with neither it starts headless without saying so: an
+  event loop, a tick, and no window. `gpui-player` names both; the features
+  resolve to nothing on Windows and macOS, whose platforms are not optional.
 - The render path is deliberately not shared with the terminal: a cell grid and
   a window want different resampling, and a cell renderer's placement rules mean
   nothing in a window. What is shared is what carries rules — the decoder, the

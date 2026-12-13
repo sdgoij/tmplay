@@ -10,7 +10,10 @@ description = "A GPUI window front end for the tmplay decoders"
 [dependencies]
 frame.workspace = true
 gpui = "0.3"
-gpui_platform = "0.3"
+# `gpui_platform` builds no display backend unless asked for, and then starts
+# headless without saying so -- an event loop with no window. Name both Linux
+# servers; the features resolve to nothing on the other platforms.
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image = "0.25"
 media.workspace = true
 player.workspace = true
