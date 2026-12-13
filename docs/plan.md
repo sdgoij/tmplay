@@ -1252,7 +1252,8 @@ fullscreen without quitting; a window on Linux can be resized by its edges; the
 edge cases pin corners and edges and leave the middle alone.
 
 Status: window chrome landed — resize edges, title-bar zoom and the inactive
-interval are in the window (verified by unit tests; screenshot pending).
+interval are in the window, verified by unit tests and a WSLg screenshot: a
+right-edge drag resized 1280→1080 and the picture refit.
 
 #### M10.5 — fit, stretch, resize and HiDPI
 

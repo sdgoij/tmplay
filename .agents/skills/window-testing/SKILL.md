@@ -136,9 +136,11 @@ Start-Sleep -Milliseconds 300
   the process alive); GPUI appears to read input the synthetic path does not
   feed. Locate and capture with these scripts, but drive keys by hand or rely
   on the `action_for` and `Visualizer` unit tests.
-- **WSLg clips a host resize.** Resizing the window from Windows clips the
-  Wayland surface instead of reconfiguring it, so the picture does not refit;
-  verify resize on Windows, where the bounds change reaches the player.
+- **WSLg clips a host resize, but the app's own handles work.** A `MoveWindow`
+  from Windows clips the Wayland surface instead of reconfiguring it, so the
+  picture does not refit. Dragging the app's edge handle does reconfigure it —
+  a right-edge drag from 1280 to 1080 refit the picture — so verify the handle
+  path on WSLg and the host path on Windows.
 - **GPUI 0.3 cannot hide the cursor.** `CursorStyle` has no hiding variant and
   the platform hook is not reachable through `Window`, so the pointer stays
   visible over the picture. Do not write a case that expects it to disappear.
@@ -163,7 +165,7 @@ A row is a window observation, not a test case; the pure rules above stay in
 | OSD shows position, duration and progress; `s` hides it; `?` lists the keys | | | |
 | `<` / `>` move through a directory queue | | | |
 | an audio-only file plays its visualisation; `v` cycles the mode | | | |
-| resize refits the picture | | not on WSLg | |
+| resize refits the picture (edge handle; host resize) | | edge handle yes, host clips | |
 
 ## Verify
 
