@@ -258,15 +258,22 @@ fn a_cover_art_file_offers_the_cover_visualisation() {
     )
     .expect("the fake terminal");
 
+    // Cover art is the default visualisation when the file has artwork.
     assert!(
-        terminal.pump_until(b"viz:spectrum", Duration::from_secs(10)),
-        "no visualisation status row: {}",
+        terminal.pump_until(b"viz:cover", Duration::from_secs(10)),
+        "no cover status row: {}",
         terminal.captured_text()
     );
 
-    // Spectrum -> scope -> starfield -> cover. The wait between keys keeps the
-    // parser from folding several `v` events into one action.
-    for needle in [&b"viz:scope"[..], &b"viz:starfield"[..], &b"viz:cover"[..]] {
+    // Cover -> spectrum -> scope -> starfield -> cover. `v` cycles every mode
+    // the file offers; the wait between keys keeps the parser from folding
+    // several `v` events into one action.
+    for needle in [
+        &b"viz:spectrum"[..],
+        &b"viz:scope"[..],
+        &b"viz:starfield"[..],
+        &b"viz:cover"[..],
+    ] {
         terminal.send(b"v").expect("the next-visual key");
         assert!(
             terminal.pump_until(needle, Duration::from_secs(10)),
