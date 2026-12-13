@@ -113,6 +113,14 @@ impl Core {
 
         self.media.start(target, feed.enabled())?;
         self.feed = Some(feed);
+        // Audio and picture share an item start: hold the decoded audio until
+        // the first video frame is ready, or the first frame would arrive a
+        // decode behind the playing sound (ADR 0012).
+        if self.info.video.is_some()
+            && let Some(feed) = self.feed.as_mut()
+        {
+            feed.preroll();
+        }
         self.master = master;
         self.volume = volume;
         self.muted = muted;
@@ -175,6 +183,17 @@ impl Core {
         {
             self.master.set(pending.at, wall);
             self.first = false;
+        }
+
+        // A video with audio was prerolling: the first frame is here, so base
+        // the clock on the held audio and start the ring. If the frame is
+        // taking too long, `preroll_due` ends the hold so the sound is not
+        // stuck silent behind a slow decoder (ADR 0012).
+        if let Some(feed) = self.feed.as_mut()
+            && feed.prerolling()
+            && (self.pending.is_some() || feed.preroll_due(wall))
+        {
+            feed.begin(&mut self.master);
         }
 
         if let Some(pending) = &self.pending
@@ -651,6 +670,37 @@ mod tests {
             core.position(Duration::ZERO),
             Duration::ZERO,
             "the clock rebased to the new item's zero, not the old position"
+        );
+    }
+
+    #[test]
+    fn a_video_holds_its_audio_until_the_first_frame_is_ready() {
+        let (state, _, sink) = FakeSink::new();
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+
+        // Until the first frame has decoded, nothing may reach the device: the
+        // sound would otherwise start a decode ahead of the picture (ADR 0012).
+        let deadline = Instant::now() + WAIT;
+        let frame = loop {
+            match core.tick(Duration::ZERO).expect("the playback ticks") {
+                Some(frame) => break frame,
+                None => {
+                    assert!(
+                        state.lock().expect("the fake state").queued.is_empty(),
+                        "audio reached the device before the first frame"
+                    );
+                }
+            }
+            assert!(Instant::now() < deadline, "no first frame before the deadline");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        assert_eq!(frame.pts_nanos, 0, "the first frame is at the start");
+        assert!(
+            !state.lock().expect("the fake state").queued.is_empty(),
+            "the held audio followed the first frame into the ring"
         );
     }
 

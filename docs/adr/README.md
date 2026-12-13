@@ -15,6 +15,9 @@ and what was rejected.
 | [007](0007-tmux-passthrough.md) | Wrap each APC in tmux's DCS passthrough; never guess a pane's terminal |
 | [008](0008-audio-visualisation.md) | Analyse audio in `audio`, draw the visualisation in `player`, keep the float there |
 | [009](0009-av1-dav1d.md) | AV1 decodes through vendored dav1d in the static build |
+| [010](0010-gpui-front-end.md) | A GPUI window front end beside the terminal player |
+| [011](0011-playback-core.md) | A playback core shared by both surfaces |
+| [012](0012-av-start-alignment.md) | Preroll the first frame so picture and sound start together |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

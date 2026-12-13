@@ -1016,10 +1016,17 @@ impl<'a> Player<'a> {
         let analyze = presentation.info.video.is_none();
         let cover = media.take_cover();
         let visual = analyze.then(|| Visualizer::with_cover(cli.viz_mode(), cover));
+        let mut audio = Feed::new(audio, cli.mute, analyze);
+        // Audio and picture share an item start: hold the decoded audio until
+        // the first video frame is ready, or the first frame would arrive a
+        // decode behind the playing sound (ADR 0012).
+        if !analyze {
+            audio.preroll();
+        }
         Self {
             cli,
             media,
-            audio: Feed::new(audio, cli.mute, analyze),
+            audio,
             master,
             started,
             presentation,
@@ -1114,6 +1121,14 @@ impl<'a> Player<'a> {
 
             if self.pending.is_none() {
                 self.poll_frame()?;
+            }
+
+            // A video with audio was prerolling: the first frame is here, so
+            // base the clock on the held audio and start the ring. If the frame
+            // is taking too long, `preroll_due` ends the hold so the sound is
+            // not stuck silent behind a slow decoder (ADR 0012).
+            if self.audio.prerolling() && (self.pending.is_some() || self.audio.preroll_due(self.started.elapsed())) {
+                self.audio.begin(&mut self.master);
             }
 
             if self.pending.is_none() {
