@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Surface-independent playback actions and rules for tmplay"
 
 [dependencies]
+player.workspace = true
 
 [lints]
 workspace = true

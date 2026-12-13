@@ -10,5 +10,7 @@
 //! gives them a second caller lands them.
 
 pub mod action;
+pub mod queue;
 
 pub use action::{Action, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
+pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};

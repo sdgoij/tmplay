@@ -7,8 +7,6 @@
 //! pattern and `--probe` prints the terminal's answers; all three share the
 //! same session, capability query and renderer.
 
-mod playlist;
-
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +18,10 @@ use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
 use media::{AudioChunk, FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
-use playback::{Action, SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
+use playback::queue::{Options, Queue, queue, shuffle};
+use playback::{
+    Action, Departure, SEEK_STEP, VOLUME_STEP, advance, clamp_position, item_label, starts_new_cycle, stepped_volume,
+};
 use player::Clock;
 use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
@@ -573,12 +574,12 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let fallback = terminal_size()?;
     let tmux = in_tmux();
 
-    let playlist::Queue {
+    let Queue {
         files: mut queue,
         mut warnings,
-    } = playlist::queue(
+    } = queue(
         path,
-        playlist::Options {
+        Options {
             depth: cli.depth,
             shuffle: cli.shuffle,
         },
@@ -710,7 +711,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             };
             index = next;
             if reshuffle && cli.shuffle {
-                playlist::shuffle(&mut queue);
+                shuffle(&mut queue);
             }
 
             item = Item::open(&queue[index])?;
@@ -746,26 +747,6 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         eprintln!("{stats}");
     }
     Ok(())
-}
-
-/// The next item, or `None` when the run is over.
-fn advance(departure: Departure, index: usize, total: usize, looping: bool) -> Option<usize> {
-    match departure {
-        Departure::Quit => None,
-        // An explicit key wraps; reaching the end of a queue wraps only when
-        // the queue itself was asked to loop.
-        Departure::Previous => Some((index + total - 1) % total),
-        Departure::Next => Some((index + 1) % total),
-        Departure::End if index + 1 >= total => looping.then_some(0),
-        Departure::End => Some(index + 1),
-    }
-}
-
-/// Whether this departure begins another pass over the queue. Only an
-/// automatic end-of-queue wrap counts; an explicit `>` is navigation, not a
-/// new cycle, so a shuffled queue keeps the order that key was pressed in.
-fn starts_new_cycle(departure: Departure, index: usize, total: usize, looping: bool) -> bool {
-    departure == Departure::End && looping && total > 1 && index + 1 >= total
 }
 
 /// One file from the queue, opened and probed but not yet started.
@@ -811,20 +792,6 @@ fn prepare(
         layout,
         encoding,
     })
-}
-
-/// The queue position and the file name for the status row.
-fn item_label(path: &Path, index: usize, total: usize) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| path.to_string_lossy());
-    let name = sanitise(&name);
-    if total > 1 {
-        format!("{}/{} {name}", index + 1, total)
-    } else {
-        name
-    }
 }
 
 fn note_missing_cover(cli: &Cli, item: &Item, warnings: &mut Vec<String>) {
@@ -1770,16 +1737,6 @@ impl<'a> Player<'a> {
     }
 }
 
-/// Why one item's playback loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Departure {
-    /// The item finished (or the file ended with `--loop` off).
-    End,
-    Quit,
-    Next,
-    Previous,
-}
-
 fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
     let mut result = Action::None;
     for event in parser.feed(bytes) {
@@ -1976,6 +1933,16 @@ impl From<MediaError> for Failure {
     }
 }
 
+impl From<playback::queue::Error> for Failure {
+    fn from(error: playback::queue::Error) -> Self {
+        match error {
+            playback::queue::Error::Empty(message) => Self::new(2, message),
+            playback::queue::Error::Unreadable(message) => Self::new(5, message),
+            playback::queue::Error::Io(error) => Self::from(error),
+        }
+    }
+}
+
 // A test may `expect` with a message; production code may not.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -2167,32 +2134,6 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_advances_and_wraps_for_an_explicit_key() {
-        assert_eq!(advance(Departure::End, 0, 3, false), Some(1));
-        assert_eq!(advance(Departure::End, 2, 3, false), None);
-        assert_eq!(advance(Departure::End, 2, 3, true), Some(0));
-        assert_eq!(advance(Departure::Next, 2, 3, false), Some(0));
-        assert_eq!(advance(Departure::Previous, 0, 3, false), Some(2));
-        assert_eq!(advance(Departure::Quit, 1, 3, true), None);
-        // One item: the end finishes unless the queue loops.
-        assert_eq!(advance(Departure::End, 0, 1, false), None);
-        assert_eq!(advance(Departure::End, 0, 1, true), Some(0));
-        assert_eq!(advance(Departure::Next, 0, 1, false), Some(0));
-    }
-
-    #[test]
-    fn only_an_automatic_wrap_starts_a_new_cycle() {
-        assert!(starts_new_cycle(Departure::End, 2, 3, true));
-        assert!(!starts_new_cycle(Departure::End, 2, 3, false));
-        assert!(!starts_new_cycle(Departure::End, 1, 3, true));
-        assert!(!starts_new_cycle(Departure::Next, 2, 3, true));
-        assert!(!starts_new_cycle(Departure::Previous, 0, 3, true));
-        assert!(!starts_new_cycle(Departure::Quit, 2, 3, true));
-        // A queue of one loops by seeking, so it never reaches this wrap.
-        assert!(!starts_new_cycle(Departure::End, 0, 1, true));
-    }
-
-    #[test]
     fn the_queue_walk_options_parse() {
         let cli = Cli::try_parse_from(["tmplay", "album", "--depth", "0", "--shuffle"]).expect("a queue cli");
         assert_eq!(cli.depth, Some(0));
@@ -2208,10 +2149,11 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_label_names_its_position() {
-        let path = Path::new("album/song.mp3");
-        assert_eq!(item_label(path, 1, 3), "2/3 song.mp3");
-        assert_eq!(item_label(path, 0, 1), "song.mp3");
+    fn an_io_queue_error_keeps_the_binary_io_mapping() {
+        let failure = Failure::from(playback::queue::Error::from(io::Error::other("boom")));
+
+        assert_eq!(failure.code, 1);
+        assert!(failure.message.starts_with("I/O failed:"), "{}", failure.message);
     }
 
     #[test]

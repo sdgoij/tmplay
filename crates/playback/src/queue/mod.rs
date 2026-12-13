@@ -16,7 +16,32 @@ use std::path::{Path, PathBuf};
 
 use player::status::sanitise;
 
-use crate::Failure;
+/// Why a command line produced no queue.
+#[derive(Debug)]
+pub enum Error {
+    /// The path yielded no playable file; the message is user-facing.
+    Empty(String),
+    /// A playlist named on the command line could not be read.
+    Unreadable(String),
+    /// A filesystem read failed while building the queue. The binary maps it
+    /// the way it maps every other I/O error; the queue does not own exit codes.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty(message) | Self::Unreadable(message) => formatter.write_str(message),
+            Self::Io(error) => write!(formatter, "I/O failed: {error}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
 
 /// The containers offered from a directory, lower-case and without the dot.
 ///
@@ -51,7 +76,7 @@ pub struct Queue {
 ///
 /// A path that yields no media is a usage error: playing nothing is more
 /// likely a mistyped path than an intent.
-pub fn queue(path: &Path, options: Options) -> Result<Queue, Failure> {
+pub fn queue(path: &Path, options: Options) -> Result<Queue, Error> {
     let mut expander = Expander::default();
     if path.is_dir() {
         expander.walk(path, options.depth)?;
@@ -67,7 +92,7 @@ pub fn queue(path: &Path, options: Options) -> Result<Queue, Failure> {
             message.push_str(": ");
             message.push_str(warning);
         }
-        return Err(Failure::new(2, sanitise(&message)));
+        return Err(Error::Empty(sanitise(&message)));
     }
     if options.shuffle {
         shuffle(&mut expander.files);
@@ -97,7 +122,7 @@ impl Expander {
     }
 
     /// Walks `directory`, descending at most `depth` more levels.
-    fn walk(&mut self, directory: &Path, depth: Option<usize>) -> Result<(), Failure> {
+    fn walk(&mut self, directory: &Path, depth: Option<usize>) -> Result<(), Error> {
         // A directory listing has no inherent order. Sorting each level keeps
         // the queue stable while a playlist's own order survives intact.
         let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
@@ -137,7 +162,7 @@ impl Expander {
                 Ok(()) => {}
                 // A nested playlist never reports a hard failure; keep the arm
                 // exhaustive without discarding a possible message.
-                Err(failure) => self.warn(failure.to_string()),
+                Err(error) => self.warn(error.to_string()),
             }
         } else {
             self.files.push(path.to_path_buf());
@@ -146,7 +171,7 @@ impl Expander {
 
     /// Expands a playlist. A named playlist's read error ends the run; one met
     /// during a walk or inside another playlist is a warning and is skipped.
-    fn playlist(&mut self, path: &Path, required: bool) -> Result<(), Failure> {
+    fn playlist(&mut self, path: &Path, required: bool) -> Result<(), Error> {
         // `canonicalize` makes a self-reference match the path that is already
         // being expanded; a missing or inaccessible path keeps its own form,
         // and the read below reports it.
@@ -160,11 +185,11 @@ impl Expander {
         result
     }
 
-    fn expand(&mut self, path: &Path, required: bool) -> Result<(), Failure> {
+    fn expand(&mut self, path: &Path, required: bool) -> Result<(), Error> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if required => {
-                return Err(Failure::new(5, sanitise(&format!("{}: {error}", path.display()))));
+                return Err(Error::Unreadable(sanitise(&format!("{}: {error}", path.display()))));
             }
             Err(error) => {
                 self.warn(format!("{}: {error}", path.display()));
@@ -250,6 +275,50 @@ fn seed() -> u64 {
     hasher.finish()
 }
 
+/// Why one item's playback loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Departure {
+    /// The item finished (or the file ended with `--loop` off).
+    End,
+    Quit,
+    Next,
+    Previous,
+}
+
+/// The next item, or `None` when the run is over.
+pub fn advance(departure: Departure, index: usize, total: usize, looping: bool) -> Option<usize> {
+    match departure {
+        Departure::Quit => None,
+        // An explicit key wraps; reaching the end of a queue wraps only when
+        // the queue itself was asked to loop.
+        Departure::Previous => Some((index + total - 1) % total),
+        Departure::Next => Some((index + 1) % total),
+        Departure::End if index + 1 >= total => looping.then_some(0),
+        Departure::End => Some(index + 1),
+    }
+}
+
+/// Whether this departure begins another pass over the queue. Only an
+/// automatic end-of-queue wrap counts; an explicit `>` is navigation, not a
+/// new cycle, so a shuffled queue keeps the order that key was pressed in.
+pub fn starts_new_cycle(departure: Departure, index: usize, total: usize, looping: bool) -> bool {
+    departure == Departure::End && looping && total > 1 && index + 1 >= total
+}
+
+/// The queue position and the file name for the status row.
+pub fn item_label(path: &Path, index: usize, total: usize) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy());
+    let name = sanitise(&name);
+    if total > 1 {
+        format!("{}/{} {name}", index + 1, total)
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 // A test may `expect` with a message; production code may not.
 #[allow(clippy::expect_used)]
@@ -296,6 +365,20 @@ mod tests {
 
     fn files(path: &Path, options: Options) -> Vec<PathBuf> {
         queue(path, options).expect("a queue").files
+    }
+
+    fn empty_message(error: Error) -> String {
+        match error {
+            Error::Empty(message) => message,
+            other => panic!("expected an empty queue, got {other:?}"),
+        }
+    }
+
+    fn unreadable_message(error: Error) -> String {
+        match error {
+            Error::Unreadable(message) => message,
+            other => panic!("expected an unreadable path, got {other:?}"),
+        }
     }
 
     #[test]
@@ -369,10 +452,9 @@ mod tests {
         let scratch = Scratch::new();
         scratch.file("readme.txt");
 
-        let failure = queue(scratch.path(), Options::default()).expect_err("an empty queue");
+        let message = empty_message(queue(scratch.path(), Options::default()).expect_err("an empty queue"));
 
-        assert_eq!(failure.code, 2);
-        assert!(failure.message.contains("no playable media"), "{}", failure.message);
+        assert!(message.contains("no playable media"), "{message}");
     }
 
     #[test]
@@ -506,11 +588,10 @@ mod tests {
         let scratch = Scratch::new();
         let list = scratch.write("remote.m3u", "https://example.invalid/song.mp3\n");
 
-        let failure = queue(&list, Options::default()).expect_err("an empty queue");
+        let message = empty_message(queue(&list, Options::default()).expect_err("an empty queue"));
 
-        assert_eq!(failure.code, 2);
-        assert!(failure.message.contains("no playable media"), "{}", failure.message);
-        assert!(failure.message.contains("https"), "{}", failure.message);
+        assert!(message.contains("no playable media"), "{message}");
+        assert!(message.contains("https"), "{message}");
     }
 
     #[test]
@@ -518,10 +599,9 @@ mod tests {
         let scratch = Scratch::new();
         let list = scratch.path().join("gone.m3u");
 
-        let failure = queue(&list, Options::default()).expect_err("a missing playlist");
+        let message = unreadable_message(queue(&list, Options::default()).expect_err("a missing playlist"));
 
-        assert_eq!(failure.code, 5);
-        assert!(failure.message.contains("gone.m3u"), "{}", failure.message);
+        assert!(message.contains("gone.m3u"), "{message}");
     }
 
     #[test]
@@ -529,10 +609,10 @@ mod tests {
         let scratch = Scratch::new();
         let list = scratch.write("evil.m3u", "bad\u{1b}[31m.mp3\n");
 
-        let failure = queue(&list, Options::default()).expect_err("no playable file");
+        let message = empty_message(queue(&list, Options::default()).expect_err("no playable file"));
 
-        assert!(failure.message.contains("bad?[31m.mp3"), "{}", failure.message);
-        assert!(!failure.message.contains('\u{1b}'), "{}", failure.message);
+        assert!(message.contains("bad?[31m.mp3"), "{message}");
+        assert!(!message.contains('\u{1b}'), "{message}");
     }
 
     #[test]
@@ -586,5 +666,45 @@ mod tests {
         shuffle(&mut one);
         assert!(empty.is_empty());
         assert_eq!(one, vec![PathBuf::from("only.mp4")]);
+    }
+
+    #[test]
+    fn a_queue_advances_and_wraps_for_an_explicit_key() {
+        assert_eq!(advance(Departure::End, 0, 3, false), Some(1));
+        assert_eq!(advance(Departure::End, 2, 3, false), None);
+        assert_eq!(advance(Departure::End, 2, 3, true), Some(0));
+        assert_eq!(advance(Departure::Next, 2, 3, false), Some(0));
+        assert_eq!(advance(Departure::Previous, 0, 3, false), Some(2));
+        assert_eq!(advance(Departure::Quit, 1, 3, true), None);
+        // One item: the end finishes unless the queue loops.
+        assert_eq!(advance(Departure::End, 0, 1, false), None);
+        assert_eq!(advance(Departure::End, 0, 1, true), Some(0));
+        assert_eq!(advance(Departure::Next, 0, 1, false), Some(0));
+    }
+
+    #[test]
+    fn only_an_automatic_wrap_starts_a_new_cycle() {
+        assert!(starts_new_cycle(Departure::End, 2, 3, true));
+        assert!(!starts_new_cycle(Departure::End, 2, 3, false));
+        assert!(!starts_new_cycle(Departure::End, 1, 3, true));
+        assert!(!starts_new_cycle(Departure::Next, 2, 3, true));
+        assert!(!starts_new_cycle(Departure::Previous, 0, 3, true));
+        assert!(!starts_new_cycle(Departure::Quit, 2, 3, true));
+        // A queue of one loops by seeking, so it never reaches this wrap.
+        assert!(!starts_new_cycle(Departure::End, 0, 1, true));
+    }
+
+    #[test]
+    fn a_queued_label_names_its_position() {
+        let path = Path::new("album/song.mp3");
+        assert_eq!(item_label(path, 1, 3), "2/3 song.mp3");
+        assert_eq!(item_label(path, 0, 1), "song.mp3");
+    }
+
+    #[test]
+    fn an_io_error_stays_an_io_error() {
+        let error = Error::from(std::io::Error::other("boom"));
+
+        assert!(matches!(&error, Error::Io(_)), "{error:?}");
     }
 }
