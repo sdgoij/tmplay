@@ -42,6 +42,16 @@ pub trait Sink {
     fn take_failure(&self) -> Option<String>;
 }
 
+/// Opens the default output device as the playback's sink.
+///
+/// A front end asks this crate for a device rather than calling `audio`
+/// itself: the [`Sink`] port stays the one place a surface learns what a sink
+/// is, so the window and the terminal open the same device through the same
+/// seam and neither names cpal.
+pub fn open_sink() -> Result<Box<dyn Sink>, audio::AudioError> {
+    audio::Output::open().map(|output| Box::new(output) as Box<dyn Sink>)
+}
+
 impl Sink for audio::Output {
     fn push(&mut self, samples: &[f32]) -> usize {
         audio::Output::push(self, samples)

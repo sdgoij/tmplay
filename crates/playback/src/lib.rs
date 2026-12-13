@@ -24,4 +24,4 @@ pub use core::Core;
 pub use feed::Feed;
 pub use master::Master;
 pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};
-pub use sink::Sink;
+pub use sink::{Sink, open_sink};

@@ -290,6 +290,7 @@ impl Opened {
             frame: None,
             wall: Instant::now(),
             error: None,
+            notice: None,
             osd: true,
             help: false,
             resume_after_help: false,
@@ -313,6 +314,9 @@ struct Player {
     wall: Instant,
     /// A decode failure, shown in place of the picture.
     error: Option<String>,
+    /// A one-time device warning, shown as a banner over the picture. Distinct
+    /// from `error`, which replaces the picture and stops the loop.
+    notice: Option<String>,
     /// Whether `s` has left the OSD enabled.
     osd: bool,
     /// Whether the help overlay covers the window.
@@ -337,7 +341,22 @@ impl Player {
             (video.width, video.height)
         };
         let size = Size::new(width, height);
-        core.start(size, None, false)?;
+        // Open the device only for a file with an audio stream, and let a
+        // missing one degrade to silent playback rather than failing the run
+        // (ADR 004). The terminal prints the same line before its screen
+        // changes.
+        let sink = if core.info().audio.is_some() {
+            match playback::open_sink() {
+                Ok(sink) => Some(sink),
+                Err(error) => {
+                    eprintln!("tmplay: {error}; continuing without sound");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        core.start(size, sink, false)?;
         Ok(Opened {
             core,
             title: title_for(path),
@@ -363,6 +382,13 @@ impl Player {
                 cx.notify();
                 return false;
             }
+        }
+
+        // A device that failed after start degrades once to wall time; the
+        // core hands the warning back here exactly once.
+        if let Some(warning) = self.core.take_warning() {
+            self.notice = Some(warning);
+            cx.notify();
         }
 
         // The OSD shows a tenth of a second and its own visibility. Repaint only
@@ -512,6 +538,11 @@ impl Render for Player {
             screen = screen.child(self.osd(window));
         }
 
+        // The banner sits over the picture, unlike `error`, which replaces it.
+        if let Some(notice) = &self.notice {
+            screen = screen.child(self.notice_banner(notice));
+        }
+
         // GPUI says who draws the chrome: the platform (Windows, macOS, X11
         // with a window manager) or the application (Wayland and X11 default
         // to client-side). The compositor is under no obligation to decorate a
@@ -595,6 +626,30 @@ impl Player {
                     .rounded_full()
                     .bg(rgba(0xffffff33))
                     .child(div().h_full().w(px(fill as f32)).rounded_full().bg(rgba(0xffffffff))),
+            )
+    }
+
+    /// The device-degrade warning: a small banner centred at the top of the
+    /// picture. It is the window's equivalent of the terminal's stderr line and
+    /// stays distinct from `error`, which replaces the picture entirely.
+    fn notice_banner(&self, notice: &str) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .pt_2()
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgba(0x000000cc))
+                    .text_sm()
+                    .text_color(gpui::rgb(0xf0f0f0))
+                    .child(SharedString::from(notice)),
             )
     }
 
