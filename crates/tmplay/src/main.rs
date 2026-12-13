@@ -20,6 +20,7 @@ use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
 use media::{AudioChunk, FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
+use playback::{Action, SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
 use player::Clock;
 use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
@@ -556,10 +557,6 @@ const INPUT_POLL: Duration = Duration::from_millis(50);
 const AUDIO_POLL: Duration = Duration::from_millis(10);
 /// Push audio until this much is queued ahead of the device.
 const AUDIO_HIGH: Duration = Duration::from_millis(150);
-/// One left or right arrow moves the clock by this much.
-const SEEK_STEP: i64 = 5;
-/// One up or down arrow moves the device gain by this many percent.
-const VOLUME_STEP: i16 = 5;
 
 fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let window_possible = a_window_is_possible();
@@ -1761,7 +1758,13 @@ impl<'a> Player<'a> {
                 };
                 self.seek_to = Some(clamp_position(target, self.presentation.info.duration));
             }
-            Action::None => {}
+            // The terminal's key map produces none of these yet; the loop
+            // ignores them rather than growing behaviour the terminal lacks.
+            Action::None
+            | Action::SeekFraction(_)
+            | Action::ToggleScale
+            | Action::ToggleStatus
+            | Action::ToggleFullscreen => {}
         }
         Ok(false)
     }
@@ -1775,21 +1778,6 @@ enum Departure {
     Quit,
     Next,
     Previous,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
-    None,
-    Quit,
-    TogglePause,
-    ToggleMute,
-    Help,
-    NextVisual,
-    Seek(i64),
-    Next,
-    Previous,
-    VolumeUp,
-    VolumeDown,
 }
 
 fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
@@ -1814,10 +1802,6 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
     result
 }
 
-fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
-    duration.map_or(position, |end| position.min(end))
-}
-
 /// Repairs a path mangled by a Windows shell's argument binder.
 ///
 /// Windows PowerShell 5.1 turns a quoted argument that ends in a separator
@@ -1835,12 +1819,6 @@ fn command_line_path(path: PathBuf) -> PathBuf {
         return PathBuf::from(repaired);
     }
     path
-}
-
-/// The gain after one step, clamped to the device's `0..=100` percentage.
-fn stepped_volume(current: u8, delta: i16) -> u8 {
-    let stepped = (i16::from(current) + delta).clamp(0, 100);
-    u8::try_from(stepped).unwrap_or(current)
 }
 
 fn run_gui(path: &Path) -> Result<(), Failure> {
@@ -2151,16 +2129,6 @@ mod tests {
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[A"), Action::VolumeUp);
         assert_eq!(action(&mut parser, b"\x1b[B"), Action::VolumeDown);
-    }
-
-    #[test]
-    fn the_volume_step_stops_at_the_ends() {
-        assert_eq!(stepped_volume(50, VOLUME_STEP), 55);
-        assert_eq!(stepped_volume(50, -VOLUME_STEP), 45);
-        assert_eq!(stepped_volume(95, VOLUME_STEP), 100);
-        assert_eq!(stepped_volume(100, VOLUME_STEP), 100);
-        assert_eq!(stepped_volume(5, -VOLUME_STEP), 0);
-        assert_eq!(stepped_volume(0, -VOLUME_STEP), 0);
     }
 
     #[cfg(windows)]

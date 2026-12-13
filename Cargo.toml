@@ -5,6 +5,7 @@ members = [
     "crates/kitty",
     "crates/terminal",
     "crates/player",
+    "crates/playback",
     "crates/gpui_player",
     "crates/tmplay",
     "crates/media",
@@ -44,6 +45,7 @@ frame = { path = "crates/frame" }
 kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
+playback = { path = "crates/playback" }
 gpui-player = { path = "crates/gpui_player" }
 media = { path = "crates/media" }
 audio = { path = "crates/audio" }

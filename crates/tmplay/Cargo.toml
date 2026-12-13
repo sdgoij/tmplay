@@ -15,6 +15,7 @@ gpui-player.workspace = true
 kitty.workspace = true
 media.workspace = true
 player.workspace = true
+playback.workspace = true
 terminal.workspace = true
 
 [dev-dependencies]

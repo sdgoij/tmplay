@@ -1,0 +1,13 @@
+[package]
+name = "playback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Surface-independent playback actions and rules for tmplay"
+
+[dependencies]
+
+[lints]
+workspace = true
