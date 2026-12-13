@@ -256,6 +256,13 @@ fn decode_target(content: Size, picture: Size, fit: bool, max_pixels: u64) -> Si
     frame::cap_pixels(size, max_pixels)
 }
 
+/// Whether the picture keeps its aspect. An audio-only item has none to keep:
+/// the visualisation fills the content area, so a video's 16:9 window is not
+/// letterboxed around a square spectrum.
+fn keeps_aspect(fit: bool, audio_only: bool) -> bool {
+    fit && !audio_only
+}
+
 /// Whether the application draws its own title bar: GPUI says the client owns
 /// the chrome and the window is not fullscreen.
 fn app_draws_chrome(window: &Window) -> bool {
@@ -554,7 +561,11 @@ fn open_item(
         let (width, height) = window_size(picture);
         Size::new(width, height)
     });
-    let target = decode_target(content, picture, plan.fit, plan.max_pixels);
+    // An audio-only item has no aspect to preserve: the visualisation fills the
+    // content area, as the terminal stretches it. Otherwise a video's 16:9
+    // window would letterbox the square `picture` around the spectrum.
+    let fit = keeps_aspect(plan.fit, visual.is_some());
+    let target = decode_target(content, picture, fit, plan.max_pixels);
     let needs = core.info().audio.is_some();
     let mut warnings = Vec::new();
     let sink = device.take(needs, plan.muted, &mut warnings);
@@ -968,7 +979,10 @@ impl Render for Player {
             u32::from(px(content_height(window) as f32) * scale),
         );
         self.content = content;
-        let target = decode_target(content, self.picture, self.fit, self.max_pixels);
+        // Audio-only fills the content area (see `open_item`); video keeps the
+        // fit/stretch choice.
+        let fit = keeps_aspect(self.fit, self.visual.is_some());
+        let target = decode_target(content, self.picture, fit, self.max_pixels);
         if target != self.target {
             self.target = target;
             if let Some(core) = self.core.as_mut() {
@@ -993,7 +1007,7 @@ impl Render for Player {
             None => match &self.frame {
                 Some(image) => img(ImageSource::Render(image.clone()))
                     .size_full()
-                    .object_fit(if self.fit { ObjectFit::Contain } else { ObjectFit::Fill })
+                    .object_fit(if fit { ObjectFit::Contain } else { ObjectFit::Fill })
                     .into_any_element(),
                 None => div().size_full().into_any_element(),
             },
@@ -1449,6 +1463,23 @@ mod tests {
             decode_target(Size::ZERO, Size::new(1920, 1080), false, 1_000_000),
             Size::ZERO
         );
+    }
+
+    #[test]
+    fn an_audio_only_visualisation_fills_the_content_area() {
+        // The window can stay 16:9 after a video; the spectrum must fill it
+        // rather than letterbox a square, so audio-only ignores fit.
+        assert!(!keeps_aspect(true, true), "audio-only stretches even with fit on");
+        assert!(keeps_aspect(true, false), "video keeps its aspect when fitting");
+        assert!(!keeps_aspect(false, false), "stretch stays stretch");
+
+        let target = decode_target(
+            Size::new(1280, 689),
+            Size::new(720, 720),
+            keeps_aspect(true, true),
+            1_000_000,
+        );
+        assert_eq!(target, Size::new(1280, 689), "the square fills the 16:9 content");
     }
 
     #[test]

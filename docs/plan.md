@@ -1304,7 +1304,10 @@ window title changes with the item.
   picture, as in the terminal.
 - The window opens square (`720×720`) for an audio-only file, since there is no
   picture aspect to follow; a resize is handled by the same target rule with a
-  square source.
+  square source. When a queue advances from a video to an audio-only item the
+  window keeps its size, so the visualisation stretches to fill the content
+  area rather than letterboxing the square source (the terminal stretches it
+  for the same reason).
 
 Exit: `tmplay --gui song.flac` plays the spectrum with sound, `v` cycles to the
 scope and back, a file with artwork reaches the cover mode, and no video frame
