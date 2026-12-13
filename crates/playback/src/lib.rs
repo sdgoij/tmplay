@@ -10,12 +10,17 @@
 //! types, so a surface supplies `Instant::elapsed` and a test supplies numbers.
 
 pub mod action;
+pub mod core;
 pub mod feed;
 pub mod master;
 pub mod queue;
 pub mod sink;
 
+#[cfg(test)]
+pub(crate) mod testing;
+
 pub use action::{Action, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
+pub use core::Core;
 pub use feed::Feed;
 pub use master::Master;
 pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};

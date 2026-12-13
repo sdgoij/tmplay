@@ -1,0 +1,581 @@
+//! One open item and the rules that drive it.
+//!
+//! [`Core`] is the surface-independent half of a playback: the decoder, the
+//! clock, the audio feed, the pending frame and the controls. A terminal and a
+//! window each keep their own loop, renderer and key map, and delegate to this
+//! type so the same key means the same thing on either.
+//!
+//! The wall time is an argument to every call that reads the clock. A surface
+//! supplies `Instant::elapsed`; a test supplies numbers. No [`Instant`] is
+//! hidden here, which is what makes the scheduler testable without a sleep.
+//!
+//! [`Instant`]: std::time::Instant
+
+use std::path::Path;
+use std::time::Duration;
+
+use media::{Media, MediaInfo, Poll, VideoFrame};
+
+use crate::action::{Action, VOLUME_STEP, clamp_position, stepped_volume};
+use crate::feed::Feed;
+use crate::master::Master;
+use crate::sink::Sink;
+
+/// A decoded frame held until the clock reaches its timestamp.
+struct Pending {
+    frame: VideoFrame,
+    at: Duration,
+}
+
+/// The state of one open item, independent of how its frames are presented.
+pub struct Core {
+    media: Media,
+    info: MediaInfo,
+    /// Built by [`Core::start`], because the surface chooses the device only
+    /// after it has seen [`Core::info`].
+    feed: Option<Feed>,
+    master: Master,
+    pending: Option<Pending>,
+    paused: bool,
+    muted: bool,
+    volume: u8,
+    /// The next frame becomes the wall clock's base when no device is playing.
+    first: bool,
+    started: bool,
+    /// A device failure already degraded to wall time, said once.
+    warning: Option<String>,
+}
+
+impl Core {
+    /// Opens the file and probes it. No decode thread yet.
+    pub fn open(path: &Path) -> Result<Self, media::MediaError> {
+        let media = Media::open(path)?;
+        let info = media.info().clone();
+        Ok(Self {
+            media,
+            info,
+            feed: None,
+            master: Master::wall(Duration::ZERO),
+            pending: None,
+            paused: false,
+            muted: false,
+            volume: 100,
+            first: true,
+            started: false,
+            warning: None,
+        })
+    }
+
+    pub fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    /// Builds the feed and starts the decode thread. `sink` is the device the
+    /// surface opened (it decided after seeing `info().audio`); `muted` is the
+    /// starting state. A sink starts the audio track; without one the thread
+    /// decodes video only.
+    pub fn start(
+        &mut self,
+        target: frame::Size,
+        sink: Option<Box<dyn Sink>>,
+        muted: bool,
+    ) -> Result<(), media::MediaError> {
+        if self.started {
+            return Ok(());
+        }
+
+        let master = match &sink {
+            Some(sink) => Master::Audio(sink.playhead()),
+            None => Master::wall(Duration::ZERO),
+        };
+        // The device outlives the item: a queue reuses it, so the gain it
+        // already carries is the volume this item starts at.
+        let volume = match &sink {
+            Some(sink) => u8::try_from(sink.volume()).unwrap_or(100),
+            None => self.volume,
+        };
+        let feed = Feed::new(sink, muted, self.info.video.is_none());
+
+        self.media.start(target, feed.enabled())?;
+        self.feed = Some(feed);
+        self.master = master;
+        self.volume = volume;
+        self.muted = muted;
+        self.started = true;
+        Ok(())
+    }
+
+    /// One tick at wall time `wall`: degrade a failed device once, top the
+    /// audio ring up, poll the decoder, and release the pending frame when the
+    /// master clock reaches it. `Ok(None)` means "nothing due yet".
+    pub fn tick(&mut self, wall: Duration) -> Result<Option<VideoFrame>, media::MediaError> {
+        self.degrade(wall);
+
+        if !self.paused
+            && let Some(feed) = self.feed.as_mut()
+        {
+            feed.feed(&self.media, &mut self.master, wall)?;
+        }
+
+        // A paused core keeps whatever it already holds and never polls: the
+        // decoder must not run ahead of a stopped picture.
+        if !self.paused && self.pending.is_none() {
+            match self.media.video(Duration::ZERO) {
+                Poll::Ready(frame) => {
+                    self.pending = Some(Pending {
+                        at: Duration::from_nanos(frame.pts_nanos),
+                        frame,
+                    });
+                }
+                Poll::Empty => {}
+                Poll::Failed(error) => return Err(error),
+            }
+        }
+
+        // Without a device the first frame defines zero, so a file whose first
+        // PTS is not zero still starts at once.
+        if let Some(pending) = &self.pending
+            && self.first
+            && !self.feed_enabled()
+        {
+            self.master.set(pending.at, wall);
+            self.first = false;
+        }
+
+        if let Some(pending) = &self.pending
+            && pending.at <= self.master.now(wall)
+        {
+            return Ok(self.pending.take().map(|pending| pending.frame));
+        }
+
+        Ok(None)
+    }
+
+    pub fn position(&self, wall: Duration) -> Duration {
+        self.master.now(wall)
+    }
+
+    pub const fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub const fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub const fn volume(&self) -> u8 {
+        self.volume
+    }
+
+    /// Applies the actions playback owns (pause, mute, volume, the two seeks)
+    /// and returns `None`; returns `Some(action)` for the ones the surface owns
+    /// (quit, help, fullscreen, scale, status, visuals, queue).
+    pub fn apply(&mut self, action: Action, wall: Duration) -> Option<Action> {
+        match action {
+            Action::TogglePause => {
+                self.toggle_pause(wall);
+                None
+            }
+            Action::ToggleMute => {
+                self.toggle_mute();
+                None
+            }
+            Action::VolumeUp => {
+                self.adjust_volume(VOLUME_STEP);
+                None
+            }
+            Action::VolumeDown => {
+                self.adjust_volume(-VOLUME_STEP);
+                None
+            }
+            Action::Seek(seconds) => {
+                self.seek_by(seconds, wall);
+                None
+            }
+            Action::SeekFraction(n) => {
+                self.seek_fraction(n, wall);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// A device failure that has already degraded playback to wall time, said
+    /// once. The surface warns with it.
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
+    }
+
+    pub fn take_cover(&mut self) -> Option<frame::Frame> {
+        self.media.take_cover()
+    }
+
+    pub fn analysis(&self) -> (&[u8], [i8; audio::WAVE_SAMPLES]) {
+        match &self.feed {
+            Some(feed) => feed.analysis(),
+            None => (&[], [0; audio::WAVE_SAMPLES]),
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.media.finished()
+    }
+
+    pub fn into_sink(self) -> Option<Box<dyn Sink>> {
+        self.feed.and_then(Feed::into_sink)
+    }
+
+    fn feed_enabled(&self) -> bool {
+        self.feed.as_ref().is_some_and(Feed::enabled)
+    }
+
+    /// Loses a failed device and keeps playing on wall time from here.
+    fn degrade(&mut self, wall: Duration) {
+        let Some(failure) = self.feed.as_ref().and_then(Feed::take_failure) else {
+            return;
+        };
+        let position = self.master.now(wall);
+        self.master = Master::wall(position);
+        // Anchor the new clock at this moment so it continues from the
+        // position the device reached, not from the wall origin.
+        self.master.set(position, wall);
+        if let Some(feed) = self.feed.as_mut() {
+            feed.lose_device();
+        }
+        self.warning = Some(format!("the audio device failed ({failure}); continuing without sound"));
+        // The position already reached is the base; a later first frame must
+        // not move it back to its own PTS.
+        self.first = false;
+    }
+
+    fn toggle_pause(&mut self, wall: Duration) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.master.pause(wall);
+            if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
+                // A device that cannot pause is left playing; the clock still
+                // stops, and the next tick stops feeding it.
+                let _ = sink.pause();
+            }
+        } else {
+            self.master.resume(wall);
+            if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
+                // A device that cannot resume stays silent; the clock still
+                // advances and a later tick retries the feed.
+                let _ = sink.play();
+            }
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
+            sink.set_muted(self.muted);
+        }
+    }
+
+    /// Steps the device gain and unmutes, so the change is audible. A file with
+    /// no audio stream has no control to move.
+    fn adjust_volume(&mut self, delta: i16) {
+        if self.info.audio.is_none() {
+            return;
+        }
+        let volume = stepped_volume(self.volume, delta);
+        self.volume = volume;
+        self.muted = false;
+        if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
+            sink.set_volume(u32::from(volume));
+            sink.set_muted(false);
+        }
+    }
+
+    fn seek_by(&mut self, seconds: i64, wall: Duration) {
+        let position = self.position(wall);
+        let step = Duration::from_secs(seconds.unsigned_abs());
+        let target = if seconds >= 0 {
+            position.saturating_add(step)
+        } else {
+            position.saturating_sub(step)
+        };
+        let target = clamp_position(target, self.info.duration);
+        self.seek(target, wall);
+    }
+
+    /// Lands on `n` tenths of the duration with integer arithmetic.
+    fn seek_fraction(&mut self, n: u8, wall: Duration) {
+        let Some(duration) = self.info.duration else {
+            return;
+        };
+        let nanos = duration.as_nanos() * u128::from(n) / 10;
+        let target = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+        self.seek(target, wall);
+    }
+
+    /// Applies a seek to both decoders, the ring and the clock.
+    fn seek(&mut self, target: Duration, wall: Duration) {
+        if let Some(feed) = self.feed.as_mut() {
+            feed.begin_seek();
+        }
+        self.media.seek(target);
+        self.master.set(target, wall);
+        self.pending = None;
+        self.first = true;
+    }
+}
+
+#[cfg(test)]
+// A test may `expect` with a message; production code may not.
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    use std::time::Instant;
+
+    use crate::testing::FakeSink;
+
+    const AV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
+    const TONE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
+    const TARGET: frame::Size = frame::Size::new(80, 45);
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn open(path: &str) -> Core {
+        Core::open(Path::new(path)).expect("the fixture opens")
+    }
+
+    /// Ticks at `wall` until a frame becomes due, or fails the deadline.
+    fn wait_for_frame(core: &mut Core, wall: Duration) -> VideoFrame {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(frame) = core.tick(wall).expect("the playback ticks") {
+                return frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame became due at {wall:?} before the deadline"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Ticks at `wall` until a decoded frame is held but not yet released.
+    fn wait_pending(core: &mut Core, wall: Duration) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            core.tick(wall).expect("the playback ticks");
+            if core.pending.is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no frame was decoded at {wall:?} before the deadline"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_first_frame_at_wall_zero_becomes_position_zero_when_no_audio() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+
+        let frame = wait_for_frame(&mut core, Duration::ZERO);
+
+        assert_eq!(frame.pts_nanos, 0, "the first frame is at the start");
+        assert_eq!(
+            core.position(Duration::ZERO),
+            Duration::ZERO,
+            "the first frame defines zero"
+        );
+        assert_eq!(
+            core.position(Duration::from_secs(1)),
+            Duration::from_secs(1),
+            "the wall clock advances from the first frame"
+        );
+    }
+
+    #[test]
+    fn a_frame_is_released_only_when_the_clock_reaches_its_pts() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+
+        let first = wait_for_frame(&mut core, Duration::ZERO);
+        assert_eq!(first.pts_nanos, 0);
+
+        wait_pending(&mut core, Duration::ZERO);
+        assert_eq!(
+            core.pending.as_ref().expect("a pending frame").at,
+            Duration::from_millis(100)
+        );
+
+        assert!(
+            core.tick(Duration::from_millis(99))
+                .expect("the playback ticks")
+                .is_none(),
+            "a frame is not early"
+        );
+        let frame = core
+            .tick(Duration::from_millis(100))
+            .expect("the playback ticks")
+            .expect("the frame is due");
+        assert_eq!(frame.pts_nanos, 100_000_000);
+    }
+
+    #[test]
+    fn pause_freezes_the_position_and_stops_new_frames() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+        let _ = wait_for_frame(&mut core, Duration::ZERO);
+        wait_pending(&mut core, Duration::ZERO);
+
+        assert_eq!(core.apply(Action::TogglePause, Duration::ZERO), None);
+        assert!(core.paused());
+        assert_eq!(
+            core.position(Duration::from_secs(10)),
+            Duration::ZERO,
+            "the frozen position ignores wall time"
+        );
+        assert!(
+            core.tick(Duration::from_secs(10))
+                .expect("the playback ticks")
+                .is_none(),
+            "a paused core hands out no frame"
+        );
+        assert!(core.pending.is_some(), "the held frame is not released");
+
+        // Resuming continues from the paused position, so the held frame falls
+        // due one interval later in wall time.
+        assert_eq!(core.apply(Action::TogglePause, Duration::from_secs(10)), None);
+        assert!(!core.paused());
+        let wall = Duration::from_secs(10) + Duration::from_millis(100);
+        let frame = wait_for_frame(&mut core, wall);
+        assert_eq!(frame.pts_nanos, 100_000_000);
+    }
+
+    #[test]
+    fn a_seek_moves_the_position_and_the_next_frame_starts_at_the_target() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+        let _ = wait_for_frame(&mut core, Duration::ZERO);
+
+        let duration = core.info().duration.expect("the fixture has a duration");
+        assert_eq!(core.apply(Action::Seek(5), Duration::ZERO), None);
+        assert_eq!(
+            core.position(Duration::ZERO),
+            duration,
+            "a step past the end is clamped to the duration"
+        );
+
+        let target = Duration::from_nanos(u64::try_from(duration.as_nanos() * 6 / 10).expect("the target fits in u64"));
+        assert_eq!(core.apply(Action::SeekFraction(6), Duration::ZERO), None);
+        assert_eq!(core.position(Duration::ZERO), target);
+
+        let frame = wait_for_frame(&mut core, Duration::ZERO);
+        let at = Duration::from_nanos(frame.pts_nanos);
+        assert!(at >= target, "the first post-seek frame is {at:?}, before {target:?}");
+        assert!(
+            at < target + Duration::from_millis(100),
+            "the first post-seek frame is {at:?}, well past {target:?}"
+        );
+    }
+
+    #[test]
+    fn a_volume_step_with_a_sink_unmutes_and_stops_at_the_ends() {
+        let (state, _, sink) = FakeSink::new();
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(sink)), true)
+            .expect("the decode thread starts");
+
+        assert!(core.muted(), "the starting state is muted");
+        assert_eq!(core.volume(), 100);
+
+        assert_eq!(core.apply(Action::VolumeUp, Duration::ZERO), None);
+        assert!(!core.muted(), "a volume step unmutes");
+        assert_eq!(core.volume(), 100, "the step is clamped at the top");
+        {
+            let state = state.lock().expect("the fake state");
+            assert_eq!(state.volume, 100);
+            assert!(!state.muted);
+        }
+
+        for _ in 0..40 {
+            assert_eq!(core.apply(Action::VolumeDown, Duration::ZERO), None);
+        }
+        assert_eq!(core.volume(), 0, "the step is clamped at the bottom");
+        assert_eq!(core.apply(Action::VolumeDown, Duration::ZERO), None);
+        assert_eq!(core.volume(), 0);
+    }
+
+    #[test]
+    fn a_failed_sink_degrades_once_to_wall_time() {
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(FakeSink::failing("the device stopped"))), false)
+            .expect("the decode thread starts");
+
+        let first = wait_for_frame(&mut core, Duration::ZERO);
+        assert_eq!(first.pts_nanos, 0);
+
+        let warning = core.take_warning().expect("a warning");
+        assert!(warning.contains("the device stopped"), "{warning}");
+        assert!(
+            !core.feed.as_ref().expect("the feed").enabled(),
+            "the failed device was dropped"
+        );
+        assert_eq!(core.take_warning(), None, "the warning is said once");
+
+        // Wall time now drives the frames, and they keep coming.
+        let second = wait_for_frame(&mut core, Duration::from_millis(100));
+        assert_eq!(second.pts_nanos, 100_000_000);
+        assert_eq!(core.take_warning(), None, "a later tick does not warn again");
+    }
+
+    #[test]
+    fn apply_returns_only_the_actions_the_surface_owns() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+
+        for action in [
+            Action::Help,
+            Action::Next,
+            Action::Previous,
+            Action::ToggleFullscreen,
+            Action::ToggleScale,
+            Action::ToggleStatus,
+            Action::NextVisual,
+            Action::Quit,
+        ] {
+            assert_eq!(core.apply(action, Duration::ZERO), Some(action));
+        }
+
+        for action in [
+            Action::TogglePause,
+            Action::ToggleMute,
+            Action::VolumeUp,
+            Action::VolumeDown,
+            Action::Seek(5),
+            Action::SeekFraction(6),
+        ] {
+            assert_eq!(core.apply(action, Duration::ZERO), None);
+        }
+    }
+
+    #[test]
+    fn start_with_a_sink_enables_the_feed_and_without_one_does_not() {
+        let (_, _, sink) = FakeSink::new();
+        let mut core = open(TONE);
+        assert!(core.info().video.is_none(), "the fixture is audio only");
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+        assert!(core.feed.as_ref().expect("the feed").enabled());
+        assert_eq!(core.analysis().0.len(), audio::BANDS);
+
+        let mut silent = open(TONE);
+        silent.start(TARGET, None, false).expect("the decode thread starts");
+        assert!(!silent.feed.as_ref().expect("the feed").enabled());
+        assert_eq!(silent.analysis().0.len(), audio::BANDS);
+
+        // A file with a picture has no visualisation to analyse.
+        let mut video = open(AV);
+        video.start(TARGET, None, false).expect("the decode thread starts");
+        assert!(video.analysis().0.is_empty());
+    }
+}

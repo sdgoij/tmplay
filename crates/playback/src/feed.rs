@@ -207,106 +207,14 @@ fn analysable(pts_nanos: u64, horizon: u64) -> bool {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::Ordering;
 
-    use audio::Playhead;
     use frame::Size;
 
     use crate::master::Master;
-    use crate::sink::Sink;
+    use crate::testing::FakeSink;
 
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
-
-    #[derive(Default)]
-    struct FakeState {
-        queued: Vec<f32>,
-        pushed: usize,
-        discarded: usize,
-        failure: Option<String>,
-        volume: u32,
-        muted: bool,
-        playing: bool,
-    }
-
-    struct FakeSink {
-        state: Arc<Mutex<FakeState>>,
-        playhead: Playhead,
-    }
-
-    impl FakeSink {
-        fn new() -> (Arc<Mutex<FakeState>>, Arc<AtomicU64>, Self) {
-            let state = Arc::new(Mutex::new(FakeState {
-                volume: 100,
-                ..FakeState::default()
-            }));
-            let consumed = Arc::new(AtomicU64::new(0));
-            let sink = Self {
-                state: Arc::clone(&state),
-                playhead: Playhead::new(Arc::clone(&consumed), 48_000),
-            };
-            (state, consumed, sink)
-        }
-
-        fn failing(failure: &str) -> Self {
-            let (_, _, sink) = Self::new();
-            sink.state.lock().expect("the fake state").failure = Some(failure.to_owned());
-            sink
-        }
-    }
-
-    impl Sink for FakeSink {
-        fn push(&mut self, samples: &[f32]) -> usize {
-            let mut state = self.state.lock().expect("the fake state");
-            state.queued.extend_from_slice(samples);
-            state.pushed = state.pushed.saturating_add(samples.len());
-            samples.len()
-        }
-
-        fn buffered(&self) -> Duration {
-            let state = self.state.lock().expect("the fake state");
-            let frames = u64::try_from(state.queued.len() / usize::from(audio::CHANNELS)).unwrap_or(u64::MAX);
-            Duration::from_nanos(frames.saturating_mul(1_000_000_000) / u64::from(audio::SAMPLE_RATE))
-        }
-
-        fn discard(&self) -> usize {
-            let mut state = self.state.lock().expect("the fake state");
-            let dropped = state.queued.len();
-            state.queued.clear();
-            state.discarded = state.discarded.saturating_add(dropped);
-            dropped
-        }
-
-        fn play(&self) -> Result<(), audio::AudioError> {
-            self.state.lock().expect("the fake state").playing = true;
-            Ok(())
-        }
-
-        fn pause(&self) -> Result<(), audio::AudioError> {
-            self.state.lock().expect("the fake state").playing = false;
-            Ok(())
-        }
-
-        fn set_volume(&self, percent: u32) {
-            self.state.lock().expect("the fake state").volume = percent.min(100);
-        }
-
-        fn set_muted(&self, muted: bool) {
-            self.state.lock().expect("the fake state").muted = muted;
-        }
-
-        fn volume(&self) -> u32 {
-            self.state.lock().expect("the fake state").volume
-        }
-
-        fn playhead(&self) -> Playhead {
-            self.playhead.clone()
-        }
-
-        fn take_failure(&self) -> Option<String> {
-            self.state.lock().expect("the fake state").failure.take()
-        }
-    }
 
     fn open() -> Media {
         let mut media = Media::open(FIXTURE).expect("the fixture opens");
