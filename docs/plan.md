@@ -1,6 +1,8 @@
 # tmplay implementation plan
 
-Status: M0–M9 complete.
+Status: M0–M10 complete. M10's packages are landed in `crates/playback` (the
+shared core, ADR 011) and `crates/gpui_player` (the GPUI window, ADR 010); the
+one deferred item is the reusable texture ring, pending a 4K measurement.
 `crates/frame`, `crates/kitty`, `crates/terminal`,
 `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay` and the
 dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
@@ -1000,7 +1002,7 @@ short loops, sixel, 10-bit/HDR tone mapping, hardware decode through FFmpeg's
 hwaccel API, and a Windows console backend if Microsoft ever exposes a graphics
 protocol.
 
-### M10 — a window front end (in progress)
+### M10 — a window front end (landed)
 
 The pipeline is surface-independent, and a window is its second surface
 (ADR 010). GPUI 0.3 draws on all three platforms, so the front end is a crate
@@ -1016,34 +1018,39 @@ target, so a shared `target/` no longer re-downloads FFmpeg on every host
 switch. `crates/playback` now holds the shared actions, queue, clock, audio feed
 and item core (ADR 011).
 
-The window still plays video and nothing else. The terminal has the rules the
-window lacks — sound and its clock, pause and seek, an OSD, a key map and an
-action vocabulary, queues and playlists, audio-only visualisation, resize —
-and the flags that select them. This milestone is those features and the one
-structural change they need: the playback loop moves out of the binary so two
-surfaces can run it.
+The window now has the terminal's rules: sound and its clock, pause and seek,
+an OSD and a help overlay, focus and a key map, queues and playlists,
+audio-only visualisation, resize, fullscreen with the application's own
+chrome, and the flags that select them. The structural change underneath them
+is `crates/playback` (ADR 011): the loop left the binary so both surfaces run
+the same core. The per-package sections below keep their design notes and the
+exit each was held to.
+
+One item is deferred: the reusable texture ring, pending a 4K measurement
+(§M10.8). The window copies one frame per shown frame into a `RenderImage`
+today.
 
 #### What is missing
 
 | Feature | Terminal | Window | Package |
 |---|---|---|---|
 | Quit, close | `q`, `Esc` | close button, last window closed | done |
-| Pause / resume | `Space`, `p` | — | M10.2 |
-| Seek ±1/±5/±10 s, 0–90 % | keys | — | M10.2 |
-| Volume, mute | `↑↓`, `m` | — | M10.3 |
-| Clock | audio playhead, wall fallback | wall only | M10.3 |
-| Sound | `audio::Output` + ring | — | M10.3 |
-| OSD: time, progress, state | status row | — | M10.2 |
-| Help | `?` | — | M10.1 |
-| Fit / stretch | `f` | fit only | M10.5 |
-| Fullscreen | the terminal is the screen | — | M10.4 |
-| Resize | `SIGWINCH` → `set_target` | — | M10.5 |
-| HiDPI | measured cells | logical size only | M10.5 |
-| Queues, playlists, `--loop` | M8 | one file | M10.6 |
-| Audio-only visualisation | M7 | — | M10.7 |
-| `--start`, `--mute`, `--shuffle`, `--depth`, `--viz`, `--scale` | yes | ignored | M10.9 |
-| Stats | `--stats` | — | M10.8 |
-| An error after open | status line, exit code | stderr, then exit | M10.9 |
+| Pause / resume | `Space`, `p` | `Space`, `p`, click | done |
+| Seek ±1/±5/±10 s, 0–90 % | keys | keys and wheel | done |
+| Volume, mute | `↑↓`, `m` | `↑↓`, shift+wheel, `m` | done |
+| Clock | audio playhead, wall fallback | the same `Core` | done |
+| Sound | `audio::Output` + ring | the same device, reused per queue | done |
+| OSD: time, progress, state | status row | overlay, `2/5`, idle hide | done |
+| Help | `?` | `?` | done |
+| Fit / stretch | `f` | `f`, seeded by `--scale` | done |
+| Fullscreen | the terminal is the screen | `F`, double-click; own chrome | done |
+| Resize | `SIGWINCH` → `set_target` | bounds → `set_target`; edge handles | done |
+| HiDPI | measured cells | device pixels | done |
+| Queues, playlists, `--loop` | M8 | the same queue | done |
+| Audio-only visualisation | M7 | the same `player::Visualizer` | done |
+| `--start`, `--mute`, `--shuffle`, `--depth`, `--viz`, `--scale` | yes | applied; terminal-only flags rejected | done |
+| Stats | `--stats` | `--stats` overlay and summary | done |
+| An error after open | status line, exit code | in-window message, same code | done |
 
 #### Package 0 — one playback core (`crates/playback`, landed)
 
