@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use frame::{Frame as PixelFrame, Size};
 use gpui::{
     App, AsyncApp, Bounds, ClickEvent, Context, Decorations, FocusHandle, ImageSource, KeyDownEvent, Keystroke,
-    MouseButton, ObjectFit, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, size,
+    MouseButton, MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgba, size,
 };
 use playback::{Action, Core, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
+use player::status;
 
 /// How often the view looks for a frame. The decoder paces the stream; this is
 /// only how late a frame can be noticed.
@@ -28,6 +29,37 @@ const TICK: Duration = Duration::from_millis(4);
 /// The window never grows past this, so a 4K file does not open a 4K window.
 const WINDOW_MAX_WIDTH: u32 = 1280;
 const WINDOW_MAX_HEIGHT: u32 = 720;
+/// The OSD hides this long after the last input while playing.
+const OSD_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// The progress bar leaves 24 px of the viewport at each side.
+const OSD_BAR_INSET: u32 = 48;
+/// The progress bar never grows past this, however wide the window is.
+const OSD_BAR_MAX: u32 = 720;
+/// The measured height of the client title bar (`py_2` plus `text_sm`), so the
+/// drawn bar and the content height below it agree and the OSD is not clipped.
+const TITLE_BAR_HEIGHT: u64 = 31;
+
+/// The window's key map, shown by `?`. It differs from the terminal's, so it is
+/// a `const` here rather than the binary's help panel.
+const HELP: &[&str] = &[
+    "tmplay",
+    "",
+    "q / Ctrl+Q / Esc   close",
+    "Esc (fullscreen)   leave fullscreen",
+    "space / p / click  pause",
+    "left / right       seek 5 s",
+    "shift+left/right   seek 1 s",
+    "j / l              seek 10 s",
+    "0-9                seek 0-90 %",
+    "up / down          volume 5 %",
+    "m                  mute",
+    "v                  next visual",
+    "f                  fit / stretch",
+    "F / double-click   fullscreen",
+    "s                  toggle OSD",
+    "< / > / PgUp/PgDn  previous / next",
+    "?                  close help",
+];
 
 /// Why a window could not be opened or played.
 #[derive(Debug)]
@@ -234,6 +266,12 @@ fn scroll_action(event: &ScrollEvent) -> Option<Action> {
     }
 }
 
+/// Whether the OSD should be drawn: enabled, not covered by the help overlay,
+/// and either paused or inside the idle window after the last input.
+fn osd_visible(enabled: bool, paused: bool, help: bool, idle: Duration) -> bool {
+    enabled && !help && (paused || idle < OSD_TIMEOUT)
+}
+
 /// An item opened before a window exists: a `FocusHandle` needs an `App`, which
 /// `play` has only inside the event loop, so the entity is built there.
 struct Opened {
@@ -252,6 +290,12 @@ impl Opened {
             frame: None,
             wall: Instant::now(),
             error: None,
+            osd: true,
+            help: false,
+            resume_after_help: false,
+            last_input: Instant::now(),
+            osd_shown: false,
+            osd_tenths: 0,
         }
     }
 }
@@ -269,6 +313,18 @@ struct Player {
     wall: Instant,
     /// A decode failure, shown in place of the picture.
     error: Option<String>,
+    /// Whether `s` has left the OSD enabled.
+    osd: bool,
+    /// Whether the help overlay covers the window.
+    help: bool,
+    /// The file the help overlay paused, so closing it resumes only that one.
+    resume_after_help: bool,
+    /// When the last mouse or key input arrived; the OSD's idle clock.
+    last_input: Instant,
+    /// The OSD visibility at the last tick, so an unchanged one does not notify.
+    osd_shown: bool,
+    /// The tenth of a second the OSD last showed, for the same reason.
+    osd_tenths: u128,
 }
 
 impl Player {
@@ -292,43 +348,99 @@ impl Player {
     /// One tick at the window's wall clock. Returns `false` once the decoder
     /// has failed and the loop should stop.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.core.tick(self.wall.elapsed()) {
+        let wall = self.wall.elapsed();
+        let mut changed = false;
+        match self.core.tick(wall) {
             Ok(Some(frame)) => {
                 if let Some(image) = render_image(&frame.image) {
                     self.frame = Some(image);
                 }
-                cx.notify();
-                true
+                changed = true;
             }
-            // No OSD yet, so nothing changes while a frame is not due.
-            Ok(None) => true,
+            Ok(None) => {}
             Err(error) => {
                 self.error = Some(error.to_string());
                 cx.notify();
-                false
+                return false;
             }
+        }
+
+        // The OSD shows a tenth of a second and its own visibility. Repaint only
+        // when one of those changes, so the 4 ms tick is not a redraw per frame.
+        let position = self.core.position(wall);
+        let visible = osd_visible(self.osd, self.core.paused(), self.help, self.last_input.elapsed());
+        let tenths = position.as_millis() / 100;
+        let visibility_changed = self.osd_shown != visible;
+        let tenth_changed = visible && self.osd_tenths != tenths;
+        self.osd_shown = visible;
+        self.osd_tenths = tenths;
+        if changed || visibility_changed || tenth_changed {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Routes a key: `Esc` closes the help first, then leaves fullscreen, then
+    /// closes the window; every other key goes through the action map.
+    fn handle_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if keystroke.key == "escape" {
+            if self.help {
+                self.set_help(false, cx);
+            } else if window.is_fullscreen() {
+                window.toggle_fullscreen();
+                cx.notify();
+            } else {
+                window.remove_window();
+            }
+            return;
+        }
+        if let Some(action) = action_for(keystroke) {
+            self.handle(action, window, cx);
         }
     }
 
     /// Applies an action, handling the ones the surface owns and handing the
     /// rest to the core.
     fn handle(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_input = Instant::now();
         match action {
             Action::Quit => {
                 window.remove_window();
                 return;
             }
-            // D2 adds the help overlay and the visualiser; D6 adds the queue.
-            // The keys are accepted now so the map is the whole set.
-            Action::Help | Action::NextVisual | Action::Next | Action::Previous => {}
+            Action::Help => self.set_help(!self.help, cx),
+            // The audio-only analyser is M10.7; the key exists so the map is
+            // the whole set.
+            Action::NextVisual => {}
+            // One file per window until the queue lands in M10.6.
+            Action::Next | Action::Previous => {}
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::ToggleScale => self.fit = !self.fit,
+            Action::ToggleStatus => self.osd = !self.osd,
             other => {
-                // D2's OSD and the queue consume what `apply` returns; until
-                // then the surface owns nothing else.
+                // Pause, mute, volume and the seeks are the core's.
                 let _unhandled = self.core.apply(other, self.wall.elapsed());
             }
         }
+        cx.notify();
+    }
+
+    /// Opens or closes the help overlay. Opening pauses a playing file and
+    /// remembers it; closing resumes only a file the overlay paused.
+    fn set_help(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open == self.help {
+            return;
+        }
+        if open {
+            self.resume_after_help = !self.core.paused();
+            if !self.core.paused() {
+                let _unhandled = self.core.apply(Action::TogglePause, self.wall.elapsed());
+            }
+        } else if self.resume_after_help && self.core.paused() {
+            let _unhandled = self.core.apply(Action::TogglePause, self.wall.elapsed());
+        }
+        self.help = open;
+        self.last_input = Instant::now();
         cx.notify();
     }
 }
@@ -358,8 +470,24 @@ impl Render for Player {
             },
         };
 
-        let screen = div()
-            .size_full()
+        // A `%` height inside the `flex_1` wrapper resolves against the column,
+        // so the picture would span the full viewport and push the bottom-anchored
+        // OSD under the edge when the client bar is drawn. Give the screen the
+        // exact content height instead: bar + screen sum to the viewport.
+        let draws_chrome = matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_fullscreen();
+        let content_height = {
+            let viewport = u64::from(u32::from(window.viewport_size().height));
+            if draws_chrome {
+                viewport.saturating_sub(TITLE_BAR_HEIGHT)
+            } else {
+                viewport
+            }
+        };
+
+        let mut screen = div()
+            .relative()
+            .w_full()
+            .h(px(content_height as f32))
             .bg(gpui::black())
             .child(picture)
             .id("picture")
@@ -374,44 +502,127 @@ impl Render for Player {
                 if let Some(action) = scroll_action(event) {
                     this.handle(action, window, cx);
                 }
+            }))
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, _window, cx| {
+                this.last_input = Instant::now();
+                cx.notify();
             }));
+
+        if osd_visible(self.osd, self.core.paused(), self.help, self.last_input.elapsed()) {
+            screen = screen.child(self.osd(window));
+        }
 
         // GPUI says who draws the chrome: the platform (Windows, macOS, X11
         // with a window manager) or the application (Wayland and X11 default
         // to client-side). The compositor is under no obligation to decorate a
         // client-side window, and WSLg's does not, so the window would arrive
-        // as a bare picture.
-        let body = match window.window_decorations() {
-            Decorations::Server => screen.into_any_element(),
-            Decorations::Client { .. } => div()
+        // as a bare picture. Fullscreen hides the application's bar.
+        let body = if draws_chrome {
+            div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .child(self.title_bar())
                 .child(div().flex_1().child(screen))
-                .into_any_element(),
+                .into_any_element()
+        } else {
+            screen.into_any_element()
         };
 
         let focus = self.focus.clone();
-        div()
+        let mut root = div()
+            .relative()
             .size_full()
             .track_focus(&focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if let Some(action) = action_for(&event.keystroke) {
-                    this.handle(action, window, cx);
-                }
+                this.handle_key(&event.keystroke, window, cx);
             }))
-            .child(body)
+            .child(body);
+
+        if self.help {
+            root = root.child(self.help_overlay());
+        }
+        root.into_any_element()
     }
 }
 
 impl Player {
+    /// The bottom overlay: state mark, position and duration, audio state, and a
+    /// progress bar. The bar's track and fill are integers; the only cast is at
+    /// `px(...)`, so no float operator enters this crate.
+    fn osd(&self, window: &Window) -> impl IntoElement {
+        let position = self.core.position(self.wall.elapsed());
+        let duration = self.core.info().duration;
+
+        let mark = if self.core.paused() { "||" } else { ">" };
+        let mut line = format!("{mark} {}", status::clock(position));
+        if let Some(duration) = duration {
+            line.push_str(" / ");
+            line.push_str(&status::clock(duration));
+        }
+        if self.core.muted() {
+            line.push_str("  muted");
+        } else if self.core.volume() < 100 {
+            line.push_str(&format!("  vol:{}%", self.core.volume()));
+        }
+
+        let viewport = u32::from(window.viewport_size().width);
+        let track = u64::from(viewport.saturating_sub(OSD_BAR_INSET).min(OSD_BAR_MAX));
+        let permille = status::progress_permille(position, duration).unwrap_or(0);
+        let fill = track * u64::from(permille) / 1000;
+
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_6()
+            .py_3()
+            .bg(rgba(0x000000cc))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(gpui::rgb(0xf0f0f0))
+                    .child(SharedString::from(line)),
+            )
+            .child(
+                div()
+                    .h(px(4.0))
+                    .w(px(track as f32))
+                    .rounded_full()
+                    .bg(rgba(0xffffff33))
+                    .child(div().h_full().w(px(fill as f32)).rounded_full().bg(rgba(0xffffffff))),
+            )
+    }
+
+    /// The full-window help panel `?` toggles: a dark sheet centred over the
+    /// picture, listing this window's keys.
+    fn help_overlay(&self) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000e6))
+            .child(
+                div().flex().flex_col().gap_1().children(
+                    HELP.iter()
+                        .map(|line| div().text_sm().text_color(gpui::rgb(0xe8e8e8)).child(*line)),
+                ),
+            )
+    }
+
     /// A title bar for the platforms where the application owns the chrome:
     /// the file's name, a close button, and a drag region like a native one.
     fn title_bar(&self) -> impl IntoElement {
         div()
             .flex()
             .items_center()
+            .h(px(TITLE_BAR_HEIGHT as f32))
             .py_2()
             .px_3()
             .bg(gpui::rgb(0x1e1e1e))
@@ -523,6 +734,31 @@ mod tests {
     #[test]
     fn ctrl_q_quits() {
         assert_eq!(action("ctrl-q"), Some(Action::Quit));
+    }
+
+    #[test]
+    fn the_osd_shows_within_the_timeout() {
+        assert!(osd_visible(true, false, false, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn the_osd_hides_after_the_timeout() {
+        assert!(!osd_visible(true, false, false, Duration::from_millis(3_000)));
+    }
+
+    #[test]
+    fn a_paused_window_keeps_the_osd() {
+        assert!(osd_visible(true, true, false, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_disabled_osd_stays_hidden() {
+        assert!(!osd_visible(false, false, false, Duration::ZERO));
+    }
+
+    #[test]
+    fn the_help_overlay_hides_the_osd() {
+        assert!(!osd_visible(true, true, true, Duration::ZERO));
     }
 
     #[test]

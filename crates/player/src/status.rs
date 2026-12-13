@@ -66,12 +66,27 @@ pub fn sanitise(text: &str) -> String {
         .collect()
 }
 
-fn clock(value: Duration) -> String {
+/// The `mm:ss.t` form the status row and the window's OSD share.
+pub fn clock(value: Duration) -> String {
     let total = value.as_secs();
     let minutes = total / 60;
     let seconds = total % 60;
     let tenths = value.subsec_millis() / 100;
     format!("{minutes:02}:{seconds:02}.{tenths}")
+}
+
+/// `position` as per-mille of `duration`, clamped to 1000, or `None` when the
+/// duration is unknown or zero.
+///
+/// The OSD sizes its bar from these thousandths, so the arithmetic stays in
+/// integers: the one float in the drawing is the cast at `px(...)`.
+pub fn progress_permille(position: Duration, duration: Option<Duration>) -> Option<u16> {
+    let duration = duration?;
+    if duration.is_zero() {
+        return None;
+    }
+    let permille = position.as_nanos().saturating_mul(1000) / duration.as_nanos();
+    Some(u16::try_from(permille.min(1000)).unwrap_or(1000))
 }
 
 #[cfg(test)]
@@ -165,5 +180,44 @@ mod tests {
         assert_eq!(sanitise("a\u{1b}[31mb"), "a?[31mb");
         assert_eq!(sanitise("caf\u{e9}"), "caf\u{e9}");
         assert_eq!(sanitise("\u{9b}2J"), "?2J");
+    }
+
+    #[test]
+    fn the_clock_is_public_and_formats_tenths() {
+        assert_eq!(clock(Duration::from_millis(125_400)), "02:05.4");
+    }
+
+    #[test]
+    fn progress_starts_at_zero() {
+        assert_eq!(
+            progress_permille(Duration::ZERO, Some(Duration::from_secs(10))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn progress_at_half_is_five_hundred() {
+        assert_eq!(
+            progress_permille(Duration::from_secs(5), Some(Duration::from_secs(10))),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn progress_past_the_end_is_clamped() {
+        assert_eq!(
+            progress_permille(Duration::from_secs(20), Some(Duration::from_secs(10))),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn progress_without_a_duration_is_unknown() {
+        assert_eq!(progress_permille(Duration::from_secs(5), None), None);
+    }
+
+    #[test]
+    fn progress_with_a_zero_duration_is_unknown() {
+        assert_eq!(progress_permille(Duration::from_secs(5), Some(Duration::ZERO)), None);
     }
 }
