@@ -30,11 +30,25 @@ ffmpeg -hide_banner -loglevel error -i tone.mp3 -i cover.png \
   -id3v2_version 3 -write_id3v1 0 tone-cover.mp3
 ```
 
+`tone-cover-png.mp3` is the same MP3 with a 16x16 PNG cover instead. It exists
+because the static FFmpeg is built without zlib, so its PNG decoder is absent;
+the cover is decoded with the `image` crate. The test would fail if that path
+reverted to FFmpeg:
+
+```
+ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=blue:s=16x16 \
+  -frames:v 1 cover-blue.png
+ffmpeg -hide_banner -loglevel error -i tone.mp3 -i cover-blue.png \
+  -map 0:a -map 1:v -c copy -disposition:v:0 attached_pic \
+  -id3v2_version 3 tone-cover-png.mp3
+```
+
 SHA-256:
 
 ```
 0d21141265a02a9614931ba93a617a721cbfa9e8306fe0ff87e2e7d13416ec4b  tone.flac
 37ea9c059027a9e07a30a942f8551ee1389679f3f0cec046edc449ba829fab21  tone-cover.mp3
+64debcb2b70c9d44ae31c252e6689fce48bfc8d876a22dfba5d469ee9445e35a  tone-cover-png.mp3
 4d4fcb3a80ade59d76c5caab33a4b078e34a604a0f71087a48de5c479eee0659  tone.mp3
 6878bb83b28edb764f541ffc7ed238ffab24519a71f485b0eac0f8515aa728a6  tone.ogg
 ea0304e8d0e075cfb7f539e22109d0939a00d1ab551b6beede09421e38697180  tone.wav

@@ -104,6 +104,26 @@ fn a_cover_art_stream_is_not_a_video_stream() {
 }
 
 #[test]
+fn a_png_cover_art_decodes() {
+    // The static FFmpeg has no zlib, so it cannot decode PNG. The cover is
+    // decoded with the `image` crate instead, and the common PNG artwork must
+    // not silently become "no cover".
+    let mut media = Media::open(fixture("tone-cover-png.mp3")).expect("the fixture opens");
+    let info = media.info();
+
+    assert!(info.video.is_none(), "the PNG attached picture became a video stream");
+    assert_eq!(info.audio.expect("an audio stream").codec, "mp3");
+
+    let cover = media.take_cover().expect("the decoded PNG cover art");
+    assert_eq!(cover.size(), Size::new(16, 16));
+    assert_eq!(cover.format(), PixelFormat::Rgb24);
+
+    media.start(Size::new(80, 45), true).expect("the decode thread starts");
+    let (samples, _) = drain(&media);
+    assert!(samples > 0, "the audio after the cover did not decode");
+}
+
+#[test]
 fn an_audio_only_playback_never_queues_a_video_frame() {
     let mut media = Media::open(fixture("tone.wav")).expect("the fixture opens");
     media.start(Size::new(80, 45), true).expect("the decode thread starts");

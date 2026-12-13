@@ -1299,8 +1299,9 @@ window title changes with the item.
 
 - A file with no video stream renders `player::Visualizer` frames from the
   analyser at `--fps`, with `v` cycling the modes and `--viz` the start. Cover
-  art comes from `Media::take_cover`; the cover mode is in the cycle only when
-  the file has artwork, as in the terminal.
+  art comes from `Media::take_cover`; it is the starting mode when the file has
+  artwork (`--viz` overrides it) and is in the cycle only when there is a
+  picture, as in the terminal.
 - The window opens square (`720×720`) for an audio-only file, since there is no
   picture aspect to follow; a resize is handled by the same target rule with a
   square source.

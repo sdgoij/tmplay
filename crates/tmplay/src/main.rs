@@ -159,8 +159,11 @@ struct Cli {
     protocol: ProtocolArg,
 
     /// The starting visualisation for a file without video.
-    #[arg(long, value_enum, default_value_t = VizArg::Spectrum, conflicts_with = "probe")]
-    viz: VizArg,
+    ///
+    /// Defaults to the embedded cover art when the file has it, and to the
+    /// spectrum when it does not.
+    #[arg(long, value_enum, conflicts_with = "probe")]
+    viz: Option<VizArg>,
 
     /// Draw in a window instead of on this terminal.
     ///
@@ -260,6 +263,16 @@ impl From<VizArg> for visual::Mode {
             VizArg::Starfield => Self::Starfield,
             VizArg::Cover => Self::Cover,
         }
+    }
+}
+
+impl Cli {
+    /// The starting visualisation: `--viz` when given, else the cover art.
+    ///
+    /// `Visualizer::with_cover` falls back to the spectrum when the file has no
+    /// artwork, so an unset flag means "the cover when there is one".
+    fn viz_mode(&self) -> visual::Mode {
+        self.viz.unwrap_or(VizArg::Cover).into()
     }
 }
 
@@ -802,7 +815,7 @@ fn prepare(
 }
 
 fn note_missing_cover(cli: &Cli, item: &Item, warnings: &mut Vec<String>) {
-    if item.info.video.is_none() && cli.viz == VizArg::Cover && !item.media.has_cover() {
+    if item.info.video.is_none() && cli.viz == Some(VizArg::Cover) && !item.media.has_cover() {
         warnings.push("this file has no embedded cover; using the spectrum visualisation".to_owned());
     }
 }
@@ -988,7 +1001,7 @@ impl<'a> Player<'a> {
             .map_or(100, |sink| u8::try_from(sink.volume()).unwrap_or(100));
         let analyze = presentation.info.video.is_none();
         let cover = media.take_cover();
-        let visual = analyze.then(|| Visualizer::with_cover(cli.viz.into(), cover));
+        let visual = analyze.then(|| Visualizer::with_cover(cli.viz_mode(), cover));
         Self {
             cli,
             media,
@@ -1566,7 +1579,7 @@ fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
             shuffle: cli.shuffle,
             muted: cli.mute,
             start: cli.start,
-            viz: cli.viz.into(),
+            viz: cli.viz_mode(),
             fps: cli.fps,
             fit: matches!(cli.scale, ScaleArg::Fit),
             max_pixels: cli.max_pixels,
@@ -1993,10 +2006,17 @@ mod tests {
     #[test]
     fn a_file_parses_the_visualisation() {
         let cli = Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "scope"]).expect("a visualisation");
-        assert_eq!(cli.viz, VizArg::Scope);
-        assert_eq!(visual::Mode::from(cli.viz), visual::Mode::Scope);
+        assert_eq!(cli.viz, Some(VizArg::Scope));
+        assert_eq!(cli.viz_mode(), visual::Mode::Scope);
         let cover = Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "cover"]).expect("a cover");
-        assert_eq!(cover.viz, VizArg::Cover);
+        assert_eq!(cover.viz, Some(VizArg::Cover));
+        let default = Cli::try_parse_from(["tmplay", "song.mp3"]).expect("no flag is the cover default");
+        assert_eq!(default.viz, None);
+        assert_eq!(
+            default.viz_mode(),
+            visual::Mode::Cover,
+            "an unset --viz asks for the cover, which falls back to the spectrum without artwork"
+        );
         assert!(Cli::try_parse_from(["tmplay", "song.mp3", "--viz", "bars"]).is_err());
     }
 

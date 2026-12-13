@@ -14,6 +14,11 @@ ffmpeg-next.workspace = true
 # wins over the prefix's archive.
 ffmpeg-sys-next = { workspace = true, features = ["static"] }
 frame.workspace = true
+# Attached pictures are decoded with the pure-Rust `image` crate rather than
+# FFmpeg's decoder: the static prefix is built `--disable-autodetect`, so it has
+# no zlib and therefore no PNG decoder, while `image` handles PNG and JPEG from
+# the same packet bytes.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [lints]
 workspace = true

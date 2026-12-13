@@ -97,7 +97,9 @@ pub struct Options {
     pub muted: bool,
     /// The position the first item opens at.
     pub start: Option<Duration>,
-    /// The visualisation an audio-only item starts in.
+    /// The visualisation an audio-only item starts in. `Mode::Cover` falls
+    /// back to the spectrum when the file has no artwork, so it is the default
+    /// that shows a cover when there is one.
     pub viz: Mode,
     /// The rate an audio-only item's visualisation is drawn at.
     pub fps: u32,
@@ -119,7 +121,7 @@ impl Default for Options {
             shuffle: false,
             muted: false,
             start: None,
-            viz: Mode::Spectrum,
+            viz: Mode::Cover,
             fps: 30,
             fit: true,
             max_pixels: 1_000_000,
@@ -1523,6 +1525,10 @@ mod tests {
 
     const AV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
     const TONE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
+    const COVER: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../media/fixtures/audio/tone-cover-png.mp3"
+    );
 
     /// A device whose opener fails, so a load test never touches hardware.
     fn no_device() -> playback::Device {
@@ -1537,9 +1543,29 @@ mod tests {
         };
 
         assert!(opened.visual.is_some(), "the visualisation is the picture");
+        assert_eq!(
+            opened.visual.as_ref().map(Visualizer::mode),
+            Some(Mode::Spectrum),
+            "a file with no artwork falls back from the cover default"
+        );
         assert_eq!(opened.picture, Size::new(720, 720), "there is no aspect to follow");
         assert_eq!(opened.title.as_ref(), "tone.flac");
         assert!(opened.core.is_some(), "the analyser was started");
+    }
+
+    #[test]
+    fn an_audio_file_with_cover_starts_in_cover() {
+        let opened = match Player::load(vec![PathBuf::from(COVER)], Options::default(), no_device()) {
+            Ok(opened) => opened,
+            Err(error) => panic!("a cover-art file opens: {error}"),
+        };
+
+        assert_eq!(
+            opened.visual.as_ref().map(Visualizer::mode),
+            Some(Mode::Cover),
+            "the embedded PNG artwork is the starting mode"
+        );
+        assert_eq!(opened.picture, Size::new(720, 720), "there is no aspect to follow");
     }
 
     #[test]

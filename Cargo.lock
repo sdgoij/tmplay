@@ -3332,6 +3332,7 @@ dependencies = [
  "ffmpeg-next",
  "ffmpeg-sys-next",
  "frame",
+ "image",
 ]
 
 [[package]]

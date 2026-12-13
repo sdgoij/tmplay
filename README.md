@@ -158,7 +158,8 @@ The argument is read exactly as on the terminal: a directory becomes a queue, a
 playlist expands in its own order, and `<` and `>` move through it. The window
 draws each item's video; a file with no video stream plays as an audio-only
 visualisation — the same `player::Visualizer` the terminal uses, paced at
-`--fps`, with `--viz` picking the starting mode and `v` cycling it. It opens at
+`--fps`, with `--viz` picking the starting mode (the embedded cover art when
+the file has one, else the spectrum) and `v` cycling it. It opens at
 the picture's aspect, within a 1280×720 cap; an audio-only file has no aspect,
 so its picture is a 720×720 square.
 

@@ -24,9 +24,13 @@ except the audio DSP, so the analysis cannot simply live next to the renderer.
   starfield and cover, all integer arithmetic on the slices the analyser
   returns and on a decoded `frame::Frame`. It sees no `audio` type.
 - `media` decodes an attached picture once, to RGB24 capped at one megapixel,
-  and moves it to the player; `Mode::Cover` letterboxes it. Cover art is
-  decorative, so a missing or damaged picture is simply no cover mode. A file
-  without artwork skips that mode when `v` cycles.
+  and moves it to the player; `Mode::Cover` letterboxes it. The encoded bytes
+  go through the pure-Rust `image` crate, not FFmpeg: the static prefix is
+  built `--disable-autodetect` and links no zlib, so FFmpeg's PNG decoder is
+  compiled out while most embedded artwork is PNG. Cover art is decorative, so
+  a missing or damaged picture is simply no cover mode, and a file without
+  artwork skips that mode when `v` cycles. The cover is the starting mode when
+  the file has one; `--viz` overrides it.
 - `tmplay` feeds the analyser from the chunks it hands the ring. Without a
   device the analyser consumes the decoder queue paced against the clock, so a
   short file does not decode itself to the end in one frame.
