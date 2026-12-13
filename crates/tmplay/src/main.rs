@@ -1571,6 +1571,7 @@ fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
             fit: matches!(cli.scale, ScaleArg::Fit),
             max_pixels: cli.max_pixels,
             osd: !cli.no_status,
+            stats: cli.stats,
         },
     )
     .map_err(|error| match error {

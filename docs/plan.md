@@ -1316,6 +1316,9 @@ Exit: a 1080p60 fixture holds its rate with fewer than 5 % dropped frames on
 the development host; `--stats` shows counters that match the terminal's for
 the same file; a 4K measurement is recorded before the ring is proposed.
 
+Status: the `--stats` overlay and the close summary are in the window. The 4K
+texture-ring measurement has not been run, so the reusable ring stays deferred.
+
 #### M10.9 — errors, CLI parity and documentation
 
 - Every `Cli` flag either applies to the window or `conflicts_with("gui")`

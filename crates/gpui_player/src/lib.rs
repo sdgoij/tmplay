@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Size};
@@ -108,6 +108,8 @@ pub struct Options {
     pub max_pixels: u64,
     /// Whether the on-screen display starts shown.
     pub osd: bool,
+    /// Show frame counters and print a summary on close.
+    pub stats: bool,
 }
 
 impl Default for Options {
@@ -122,6 +124,7 @@ impl Default for Options {
             fit: true,
             max_pixels: 1_000_000,
             osd: true,
+            stats: false,
         }
     }
 }
@@ -129,10 +132,15 @@ impl Default for Options {
 /// Opens `files` in a window and returns when the window closes. The queue is
 /// built by the caller; this only plays it.
 pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
+    let stats_enabled = options.stats;
     let device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
     let opened = Player::load(files, options, device)?;
     let title = opened.title.clone();
     let (width, height) = window_size(opened.picture);
+    // The tick loop keeps the summary line current for the caller to print once
+    // the window closes; the player holds a clone as its sink.
+    let summary: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sink = summary.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Closing the last window has to end the process: GPUI keeps its event
@@ -145,7 +153,8 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
         .detach();
 
         let player = cx.new(|cx| {
-            let player = opened.into_player(cx);
+            let mut player = opened.into_player(cx);
+            player.stats_sink = Some(sink.clone());
             cx.spawn(async move |this: WeakEntity<Player>, cx: &mut AsyncApp| {
                 loop {
                     cx.background_executor().timer(TICK).await;
@@ -197,6 +206,14 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
 
         cx.activate(true);
     });
+
+    // The summary is updated by the tick loop only when `--stats` is on.
+    if stats_enabled
+        && let Ok(slot) = summary.lock()
+        && let Some(line) = slot.as_deref()
+    {
+        eprintln!("{line}");
+    }
     Ok(())
 }
 
@@ -280,6 +297,15 @@ fn title_for(path: &Path) -> SharedString {
             |name| name.to_string_lossy().into_owned(),
         )
         .into()
+}
+
+/// The window's `--stats` line: frames shown, frames the decoder dropped
+/// (stale after a resize) and the decode target.
+fn stats_line(frames: u64, drops: u64, target: Size) -> String {
+    format!(
+        "stats: frames={frames} drops={drops} target={}x{}",
+        target.width, target.height
+    )
 }
 
 /// A decoded frame as GPUI draws it: BGRA, four bytes a pixel.
@@ -427,6 +453,8 @@ struct Opened {
     max_pixels: u64,
     /// Whether the OSD starts shown.
     osd: bool,
+    /// Whether the `--stats` overlay shows and a summary prints on close.
+    stats: bool,
 }
 
 impl Opened {
@@ -459,6 +487,9 @@ impl Opened {
             error: None,
             notice: None,
             osd: self.osd,
+            stats: self.stats,
+            frames: 0,
+            stats_sink: None,
             help: false,
             resume_after_help: false,
             last_input: Instant::now(),
@@ -594,6 +625,12 @@ struct Player {
     osd_shown: bool,
     /// The tenth of a second the OSD last showed, for the same reason.
     osd_tenths: u128,
+    /// Whether the `--stats` overlay shows and a summary prints on close.
+    stats: bool,
+    /// Frames shown since the current item was installed.
+    frames: u64,
+    /// Where the `--stats` summary is written for the caller to print on close.
+    stats_sink: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl Player {
@@ -636,6 +673,7 @@ impl Player {
             fit: options.fit,
             max_pixels: options.max_pixels,
             osd: options.osd,
+            stats: options.stats,
         })
     }
 
@@ -654,6 +692,7 @@ impl Player {
         self.visual_tick = 0;
         self.next_visual = Duration::ZERO;
         self.frame = None;
+        self.frames = 0;
         self.wall = Instant::now();
         // The OSD shows the new item without waiting for a pointer move.
         self.last_input = Instant::now();
@@ -705,6 +744,7 @@ impl Player {
                 Ok(Some(frame)) => {
                     if let Some(image) = render_image(&frame.image) {
                         self.frame = Some(image);
+                        self.frames = self.frames.saturating_add(1);
                     }
                     changed = true;
                 }
@@ -729,6 +769,7 @@ impl Player {
                     Ok(frame) => {
                         if let Some(image) = render_image(&frame) {
                             self.frame = Some(image);
+                            self.frames = self.frames.saturating_add(1);
                         }
                         self.visual_tick = self.visual_tick.wrapping_add(1);
                         // Coalesce missed deadlines rather than drawing
@@ -772,6 +813,16 @@ impl Player {
             }
 
             ended = core.ended(wall);
+        }
+
+        // Keep the close summary current. Guarded by `stats`, so an ordinary
+        // window never takes the lock on the 4 ms tick.
+        if self.stats
+            && let Some(core) = self.core.as_ref()
+            && let Some(sink) = self.stats_sink.as_ref()
+            && let Ok(mut slot) = sink.lock()
+        {
+            *slot = Some(stats_line(self.frames, core.drops(), self.target));
         }
 
         if ended {
@@ -987,6 +1038,27 @@ impl Render for Player {
         // The banner sits over the picture, unlike `error`, which replaces it.
         if let Some(notice) = &self.notice {
             screen = screen.child(self.notice_banner(notice));
+        }
+
+        // The `--stats` overlay sits at the top-left, over the picture, where it
+        // cannot be clipped: `screen` has an explicit content height.
+        if self.stats {
+            screen = screen.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .px_3()
+                    .py_2()
+                    .bg(rgba(0x000000cc))
+                    .text_sm()
+                    .text_color(gpui::rgb(0xf0f0f0))
+                    .child(SharedString::from(stats_line(
+                        self.frames,
+                        self.core.as_ref().map_or(0, Core::drops),
+                        self.target,
+                    ))),
+            );
         }
 
         // Show a resize cursor while the pointer is over a handle. `hover_edge`
@@ -1465,5 +1537,13 @@ mod tests {
         assert_eq!(opened.index, 0, "the audio-only first item is not skipped");
         assert!(opened.visual.is_some(), "the first item is the visualisation");
         assert_eq!(opened.title.as_ref(), "tone.flac");
+    }
+
+    #[test]
+    fn the_stats_line_names_the_counters_and_the_target() {
+        assert_eq!(
+            stats_line(300, 4, Size::new(1280, 720)),
+            "stats: frames=300 drops=4 target=1280x720"
+        );
     }
 }

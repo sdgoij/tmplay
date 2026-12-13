@@ -47,6 +47,10 @@ pub struct Core {
     started: bool,
     /// A device failure already degraded to wall time, said once.
     warning: Option<String>,
+    /// Frames released for display since [`Core::open`].
+    shown: u64,
+    /// Frames discarded because they were decoded for a superseded rectangle.
+    drops: u64,
 }
 
 impl Core {
@@ -67,6 +71,8 @@ impl Core {
             first: true,
             started: false,
             warning: None,
+            shown: 0,
+            drops: 0,
         })
     }
 
@@ -141,7 +147,9 @@ impl Core {
                     // A frame decoded for an earlier rectangle must never reach
                     // the surface; drop it and keep polling, the same rule the
                     // terminal's `poll_frame` follows.
-                    Poll::Ready(frame) if frame.image.size() != self.target => {}
+                    Poll::Ready(frame) if frame.image.size() != self.target => {
+                        self.drops = self.drops.saturating_add(1);
+                    }
                     Poll::Ready(frame) => {
                         self.pending = Some(Pending {
                             at: Duration::from_nanos(frame.pts_nanos),
@@ -168,7 +176,11 @@ impl Core {
         if let Some(pending) = &self.pending
             && pending.at <= self.master.now(wall)
         {
-            return Ok(self.pending.take().map(|pending| pending.frame));
+            let frame = self.pending.take().map(|pending| pending.frame);
+            if frame.is_some() {
+                self.shown = self.shown.saturating_add(1);
+            }
+            return Ok(frame);
         }
 
         Ok(None)
@@ -210,6 +222,16 @@ impl Core {
 
     pub const fn volume(&self) -> u8 {
         self.volume
+    }
+
+    /// Frames released for display since the core opened.
+    pub const fn shown(&self) -> u64 {
+        self.shown
+    }
+
+    /// Frames discarded because they were decoded for a superseded rectangle.
+    pub const fn drops(&self) -> u64 {
+        self.drops
     }
 
     /// Applies the actions playback owns (pause, mute, volume, the two seeks)
@@ -682,12 +704,14 @@ mod tests {
         let mut core = open(AV);
         core.start(TARGET, None, false).expect("the decode thread starts");
         let _ = wait_for_frame(&mut core, Duration::ZERO);
+        assert_eq!(core.shown(), 1, "the released frame is counted");
         wait_pending(&mut core, Duration::ZERO);
         assert_eq!(
             core.pending.as_ref().expect("a pending frame").frame.image.size(),
             TARGET,
             "the held frame was decoded for the starting rectangle"
         );
+        assert_eq!(core.shown(), 1, "a held frame is not yet shown");
 
         let target = frame::Size::new(160, 90);
         core.set_target(target);
@@ -701,6 +725,15 @@ mod tests {
             frame.image.size(),
             target,
             "the next frame that becomes due has the new size"
+        );
+        assert_eq!(
+            core.shown(),
+            2,
+            "only the released frame is shown, not the discarded ones"
+        );
+        assert!(
+            core.drops() > 0,
+            "the frames decoded for the old rectangle are counted as drops"
         );
     }
 }
