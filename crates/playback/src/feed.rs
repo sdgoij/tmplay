@@ -46,6 +46,8 @@ pub struct Feed {
     awaiting_base: bool,
     /// Audio held back until the first video frame is ready (ADR 0012).
     preroll: Option<Preroll>,
+    /// This item has a picture to wait for: a seek holds the audio again.
+    hold_video: bool,
 }
 
 /// Decoded audio held back for the first video frame.
@@ -80,6 +82,7 @@ impl Feed {
             pending: None,
             offset: 0,
             preroll: None,
+            hold_video: false,
         }
     }
 
@@ -114,11 +117,13 @@ impl Feed {
 
     /// Holds decoded audio back until the first video frame is ready, so the
     /// picture and the sound start together (ADR 0012). A no-op without a
-    /// device: nothing would consume the held samples.
+    /// device: nothing would consume the held samples. A later seek holds the
+    /// audio again, because its first frame is a decode away too.
     pub fn preroll(&mut self) {
         if self.sink.is_none() {
             return;
         }
+        self.hold_video = true;
         self.discard();
         self.preroll = Some(Preroll::default());
     }
@@ -190,8 +195,13 @@ impl Feed {
     /// Prepares the feed for a seek: drops the queued audio and waits for the
     /// next chunk to rebase the clock. A seek must never play audio from before
     /// the new position, and the first chunk after one defines the new base.
+    /// A video item holds the audio again, so its next picture does not start
+    /// behind the sound (ADR 0012).
     pub fn begin_seek(&mut self) {
         self.discard();
+        if self.hold_video {
+            self.preroll();
+        }
         self.awaiting_base = self.sink.is_some();
     }
 
@@ -634,11 +644,22 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_drops_a_pending_preroll() {
+    fn a_seek_holds_the_audio_again() {
         let (_, _, sink) = FakeSink::new();
         let mut feed = Feed::new(Some(Box::new(sink)), false, false);
         feed.preroll();
         assert!(feed.prerolling());
+
+        feed.begin_seek();
+
+        assert!(feed.prerolling(), "the next frame is a decode away as well");
+        assert_eq!(feed.buffered(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_seek_does_not_hold_audio_for_an_item_without_video() {
+        let (_, _, sink) = FakeSink::new();
+        let mut feed = Feed::new(Some(Box::new(sink)), false, false);
 
         feed.begin_seek();
 

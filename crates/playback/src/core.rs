@@ -190,6 +190,7 @@ impl Core {
         // taking too long, `preroll_due` ends the hold so the sound is not
         // stuck silent behind a slow decoder (ADR 0012).
         if let Some(feed) = self.feed.as_mut()
+            && !self.paused
             && feed.prerolling()
             && (self.pending.is_some() || feed.preroll_due(wall))
         {
@@ -699,9 +700,72 @@ mod tests {
 
         assert_eq!(frame.pts_nanos, 0, "the first frame is at the start");
         assert!(
-            !state.lock().expect("the fake state").queued.is_empty(),
-            "the held audio followed the first frame into the ring"
+            !core.feed.as_ref().expect("the feed").prerolling(),
+            "the first frame ended the hold"
         );
+
+        // Audio that decodes after the frame still reaches the device. The
+        // decoder may produce the frame before any chunk is queued, so this is
+        // a wait rather than an assertion at the frame's tick.
+        let deadline = Instant::now() + WAIT;
+        while state.lock().expect("the fake state").queued.is_empty() {
+            let _ = core.tick(Duration::ZERO).expect("the playback ticks");
+            assert!(Instant::now() < deadline, "the ring never received audio");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_seek_holds_the_audio_again_for_the_next_frame() {
+        let (state, _, sink) = FakeSink::new();
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+        let _ = wait_for_frame(&mut core, Duration::ZERO);
+
+        let target = Duration::from_millis(500);
+        core.seek(target, Duration::ZERO);
+        assert!(
+            state.lock().expect("the fake state").queued.is_empty(),
+            "the seek cleared the ring"
+        );
+        assert!(
+            core.feed.as_ref().expect("the feed").prerolling(),
+            "the seek armed the hold for the next frame"
+        );
+
+        // The post-seek frame is another decode away, so the sound waits for it
+        // instead of running ahead (ADR 0012).
+        let deadline = Instant::now() + WAIT;
+        let frame = loop {
+            match core.tick(Duration::ZERO).expect("the playback ticks") {
+                Some(frame) => break frame,
+                None => {
+                    assert!(
+                        state.lock().expect("the fake state").queued.is_empty(),
+                        "audio reached the device before the post-seek frame"
+                    );
+                }
+            }
+            assert!(Instant::now() < deadline, "no post-seek frame before the deadline");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+
+        let at = Duration::from_nanos(frame.pts_nanos);
+        assert!(at >= target, "the post-seek frame is {at:?}, before {target:?}");
+        assert!(
+            !core.feed.as_ref().expect("the feed").prerolling(),
+            "the post-seek frame ended the hold"
+        );
+
+        // Audio that decodes after the frame still reaches the device; the
+        // decoder may queue the frame first.
+        let deadline = Instant::now() + WAIT;
+        while state.lock().expect("the fake state").queued.is_empty() {
+            let _ = core.tick(Duration::ZERO).expect("the playback ticks");
+            assert!(Instant::now() < deadline, "the ring never received audio");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[test]

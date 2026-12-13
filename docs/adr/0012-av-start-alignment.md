@@ -40,8 +40,10 @@ ready, `Feed::begin`:
 The hold ends on the first of: a frame becoming ready, `PREROLL_MAX` (2 s of
 audio) being buffered, or `PREROLL_DEADLINE` (2 s of wall time). The last two
 bound both memory and the silence before an item whose video stream is failing
-to decode. A seek still starts audio immediately: prerolling after a seek is a
-follow-up, not part of this decision.
+to decode. A seek clears the ring and holds the audio again: the first
+post-seek frame is a decode away too, so the same rule applies at the new
+position. The hold is armed once per item — the surfaces call `preroll` when
+the item has both a picture and a device — and `begin_seek` re-arms it.
 
 An audio-only item never prerolls (there is no picture to wait for), and a
 video without a device has nothing to hold back. A device that fails mid-hold
@@ -49,9 +51,10 @@ drops the buffer and degrades to wall time, as before.
 
 ## Consequences
 
-- The first frame and the first sample share the item's start on both surfaces.
-  The 700 ms offset no longer exists, so the first-frame `LATE_LIMIT` is only a
-  safety net for a genuinely slow decoder rather than the normal path.
+- The first frame and the first sample share the item's start on both surfaces,
+  and the same holds after a seek: the picture and the sound land on the seek
+  target together. The first-frame `LATE_LIMIT` is only a safety net for a
+  genuinely slow decoder rather than the normal path.
 - Startup is at most one video decode slower to produce sound: the device stays
   silent until the picture is ready. That is the intended trade — an item
   starts at its beginning, not partway through its audio.
