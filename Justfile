@@ -33,7 +33,7 @@ default:
     @just --list
 
 # Run the window front end instead of this terminal.
-gui *args:
+gui *args: _ffmpeg
     {{cargo}} run --release -p tmplay -- --gui {{args}}
 
 # What building the static FFmpeg prefix needs on this host, and what is missing.

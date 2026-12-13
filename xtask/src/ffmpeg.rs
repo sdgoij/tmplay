@@ -954,6 +954,63 @@ mod tests {
         assert!(checked > 0, "no job builds the prefix, so the scan proves nothing");
     }
 
+    /// Every recipe that compiles or runs the workspace links the static prefix,
+    /// so each one has to install it first. `gui` was added without `_ffmpeg`,
+    /// and the first Linux run died at the link with "could not find native
+    /// static library `avcodec`". The recipe list is data, so a test can hold
+    /// it.
+    #[test]
+    fn a_recipe_that_builds_the_workspace_installs_the_prefix() {
+        let mut checked = 0;
+        for (name, dependencies, body) in recipe_blocks(include_str!("../../Justfile")) {
+            let runs_cargo = ["{{cargo}} run", "{{cargo}} build", "{{cargo}} test", "{{cargo}} clippy"]
+                .iter()
+                .any(|command| body.contains(command));
+            if !runs_cargo {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                dependencies
+                    .split_whitespace()
+                    .any(|dependency| dependency == "_ffmpeg"),
+                "recipe `{name}` runs cargo but does not depend on `_ffmpeg`"
+            );
+        }
+        assert!(checked > 0, "no recipe runs cargo, so the scan proves nothing");
+    }
+
+    /// The Justfile's recipes: name, declared dependencies and body. A recipe
+    /// header starts in the first column and ends at a `:`; assignments and
+    /// `set` lines also hold a colon and are skipped, and an indented line
+    /// belongs to the recipe above it.
+    fn recipe_blocks(text: &str) -> Vec<(String, String, String)> {
+        let mut recipes: Vec<(String, String, String)> = Vec::new();
+        for line in text.lines() {
+            if line.starts_with([' ', '\t']) {
+                if let Some((_, _, body)) = recipes.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                continue;
+            }
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((head, dependencies)) = line.split_once(':') else {
+                continue;
+            };
+            if head.contains('=') || head.starts_with("set ") || head.starts_with("export ") {
+                continue;
+            }
+            let Some(name) = head.split_whitespace().next() else {
+                continue;
+            };
+            recipes.push((name.to_owned(), dependencies.trim().to_owned(), String::new()));
+        }
+        recipes
+    }
+
     /// The workflow's jobs with their own bodies. A job is a key at the file's
     /// second indentation, `  gate:`, so a step's `name:` is not one. Comments
     /// are dropped: one that mentions the build is not a build, and one that
