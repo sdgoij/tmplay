@@ -39,10 +39,6 @@ const OSD_BAR_MAX: u32 = 720;
 /// The measured height of the client title bar (`py_2` plus `text_sm`), so the
 /// drawn bar and the content height below it agree and the OSD is not clipped.
 const TITLE_BAR_HEIGHT: u64 = 31;
-/// The most pixels the decoder produces for one frame. This is the CLI's
-/// default; `--max-pixels` is wired in M10.9.
-const MAX_PIXELS: u64 = 1_000_000;
-
 /// The window's key map, shown by `?`. It differs from the terminal's, so it is
 /// a `const` here rather than the binary's help panel.
 const HELP: &[&str] = &[
@@ -102,6 +98,13 @@ pub struct Options {
     pub viz: Mode,
     /// The rate an audio-only item's visualisation is drawn at.
     pub fps: u32,
+    /// `true` fits the picture inside the content area (contain), `false`
+    /// stretches it to fill (stretch).
+    pub fit: bool,
+    /// The most pixels the decoder produces for one frame, or `0` for no cap.
+    pub max_pixels: u64,
+    /// Whether the on-screen display starts shown.
+    pub osd: bool,
 }
 
 impl Default for Options {
@@ -113,6 +116,9 @@ impl Default for Options {
             start: None,
             viz: Mode::Spectrum,
             fps: 30,
+            fit: true,
+            max_pixels: 1_000_000,
+            osd: true,
         }
     }
 }
@@ -203,14 +209,14 @@ fn window_size(picture: Size) -> (u32, u32) {
 /// stretched to it), then capped to the frame budget. Fit keeps the picture's
 /// aspect, stretch uses the content area as it is, and the cap bounds the
 /// pixels the decoder produces however large the window grows.
-fn decode_target(content: Size, picture: Size, fit: bool) -> Size {
+fn decode_target(content: Size, picture: Size, fit: bool, max_pixels: u64) -> Size {
     let size = if fit {
         let rect = frame::fit(picture, content, frame::Fit::Contain);
         Size::new(rect.width, rect.height)
     } else {
         content
     };
-    frame::cap_pixels(size, MAX_PIXELS)
+    frame::cap_pixels(size, max_pixels)
 }
 
 /// Whether the application draws its own title bar: GPUI says the client owns
@@ -379,6 +385,12 @@ struct Opened {
     visual: Option<Visualizer>,
     fps: u32,
     viz: Mode,
+    /// `true` fits the picture (contain), `false` stretches it (fill).
+    fit: bool,
+    /// The most pixels the decoder produces, or `0` for no cap.
+    max_pixels: u64,
+    /// Whether the OSD starts shown.
+    osd: bool,
 }
 
 impl Opened {
@@ -404,12 +416,13 @@ impl Opened {
             visual_tick: 0,
             next_visual: Duration::ZERO,
             focus: cx.focus_handle(),
-            fit: true,
+            fit: self.fit,
+            max_pixels: self.max_pixels,
             frame: None,
             wall: Instant::now(),
             error: None,
             notice: None,
-            osd: true,
+            osd: self.osd,
             help: false,
             resume_after_help: false,
             last_input: Instant::now(),
@@ -424,6 +437,7 @@ impl Opened {
 struct StartPlan {
     content: Option<Size>,
     fit: bool,
+    max_pixels: u64,
     muted: bool,
     start: Option<Duration>,
     viz: Mode,
@@ -457,7 +471,7 @@ fn open_item(
         let (width, height) = window_size(picture);
         Size::new(width, height)
     });
-    let target = decode_target(content, picture, plan.fit);
+    let target = decode_target(content, picture, plan.fit, plan.max_pixels);
     let needs = core.info().audio.is_some();
     let mut warnings = Vec::new();
     let sink = device.take(needs, plan.muted, &mut warnings);
@@ -518,6 +532,8 @@ struct Player {
     focus: FocusHandle,
     /// `true` draws the whole picture (contain), `false` stretches it (fill).
     fit: bool,
+    /// The most pixels the decoder produces, or `0` for no cap.
+    max_pixels: u64,
     frame: Option<Arc<RenderImage>>,
     /// The wall origin every [`Core`] call is measured from. It is reset when a
     /// new item opens, so its first frame anchors near zero.
@@ -551,7 +567,8 @@ impl Player {
             0,
             StartPlan {
                 content: None,
-                fit: true,
+                fit: options.fit,
+                max_pixels: options.max_pixels,
                 muted: options.muted,
                 start: options.start,
                 viz: options.viz,
@@ -577,6 +594,9 @@ impl Player {
             visual: item.visual,
             fps: item.fps,
             viz: item.viz,
+            fit: options.fit,
+            max_pixels: options.max_pixels,
+            osd: options.osd,
         })
     }
 
@@ -618,6 +638,7 @@ impl Player {
         let plan = StartPlan {
             content: Some(self.content),
             fit: self.fit,
+            max_pixels: self.max_pixels,
             muted: self.muted,
             start: self.start.take(),
             viz: self.viz,
@@ -828,7 +849,7 @@ impl Render for Player {
             u32::from(px(content_height(window) as f32) * scale),
         );
         self.content = content;
-        let target = decode_target(content, self.picture, self.fit);
+        let target = decode_target(content, self.picture, self.fit, self.max_pixels);
         if target != self.target {
             self.target = target;
             if let Some(core) = self.core.as_mut() {
@@ -1203,29 +1224,50 @@ mod tests {
 
     #[test]
     fn a_wide_picture_is_letterboxed_in_the_content_area() {
-        let target = decode_target(Size::new(1280, 689), Size::new(1920, 1080), true);
+        let target = decode_target(Size::new(1280, 689), Size::new(1920, 1080), true, 1_000_000);
         assert_eq!(target, Size::new(1225, 689), "16:9 fits the content height");
     }
 
     #[test]
     fn stretch_uses_the_content_area_as_it_is() {
         assert_eq!(
-            decode_target(Size::new(1280, 689), Size::new(1920, 1080), false),
+            decode_target(Size::new(1280, 689), Size::new(1920, 1080), false, 1_000_000),
             Size::new(1280, 689)
         );
     }
 
     #[test]
     fn a_large_content_area_is_capped_to_the_pixel_budget() {
-        let target = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true);
+        let target = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true, 1_000_000);
         assert_eq!(target, Size::new(1333, 749), "the cap keeps the 16:9 shape");
-        assert!(target.area() <= MAX_PIXELS, "{target:?} is over the budget");
+        assert!(target.area() <= 1_000_000, "{target:?} is over the budget");
+    }
+
+    #[test]
+    fn a_smaller_pixel_budget_caps_a_large_content_area() {
+        let target = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true, 250_000);
+        assert!(target.area() <= 250_000, "{target:?} is over the budget");
+        assert_eq!(target, Size::new(666, 374), "the cap keeps the 16:9 shape");
+    }
+
+    #[test]
+    fn a_zero_pixel_budget_removes_the_cap() {
+        let capped = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true, 1_000_000);
+        let uncapped = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true, 0);
+        assert_eq!(uncapped, Size::new(2560, 1440), "zero means no cap");
+        assert_ne!(uncapped, capped);
     }
 
     #[test]
     fn an_empty_content_area_has_no_decode_target() {
-        assert_eq!(decode_target(Size::ZERO, Size::new(1920, 1080), true), Size::ZERO);
-        assert_eq!(decode_target(Size::ZERO, Size::new(1920, 1080), false), Size::ZERO);
+        assert_eq!(
+            decode_target(Size::ZERO, Size::new(1920, 1080), true, 1_000_000),
+            Size::ZERO
+        );
+        assert_eq!(
+            decode_target(Size::ZERO, Size::new(1920, 1080), false, 1_000_000),
+            Size::ZERO
+        );
     }
 
     #[test]

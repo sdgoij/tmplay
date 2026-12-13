@@ -67,7 +67,9 @@ struct Cli {
     fps: u32,
 
     /// Override the cell size, for example 10x20.
-    #[arg(long, value_parser = parse_cell_size)]
+    ///
+    /// Terminal only.
+    #[arg(long, value_parser = parse_cell_size, conflicts_with = "gui")]
     cell_size: Option<CellMetrics>,
 
     /// Start at this position, as seconds or HH:MM:SS.
@@ -104,7 +106,9 @@ struct Cli {
     no_status: bool,
 
     /// Draw on the main screen instead of the alternate screen.
-    #[arg(long)]
+    ///
+    /// Terminal only.
+    #[arg(long, conflicts_with = "gui")]
     no_alt_screen: bool,
 
     /// Play video without sound; the audio clock still advances.
@@ -120,7 +124,9 @@ struct Cli {
     scale: ScaleArg,
 
     /// The kitty payload compression.
-    #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
+    ///
+    /// Terminal only.
+    #[arg(long, value_enum, default_value_t = CompressionArg::Auto, conflicts_with = "gui")]
     compress: CompressionArg,
 
     /// How the frame's pixels are encoded on the wire.
@@ -128,7 +134,9 @@ struct Cli {
     /// `auto` uses PNG when the terminal confirms `f=100` (fewer bytes and a
     /// cheaper decode), otherwise raw RGB24. `png` needs such a terminal; a
     /// terminal without `f=100` drops the frame.
-    #[arg(long, value_enum, default_value_t = EncodeArg::Auto)]
+    ///
+    /// Terminal only.
+    #[arg(long, value_enum, default_value_t = EncodeArg::Auto, conflicts_with = "gui")]
     encode: EncodeArg,
 
     /// The most pixels a frame may have; `0` removes the limit.
@@ -140,11 +148,13 @@ struct Cli {
     max_pixels: u64,
 
     /// How the picture reaches the terminal.
+    ///
+    /// Terminal only.
     #[arg(
         long,
         value_enum,
         default_value_t = ProtocolArg::Auto,
-        conflicts_with = "probe"
+        conflicts_with_all = ["probe", "gui"]
     )]
     protocol: ProtocolArg,
 
@@ -1558,9 +1568,14 @@ fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
             start: cli.start,
             viz: cli.viz.into(),
             fps: cli.fps,
+            fit: matches!(cli.scale, ScaleArg::Fit),
+            max_pixels: cli.max_pixels,
+            osd: !cli.no_status,
         },
     )
-    .map_err(|error| Failure::new(1, error.to_string()))
+    .map_err(|error| match error {
+        gpui_player::Error::Media(error) => Failure::from(error),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1831,6 +1846,35 @@ mod tests {
     fn the_frame_rate_is_bounded() {
         assert!(Cli::try_parse_from(["tmplay", "--demo", "--fps", "0"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--demo", "--fps", "241"]).is_err());
+    }
+
+    #[test]
+    fn the_gui_rejects_terminal_only_flags() {
+        let file = "crates/media/fixtures/av/av.mp4";
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--protocol", "kitty", file]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--encode", "png", file]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--compress", "off", file]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--cell-size", "10x20", file]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--no-alt-screen", file]).is_err());
+    }
+
+    #[test]
+    fn the_gui_parses_the_window_options() {
+        let cli = Cli::try_parse_from([
+            "tmplay",
+            "--gui",
+            "--scale",
+            "stretch",
+            "--max-pixels",
+            "500000",
+            "--no-status",
+            "crates/media/fixtures/av/av.mp4",
+        ])
+        .expect("a window cli");
+
+        assert_eq!(cli.scale, ScaleArg::Stretch);
+        assert_eq!(cli.max_pixels, 500_000);
+        assert!(cli.no_status);
     }
 
     #[test]
