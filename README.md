@@ -59,7 +59,7 @@ want to test:
 ```sh
 just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
 just demo    # animated colour bars, scan line and progress bar
-just gui     # the same decoder in a GPUI window (ADR 010)
+just gui crates/media/fixtures/av/av.mp4   # the same decoder in a GPUI window (ADR 010)
 just play crates/media/fixtures/av/av.mp4
 just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
@@ -143,6 +143,54 @@ The short version:
   dropped; audio is never stretched to catch up (ADR 004).
 - **Geometry**: every rectangle is integer. `frame::fit` is cross-multiplied
   and centre-rounded, so 1920×1080 and 2560×1440 produce the same grid.
+
+## The window
+
+`--gui` draws in a GPUI window instead of on the terminal (ADR 010). With
+neither flag the surface follows the process: when stdin and stdout are both
+terminals the file plays in the terminal, and anything else — a shell
+association, an editor's "open with" — opens the window. `--terminal` forces
+the terminal player for a launch with no terminal attached; `--gui` forces the
+window and, where there is no display, says so and names `--terminal` as the
+alternative.
+
+The argument is read exactly as on the terminal: a directory becomes a queue, a
+playlist expands in its own order, and `<` and `>` move through it. The window
+draws each item's video; a file with no video stream plays as an audio-only
+visualisation — the same `player::Visualizer` the terminal uses, paced at
+`--fps`, with `--viz` picking the starting mode and `v` cycling it. It opens at
+the picture's aspect, within a 1280×720 cap; an audio-only file has no aspect,
+so its picture is a 720×720 square.
+
+| Key | Action |
+|---|---|
+| `q`, `Ctrl+Q` / `Cmd+Q`, `Esc` | close the window |
+| `F`, double-click | toggle fullscreen |
+| `Esc` while fullscreen | leave fullscreen first, do not close |
+| `Space`, `p`, click | pause / resume |
+| `←` / `→` | seek −5 s / +5 s |
+| `Shift+←` / `Shift+→` | seek −1 s / +1 s |
+| `j` / `l` | seek −10 s / +10 s |
+| `0`–`9` | seek to 0–90 % |
+| wheel | seek ±5 s |
+| `↑` / `↓`, shift+wheel | volume ±5 % |
+| `m` | mute |
+| `v` | cycle the audio visualisation (audio-only items) |
+| `f` | toggle fit / stretch |
+| `s` | toggle the OSD |
+| `?` | help overlay (`Esc` closes it first) |
+| `<` / `>`, PageUp / PageDown | previous / next item |
+
+Sound comes from the same `audio::Output` the terminal uses: one device is
+opened for the queue and reused, its playhead is the master clock when it
+plays, and a device that cannot open warns once and leaves the picture on wall
+time; one lost mid-playback degrades once, with a banner, rather than stopping.
+The OSD shows the position, the duration and a progress bar, and `2/5` when the
+queue has more than one item; it hides 2.5 s after the last input while playing
+and stays while paused. The title bar follows the platform: Windows and macOS
+keep the native caption, and on Wayland and X11, where the application owns the
+chrome, the window draws its own bar with the file's name, a drag region and a
+close button. Fullscreen hides that bar.
 
 ## Development
 
