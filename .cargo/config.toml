@@ -4,8 +4,9 @@
 # build script inherits this file's `[env]`. So a bare `cargo` -- rust-analyzer,
 # an editor task, the pre-commit hook -- works without an exported variable.
 # A real environment variable wins over `[env]`, which is how a cross build
-# (`cargo xtask static <triple>`) points at `prefix-<triple>` and how a
-# checkout that shares `target/` with another OS exports its own prefix.
+# (`cargo xtask static <triple>`) points at `prefix-<triple>`. The host prefix
+# holds one archive set per target -- `.lib` beside `.a` -- so a checkout whose
+# `target/` is shared between two operating systems installs each there once.
 #
 # The prefix is installed by `just static-fetch` (the published asset) or built
 # by `just static`; it is not committed.

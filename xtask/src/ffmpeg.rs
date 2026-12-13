@@ -227,19 +227,54 @@ fn ready(prefix: &Path) -> bool {
     prefix.join("lib").join(lib_name()).is_file() && prefix.join("include").join("libavutil").join("avutil.h").is_file()
 }
 
-/// The tag a prefix was built or installed at, when it says.
-fn installed_tag(prefix: &Path) -> Option<String> {
-    fs::read_to_string(prefix.join(MARKER))
-        .ok()
-        .map(|tag| tag.trim().to_owned())
+/// The marker that records the tag a prefix holds for `target`. One prefix
+/// directory can hold several targets' archives side by side -- a `.lib` and a
+/// `.a` do not collide -- so the tag is per target, and a checkout whose
+/// `target/` is shared between two operating systems does not reinstall one to
+/// use the other.
+fn marker_name(target: &str) -> String {
+    format!("{MARKER}-{target}")
+}
+
+/// The tag a prefix was built or installed at for `target`, when it says. A
+/// marker from before the split still names its target in the tag itself.
+fn installed_tag(prefix: &Path, target: &str) -> Option<String> {
+    let marker = prefix.join(marker_name(target));
+    let marker = if marker.is_file() { marker } else { prefix.join(MARKER) };
+    fs::read_to_string(marker).ok().map(|tag| tag.trim().to_owned())
 }
 
 /// A prefix that is complete and current: the recipe that built it is the
 /// one that links it, so a configure change never relinks a stale one.
-fn fresh(prefix: &Path, tag: &str) -> bool {
+fn fresh(prefix: &Path, id: &Identity) -> bool {
     ready(prefix)
         && prefix.join("lib").join(dav1d_lib_name()).is_file()
-        && installed_tag(prefix).as_deref() == Some(tag)
+        && installed_tag(prefix, &id.target).as_deref() == Some(id.tag.as_str())
+}
+
+/// Copies `from` over `to`, creating directories. A prefix from another target
+/// adds files with other names -- `avcodec.lib` sits beside `libavcodec.a` -- so
+/// a merge keeps both. The files whose names do collide are the headers and the
+/// licence copies, which are the same text either way.
+fn merge_into(from: &Path, to: &Path) -> Result<()> {
+    util::ensure_dir(to)?;
+    for entry in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        // The archive carries the marker of the target that packed it. Copying
+        // it would claim the prefix for that target and send the other one
+        // back to the download, which is the turn-taking the merge removes.
+        if entry.file_name().to_string_lossy().starts_with(MARKER) {
+            continue;
+        }
+        let path = entry.path();
+        let destination = to.join(entry.file_name());
+        if path.is_dir() {
+            merge_into(&path, &destination)?;
+        } else {
+            util::copy(&path, &destination)?;
+        }
+    }
+    Ok(())
 }
 
 /// Prints `tag=` and `asset=` for a target, which is what the workflow reads.
@@ -268,7 +303,7 @@ pub fn build(target: Option<&str>) -> Result<()> {
     // even when it already holds a prefix. A prefix at another recipe is not
     // current: a configure change must not link the objects a previous
     // recipe staged.
-    if util::env_nonempty("TMPLAY_FFMPEG_STATIC").is_none() && fresh(&prefix, &id.tag) {
+    if util::env_nonempty("TMPLAY_FFMPEG_STATIC").is_none() && fresh(&prefix, &id) {
         eprintln!("xtask: {} is already built", prefix.display());
         return Ok(());
     }
@@ -409,19 +444,21 @@ pub fn build(target: Option<&str>) -> Result<()> {
         &dav1d_prefix(&target)?.join("lib").join(dav1d_lib_name()),
         &prefix.join("lib").join(dav1d_lib_name()),
     )?;
-    let marker = prefix.join(MARKER);
+    let marker = prefix.join(marker_name(&id.target));
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
     // A rebuild in place must relink even though the tag did not move: the
     // configure line may have changed while the release name did not.
-    relink(&id.tag, true)?;
+    relink(&id, true)?;
 
     eprintln!("xtask: {} is ready for {}", prefix.display(), id.tag);
     Ok(())
 }
 
-/// The prefix a `target/` directory was last linked against.
-fn linked_stamp() -> PathBuf {
-    util::root().join("target").join(".ffmpeg-prefix")
+/// The prefix a `target/` directory was last linked against. One per target: a
+/// checkout shared between two operating systems records both, so switching
+/// does not clean a crate that does not need cleaning.
+fn linked_stamp(target: &str) -> PathBuf {
+    util::root().join("target").join(format!(".ffmpeg-prefix-{target}"))
 }
 
 /// Whether the tree has to relink: a prefix at another tag, or none recorded.
@@ -436,8 +473,9 @@ fn needs_relink(linked: Option<&str>, tag: &str, force: bool) -> bool {
 /// cache then keeps a binary linked against the previous archive, which is how
 /// a cached CI target ran its AV1 tests against an r1-era binary and reported
 /// `Function not implemented`.
-fn relink(tag: &str, force: bool) -> Result<()> {
-    let stamp = linked_stamp();
+fn relink(id: &Identity, force: bool) -> Result<()> {
+    let tag = id.tag.as_str();
+    let stamp = linked_stamp(&id.target);
     let linked = fs::read_to_string(&stamp).ok();
     if !needs_relink(linked.as_deref(), tag, force) {
         return Ok(());
@@ -638,7 +676,7 @@ pub fn pack(target: Option<&str>) -> Result<()> {
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    if !fresh(&prefix, &id.tag) {
+    if !fresh(&prefix, &id) {
         bail!(
             "{} has no current {} prefix; run `cargo xtask ffmpeg build` first",
             prefix.display(),
@@ -710,9 +748,9 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    let installed = fs::read_to_string(prefix.join(MARKER)).unwrap_or_default();
-    if installed.trim() == id.tag && ready(&prefix) {
-        relink(&id.tag, false)?;
+    let installed = installed_tag(&prefix, &id.target).unwrap_or_default();
+    if installed == id.tag && ready(&prefix) {
+        relink(&id, false)?;
         eprintln!("xtask: {} is already installed at {}", id.tag, prefix.display());
         return Ok(());
     }
@@ -772,22 +810,26 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
         }
     }
 
-    util::remove_dir(&prefix)?;
-    let parent = prefix.parent().context("the prefix has no parent")?;
-    util::ensure_dir(parent)?;
+    // The archive and the prefix share a name, so it is unpacked beside the
+    // prefix and copied in. A second target's fetch must not delete the first
+    // one's archives and headers.
+    let unpack = tmp.join("unpack");
+    util::ensure_dir(&unpack)?;
     let mut tar = Command::new(util::tar());
-    tar.arg("-xzf").arg(&asset).arg("-C").arg(parent);
+    tar.arg("-xzf").arg(&asset).arg("-C").arg(&unpack);
     util::run(&mut tar, "tar")?;
-    util::remove_dir(&tmp)?;
-    if !ready(&prefix) {
+    let staged = unpack.join("prefix");
+    if !ready(&staged) {
         bail!("{} did not contain lib/{}", id.asset, lib_name());
     }
-    if !prefix.join("lib").join(dav1d_lib_name()).is_file() {
+    if !staged.join("lib").join(dav1d_lib_name()).is_file() {
         bail!("{} did not contain lib/{}", id.asset, dav1d_lib_name());
     }
-    let marker = prefix.join(MARKER);
+    merge_into(&staged, &prefix)?;
+    util::remove_dir(&tmp)?;
+    let marker = prefix.join(marker_name(&id.target));
     fs::write(&marker, format!("{}\n", id.tag)).with_context(|| format!("writing {}", marker.display()))?;
-    relink(&id.tag, false)?;
+    relink(&id, false)?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
     Ok(())
 }
@@ -802,7 +844,7 @@ pub fn doctor() -> Result<()> {
     println!("host: {target}");
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    println!("prefix: {} ({})", prefix.display(), state(&prefix, &id.tag));
+    println!("prefix: {} ({})", prefix.display(), state(&prefix, &id));
 
     let mut missing = Vec::new();
     println!("fetch: {}", report(&["curl", "tar"], &mut missing));
@@ -821,8 +863,8 @@ pub fn doctor() -> Result<()> {
     Ok(())
 }
 
-fn state(prefix: &Path, tag: &str) -> &'static str {
-    if fresh(prefix, tag) {
+fn state(prefix: &Path, id: &Identity) -> &'static str {
+    if fresh(prefix, id) {
         "current"
     } else if ready(prefix) {
         "stale: another pin or recipe"
@@ -862,7 +904,7 @@ pub fn static_build(target: Option<&str>) -> Result<()> {
     check_target(&target)?;
     let prefix = prefix_for(&target)?;
     let id = identity(Some(&target))?;
-    if !fresh(&prefix, &id.tag) {
+    if !fresh(&prefix, &id) {
         build(Some(&target))?;
     }
     if !ready(&prefix) {
@@ -993,6 +1035,92 @@ mod tests {
             gui.2.contains("quote(file)"),
             "`just gui` hands its file to sh unquoted, so a Windows path loses its backslashes"
         );
+    }
+
+    /// A shared `target/` used to make the two operating systems take turns:
+    /// each fetch deleted the other's prefix, so `just play` re-downloaded
+    /// FFmpeg on every switch. Each target records its own tag instead.
+    #[test]
+    fn each_target_keeps_its_own_marker() {
+        let dir = env::temp_dir().join(format!("tmplay-prefix-markers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a prefix directory");
+        let windows = "x86_64-pc-windows-msvc";
+        let linux = "x86_64-unknown-linux-gnu";
+        fs::write(dir.join(marker_name(windows)), "ffmpeg-a-windows\n").expect("a marker");
+        fs::write(dir.join(marker_name(linux)), "ffmpeg-a-linux\n").expect("a marker");
+
+        assert_eq!(installed_tag(&dir, windows).as_deref(), Some("ffmpeg-a-windows"));
+        assert_eq!(installed_tag(&dir, linux).as_deref(), Some("ffmpeg-a-linux"));
+        assert_eq!(
+            installed_tag(&dir, "aarch64-apple-darwin"),
+            None,
+            "a target that never installed anything"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A prefix installed before the marker was per target names its target in
+    /// the tag, so the old marker still answers for the target that wrote it and
+    /// not for the other one.
+    #[test]
+    fn a_marker_from_before_the_split_still_names_its_target() {
+        let dir = env::temp_dir().join(format!("tmplay-prefix-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a prefix directory");
+        let linux = "x86_64-unknown-linux-gnu";
+        fs::write(dir.join(MARKER), "ffmpeg-a-linux\n").expect("a marker");
+
+        assert_eq!(installed_tag(&dir, linux).as_deref(), Some("ffmpeg-a-linux"));
+
+        fs::write(dir.join(marker_name(linux)), "ffmpeg-b-linux\n").expect("a marker");
+        assert_eq!(
+            installed_tag(&dir, linux).as_deref(),
+            Some("ffmpeg-b-linux"),
+            "the new marker wins"
+        );
+        assert_eq!(
+            installed_tag(&dir, "x86_64-pc-windows-msvc").as_deref(),
+            Some("ffmpeg-a-linux"),
+            "the old marker is all another target has, and its tag names the Linux target"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetching_another_target_keeps_the_first_ones_archives() {
+        let dir = env::temp_dir().join(format!("tmplay-prefix-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let staged = dir.join("staged");
+        let prefix = dir.join("prefix");
+        fs::create_dir_all(prefix.join("lib")).expect("a lib directory");
+        fs::write(prefix.join("lib").join("avcodec.lib"), b"windows").expect("an archive");
+        fs::create_dir_all(staged.join("lib")).expect("a lib directory");
+        fs::write(staged.join("lib").join("libavcodec.a"), b"linux").expect("an archive");
+        fs::write(staged.join("COPYING.LGPLv3"), b"licence").expect("a licence");
+        fs::write(staged.join(MARKER), "ffmpeg-a-linux\n").expect("the packed tag");
+        fs::write(prefix.join(MARKER), "ffmpeg-a-windows\n").expect("the installed tag");
+
+        merge_into(&staged, &prefix).expect("a merge");
+
+        assert!(
+            prefix.join("lib").join("avcodec.lib").is_file(),
+            "the first target's archive"
+        );
+        assert!(
+            prefix.join("lib").join("libavcodec.a").is_file(),
+            "the second target's archive"
+        );
+        assert!(prefix.join("COPYING.LGPLv3").is_file(), "the licence copy");
+        assert_eq!(
+            fs::read_to_string(prefix.join(MARKER)).expect("the marker"),
+            "ffmpeg-a-windows\n",
+            "the packed marker must not claim the prefix"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The Justfile's recipes: name, declared dependencies and body. A recipe
