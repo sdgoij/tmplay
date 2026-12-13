@@ -38,6 +38,9 @@ const OSD_BAR_MAX: u32 = 720;
 /// The measured height of the client title bar (`py_2` plus `text_sm`), so the
 /// drawn bar and the content height below it agree and the OSD is not clipped.
 const TITLE_BAR_HEIGHT: u64 = 31;
+/// The most pixels the decoder produces for one frame. This is the CLI's
+/// default; `--max-pixels` is wired in M10.9.
+const MAX_PIXELS: u64 = 1_000_000;
 
 /// The window's key map, shown by `?`. It differs from the terminal's, so it is
 /// a `const` here rather than the binary's help panel.
@@ -91,7 +94,7 @@ impl From<media::MediaError> for Error {
 pub fn play(path: &Path) -> Result<(), Error> {
     let opened = Player::open(path)?;
     let title = opened.title.clone();
-    let (width, height) = window_size(opened.size);
+    let (width, height) = window_size(opened.picture);
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Closing the last window has to end the process: GPUI keeps its event
@@ -165,6 +168,37 @@ fn window_size(picture: Size) -> (u32, u32) {
         frame::Fit::Contain,
     );
     (rect.width, rect.height)
+}
+
+/// The decode rectangle for a content area: the picture fitted within it (or
+/// stretched to it), then capped to the frame budget. Fit keeps the picture's
+/// aspect, stretch uses the content area as it is, and the cap bounds the
+/// pixels the decoder produces however large the window grows.
+fn decode_target(content: Size, picture: Size, fit: bool) -> Size {
+    let size = if fit {
+        let rect = frame::fit(picture, content, frame::Fit::Contain);
+        Size::new(rect.width, rect.height)
+    } else {
+        content
+    };
+    frame::cap_pixels(size, MAX_PIXELS)
+}
+
+/// Whether the application draws its own title bar: GPUI says the client owns
+/// the chrome and the window is not fullscreen.
+fn app_draws_chrome(window: &Window) -> bool {
+    matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_fullscreen()
+}
+
+/// The logical height below the drawn title bar: the picture's height in the
+/// viewport.
+fn content_height(window: &Window) -> u64 {
+    let viewport = u64::from(u32::from(window.viewport_size().height));
+    if app_draws_chrome(window) {
+        viewport.saturating_sub(TITLE_BAR_HEIGHT)
+    } else {
+        viewport
+    }
 }
 
 /// The window's name: the file's name, or the whole path when it has none.
@@ -277,7 +311,11 @@ fn osd_visible(enabled: bool, paused: bool, help: bool, idle: Duration) -> bool 
 struct Opened {
     core: Core,
     title: SharedString,
-    size: Size,
+    /// The picture's own size, before the window fits it.
+    picture: Size,
+    /// The rectangle the first render fits; the window corrects it for its
+    /// chrome before the first frame arrives.
+    target: Size,
 }
 
 impl Opened {
@@ -285,6 +323,8 @@ impl Opened {
         Player {
             core: self.core,
             title: self.title,
+            picture: self.picture,
+            target: self.target,
             focus: cx.focus_handle(),
             fit: true,
             frame: None,
@@ -305,6 +345,12 @@ struct Player {
     core: Core,
     /// What the window is called: the file's name.
     title: SharedString,
+    /// The picture's own size, which [`decode_target`] fits into the content
+    /// area.
+    picture: Size,
+    /// The rectangle the decoder is currently producing. A resize that changes
+    /// it only retargets the decoder; it never restarts it.
+    target: Size,
     /// Receives the keys while the picture has focus.
     focus: FocusHandle,
     /// `true` draws the whole picture (contain), `false` stretches it (fill).
@@ -340,7 +386,11 @@ impl Player {
             let video = core.info().video.as_ref().ok_or(Error::NoVideo)?;
             (video.width, video.height)
         };
-        let size = Size::new(width, height);
+        let picture = Size::new(width, height);
+        // The first decode fits the picture to the window it will open; the
+        // first render corrects it for the title bar the window draws.
+        let (window_width, window_height) = window_size(picture);
+        let target = decode_target(Size::new(window_width, window_height), picture, true);
         // Open the device only for a file with an audio stream, and let a
         // missing one degrade to silent playback rather than failing the run
         // (ADR 004). The terminal prints the same line before its screen
@@ -356,11 +406,12 @@ impl Player {
         } else {
             None
         };
-        core.start(size, sink, false)?;
+        core.start(target, sink, false)?;
         Ok(Opened {
             core,
             title: title_for(path),
-            size,
+            picture,
+            target,
         })
     }
 
@@ -473,6 +524,23 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The decoder must produce frames at the size the window shows. The
+        // content area is the viewport in device pixels, minus the title bar
+        // the application draws when it owns the chrome; a change retargets the
+        // decoder without restarting it. This render is already happening, so
+        // no notify: the next frame decoded at the new size will notify.
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let content = Size::new(
+            u32::from(viewport.width * scale),
+            u32::from(px(content_height(window) as f32) * scale),
+        );
+        let target = decode_target(content, self.picture, self.fit);
+        if target != self.target {
+            self.target = target;
+            self.core.set_target(target);
+        }
+
         let picture = match &self.error {
             Some(message) => div()
                 .size_full()
@@ -500,15 +568,8 @@ impl Render for Player {
         // so the picture would span the full viewport and push the bottom-anchored
         // OSD under the edge when the client bar is drawn. Give the screen the
         // exact content height instead: bar + screen sum to the viewport.
-        let draws_chrome = matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_fullscreen();
-        let content_height = {
-            let viewport = u64::from(u32::from(window.viewport_size().height));
-            if draws_chrome {
-                viewport.saturating_sub(TITLE_BAR_HEIGHT)
-            } else {
-                viewport
-            }
-        };
+        let draws_chrome = app_draws_chrome(window);
+        let content_height = content_height(window);
 
         let mut screen = div()
             .relative()
@@ -834,6 +895,33 @@ mod tests {
     #[test]
     fn a_square_picture_is_limited_by_height() {
         assert_eq!(window_size(Size::new(16, 16)), (720, 720));
+    }
+
+    #[test]
+    fn a_wide_picture_is_letterboxed_in_the_content_area() {
+        let target = decode_target(Size::new(1280, 689), Size::new(1920, 1080), true);
+        assert_eq!(target, Size::new(1225, 689), "16:9 fits the content height");
+    }
+
+    #[test]
+    fn stretch_uses_the_content_area_as_it_is() {
+        assert_eq!(
+            decode_target(Size::new(1280, 689), Size::new(1920, 1080), false),
+            Size::new(1280, 689)
+        );
+    }
+
+    #[test]
+    fn a_large_content_area_is_capped_to_the_pixel_budget() {
+        let target = decode_target(Size::new(2560, 1440), Size::new(2560, 1440), true);
+        assert_eq!(target, Size::new(1333, 749), "the cap keeps the 16:9 shape");
+        assert!(target.area() <= MAX_PIXELS, "{target:?} is over the budget");
+    }
+
+    #[test]
+    fn an_empty_content_area_has_no_decode_target() {
+        assert_eq!(decode_target(Size::ZERO, Size::new(1920, 1080), true), Size::ZERO);
+        assert_eq!(decode_target(Size::ZERO, Size::new(1920, 1080), false), Size::ZERO);
     }
 
     #[test]

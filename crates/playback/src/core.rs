@@ -31,6 +31,9 @@ struct Pending {
 pub struct Core {
     media: Media,
     info: MediaInfo,
+    /// The rectangle the decoder currently produces. A frame of any other size
+    /// was decoded before a resize and is dropped rather than presented.
+    target: frame::Size,
     /// Built by [`Core::start`], because the surface chooses the device only
     /// after it has seen [`Core::info`].
     feed: Option<Feed>,
@@ -54,6 +57,7 @@ impl Core {
         Ok(Self {
             media,
             info,
+            target: frame::Size::ZERO,
             feed: None,
             master: Master::wall(Duration::ZERO),
             pending: None,
@@ -84,6 +88,7 @@ impl Core {
             return Ok(());
         }
 
+        self.target = target;
         let master = match &sink {
             Some(sink) => Master::Audio(sink.playhead()),
             None => Master::wall(Duration::ZERO),
@@ -105,6 +110,17 @@ impl Core {
         Ok(())
     }
 
+    /// Changes the rectangle frames are decoded for without moving the
+    /// demuxer. A resize is a new picture size, not a new position: audio keeps
+    /// playing, and the frame decoded for the old rectangle is dropped, because
+    /// it was sized for a window that is gone. The next decoded frame is scaled
+    /// to `target`.
+    pub fn set_target(&mut self, target: frame::Size) {
+        self.target = target;
+        self.media.set_target(target);
+        self.pending = None;
+    }
+
     /// One tick at wall time `wall`: degrade a failed device once, top the
     /// audio ring up, poll the decoder, and release the pending frame when the
     /// master clock reaches it. `Ok(None)` means "nothing due yet".
@@ -120,15 +136,22 @@ impl Core {
         // A paused core keeps whatever it already holds and never polls: the
         // decoder must not run ahead of a stopped picture.
         if !self.paused && self.pending.is_none() {
-            match self.media.video(Duration::ZERO) {
-                Poll::Ready(frame) => {
-                    self.pending = Some(Pending {
-                        at: Duration::from_nanos(frame.pts_nanos),
-                        frame,
-                    });
+            loop {
+                match self.media.video(Duration::ZERO) {
+                    // A frame decoded for an earlier rectangle must never reach
+                    // the surface; drop it and keep polling, the same rule the
+                    // terminal's `poll_frame` follows.
+                    Poll::Ready(frame) if frame.image.size() != self.target => {}
+                    Poll::Ready(frame) => {
+                        self.pending = Some(Pending {
+                            at: Duration::from_nanos(frame.pts_nanos),
+                            frame,
+                        });
+                        break;
+                    }
+                    Poll::Empty => break,
+                    Poll::Failed(error) => return Err(error),
                 }
-                Poll::Empty => {}
-                Poll::Failed(error) => return Err(error),
             }
         }
 
@@ -603,5 +626,32 @@ mod tests {
         let mut video = open(AV);
         video.start(TARGET, None, false).expect("the decode thread starts");
         assert!(video.analysis().0.is_empty());
+    }
+
+    #[test]
+    fn a_resize_drops_the_pending_frame_and_decodes_the_new_rectangle() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+        let _ = wait_for_frame(&mut core, Duration::ZERO);
+        wait_pending(&mut core, Duration::ZERO);
+        assert_eq!(
+            core.pending.as_ref().expect("a pending frame").frame.image.size(),
+            TARGET,
+            "the held frame was decoded for the starting rectangle"
+        );
+
+        let target = frame::Size::new(160, 90);
+        core.set_target(target);
+        assert!(
+            core.pending.is_none(),
+            "the frame decoded for the old rectangle is dropped"
+        );
+
+        let frame = wait_for_frame(&mut core, Duration::from_secs(2));
+        assert_eq!(
+            frame.image.size(),
+            target,
+            "the next frame that becomes due has the new size"
+        );
     }
 }

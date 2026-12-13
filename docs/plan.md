@@ -971,6 +971,7 @@ ship FFmpeg's LGPL notices and the relinking terms for the static linkage
 | Untrusted metadata injects escapes | sanitise every string before it reaches a control sequence or the OSD |
 | VFR/rotation changes the grid | PTS-driven scheduling, rotation-aware probe, integration fixture |
 | HDR/10-bit input looks wrong | 10-bit decodes and plays; an HDR file is named once at open and plays untonemapped (the static build has no tonemap filter), so a silent colour shift becomes a warning |
+| A host resize under WSLg clips the surface instead of reconfiguring it | the resize path is verified on Windows and by the pure target cases; a WSLg run exercises playback, not resizing |
 
 ## Open questions
 
