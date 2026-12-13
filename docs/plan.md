@@ -1341,6 +1341,9 @@ Exit: every flag on `Cli` is handled and the rejected ones say why; a corrupt
 file mid-queue shows the message and closes with the terminal's code; the
 README, ADRs and skill describe what is there.
 
+Status: the flag table, the window flag parity and the post-open exit code
+are landed; the README documents the flags the window takes and rejects.
+
 #### Tests
 
 | Layer | What it pins | Where |

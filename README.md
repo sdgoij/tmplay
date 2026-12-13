@@ -181,6 +181,13 @@ so its picture is a 720×720 square.
 | `?` | help overlay (`Esc` closes it first) |
 | `<` / `>`, PageUp / PageDown | previous / next item |
 
+The window takes the terminal's flags where they make sense: `--start`,
+`--mute`, `--loop`, `--shuffle`, `--depth`, `--scale` (fit or stretch),
+`--viz`, `--fps`, `--max-pixels`, `--no-status` (the OSD starts hidden) and
+`--stats` (frame counters over the picture, and a summary on close). The
+terminal-only `--protocol`, `--encode`, `--compress`, `--cell-size` and
+`--no-alt-screen` are rejected when combined with `--gui` rather than ignored.
+
 Sound comes from the same `audio::Output` the terminal uses: one device is
 opened for the queue and reused, its playhead is the master clock when it
 plays, and a device that cannot open warns once and leaves the picture on wall

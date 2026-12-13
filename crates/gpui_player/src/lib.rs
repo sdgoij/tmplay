@@ -141,6 +141,10 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
     // the window closes; the player holds a clone as its sink.
     let summary: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sink = summary.clone();
+    // A failure after the window opened travels out the same way, so the caller
+    // can exit with the terminal's media code instead of silently succeeding.
+    let failure: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
+    let failure_sink = failure.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Closing the last window has to end the process: GPUI keeps its event
@@ -155,6 +159,7 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
         let player = cx.new(|cx| {
             let mut player = opened.into_player(cx);
             player.stats_sink = Some(sink.clone());
+            player.error_sink = Some(failure_sink.clone());
             cx.spawn(async move |this: WeakEntity<Player>, cx: &mut AsyncApp| {
                 loop {
                     cx.background_executor().timer(TICK).await;
@@ -213,6 +218,13 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
         && let Some(line) = slot.as_deref()
     {
         eprintln!("{line}");
+    }
+    // The tick loop records the first post-open failure; report it so `main`
+    // exits with the same code the terminal would have used.
+    if let Ok(mut slot) = failure.lock()
+        && let Some(error) = slot.take()
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -490,6 +502,7 @@ impl Opened {
             stats: self.stats,
             frames: 0,
             stats_sink: None,
+            error_sink: None,
             help: false,
             resume_after_help: false,
             last_input: Instant::now(),
@@ -631,6 +644,8 @@ struct Player {
     frames: u64,
     /// Where the `--stats` summary is written for the caller to print on close.
     stats_sink: Option<Arc<Mutex<Option<String>>>>,
+    /// Where a post-open failure is recorded for the caller's exit code.
+    error_sink: Option<Arc<Mutex<Option<Error>>>>,
 }
 
 impl Player {
@@ -750,7 +765,7 @@ impl Player {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.error = Some(error.to_string());
+                    self.fail(error);
                     cx.notify();
                     return false;
                 }
@@ -828,7 +843,7 @@ impl Player {
         if ended {
             // The end of an item is the queue's decision, never the core's.
             if let Err(error) = self.advance(Departure::End, cx) {
-                self.error = Some(error.to_string());
+                self.fail(error);
                 cx.notify();
                 return false;
             }
@@ -890,8 +905,20 @@ impl Player {
     /// place of the picture and stops the window.
     fn navigate(&mut self, departure: Departure, cx: &mut Context<Self>) {
         if let Err(error) = self.advance(departure, cx) {
-            self.error = Some(error.to_string());
+            self.fail(error);
             cx.notify();
+        }
+    }
+
+    /// Records a failure: the picture shows it, and the caller exits with the
+    /// media code when the window closes.
+    fn fail(&mut self, error: media::MediaError) {
+        self.error = Some(error.to_string());
+        if let Some(sink) = self.error_sink.as_ref()
+            && let Ok(mut slot) = sink.lock()
+            && slot.is_none()
+        {
+            *slot = Some(Error::Media(error));
         }
     }
 
