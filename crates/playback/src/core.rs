@@ -186,6 +186,20 @@ impl Core {
         self.info.duration.map_or(now, |duration| now.min(duration))
     }
 
+    /// Whether the item has played to its end: the decoder is finished, no
+    /// frame is held, the feed has drained and the clock has reached the
+    /// duration (or there is no duration to reach). This is the terminal's end
+    /// condition, shared with the window.
+    pub fn ended(&self, wall: Duration) -> bool {
+        self.media.finished()
+            && self.pending.is_none()
+            && self.feed.as_ref().is_none_or(Feed::drained)
+            && self
+                .info
+                .duration
+                .is_none_or(|duration| self.position(wall) >= duration)
+    }
+
     pub const fn paused(&self) -> bool {
         self.paused
     }
@@ -342,8 +356,9 @@ impl Core {
         self.seek(target, wall);
     }
 
-    /// Applies a seek to both decoders, the ring and the clock.
-    fn seek(&mut self, target: Duration, wall: Duration) {
+    /// Applies a seek to both decoders, the ring and the clock. This is the
+    /// surface's `--start`: the window opens the first item at this position.
+    pub fn seek(&mut self, target: Duration, wall: Duration) {
         if let Some(feed) = self.feed.as_mut() {
             feed.begin_seek();
         }
@@ -440,6 +455,40 @@ mod tests {
             duration,
             "a finished file reports its end, not the wall clock"
         );
+    }
+
+    #[test]
+    fn ended_waits_for_the_decoder_and_the_end_of_the_clock() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+        let duration = core.info().duration.expect("the fixture has a duration");
+
+        // Release frames until the decoder reports the end. The video queue is
+        // bounded, so the thread only finishes once the surface has taken every
+        // frame; the wall only has to pass each frame's timestamp. The deadline
+        // turns a stalled decoder into a failure rather than a hang.
+        let deadline = Instant::now() + WAIT;
+        let mut wall = Duration::ZERO;
+        while !core.finished() {
+            let _ = core.tick(wall).expect("the playback ticks");
+            wall = wall.saturating_add(Duration::from_millis(10));
+            assert!(
+                Instant::now() < deadline,
+                "the decoder did not finish before the deadline"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A finished decoder may still hold tail frames in its queue; drain them
+        // at a wall past the end so no frame is held.
+        let end = duration + Duration::from_secs(1);
+        while core.tick(end).expect("the playback ticks").is_some() {}
+
+        assert!(
+            !core.ended(duration / 2),
+            "the clock is not at the end yet, so the item is not over"
+        );
+        assert!(core.ended(end), "the decoder finished and the clock passed the end");
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! runs: ask the core for a frame, paint it, ask again.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use gpui::{
     MouseButton, MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgba, size,
 };
-use playback::{Action, Core, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
+use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
 use player::status;
 
 /// How often the view looks for a frame. The decoder paces the stream; this is
@@ -90,15 +90,30 @@ impl From<media::MediaError> for Error {
     }
 }
 
-/// Opens `path` in a window and returns when the window closes.
-pub fn play(path: &Path) -> Result<(), Error> {
-    let opened = Player::open(path)?;
+/// How a queue of files plays in the window.
+#[derive(Default)]
+pub struct Options {
+    /// Wrap from the last item back to the first.
+    pub looping: bool,
+    /// Shuffle the queue again at each loop boundary.
+    pub shuffle: bool,
+    /// Start muted.
+    pub muted: bool,
+    /// The position the first item opens at.
+    pub start: Option<Duration>,
+}
+
+/// Opens `files` in a window and returns when the window closes. The queue is
+/// built by the caller; this only plays it.
+pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
+    let device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
+    let opened = Player::load(files, options, device)?;
     let title = opened.title.clone();
     let (width, height) = window_size(opened.picture);
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Closing the last window has to end the process: GPUI keeps its event
-        // loop alive otherwise, and `play` would never return.
+        // loop alive otherwise, and `play_queue` would never return.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -306,23 +321,58 @@ fn osd_visible(enabled: bool, paused: bool, help: bool, idle: Duration) -> bool 
     enabled && !help && (paused || idle < OSD_TIMEOUT)
 }
 
-/// An item opened before a window exists: a `FocusHandle` needs an `App`, which
-/// `play` has only inside the event loop, so the entity is built there.
-struct Opened {
+/// The queue position for the OSD, `2/3  `, or `None` when there is only one
+/// item and the position would say nothing.
+fn queue_label(index: usize, total: usize) -> Option<String> {
+    (total > 1).then(|| format!("{}/{}  ", index + 1, total))
+}
+
+/// One item, opened and started, before a window exists: a `FocusHandle` needs
+/// an `App`, which only exists inside the event loop, so the entity is built
+/// there.
+struct OpenedItem {
     core: Core,
+    index: usize,
     title: SharedString,
     /// The picture's own size, before the window fits it.
     picture: Size,
-    /// The rectangle the first render fits; the window corrects it for its
-    /// chrome before the first frame arrives.
+    /// The rectangle the decoder is currently producing.
+    target: Size,
+    /// The content area `target` was fitted into.
+    content: Size,
+}
+
+/// A queue with its first item loaded before the window opens.
+struct Opened {
+    core: Option<Core>,
+    files: Vec<PathBuf>,
+    index: usize,
+    looping: bool,
+    shuffle: bool,
+    muted: bool,
+    start: Option<Duration>,
+    device: playback::Device,
+    content: Size,
+    title: SharedString,
+    picture: Size,
     target: Size,
 }
 
 impl Opened {
     fn into_player(self, cx: &mut Context<Player>) -> Player {
+        let title = self.title;
         Player {
             core: self.core,
-            title: self.title,
+            files: self.files,
+            index: self.index,
+            looping: self.looping,
+            shuffle: self.shuffle,
+            muted: self.muted,
+            start: self.start,
+            device: self.device,
+            content: self.content,
+            title: title.clone(),
+            shown_title: title,
             picture: self.picture,
             target: self.target,
             focus: cx.focus_handle(),
@@ -341,10 +391,96 @@ impl Opened {
     }
 }
 
+/// How an item opens: the decode rectangle, the inherited fit and mute state,
+/// and the `--start` position.
+struct StartPlan {
+    content: Option<Size>,
+    fit: bool,
+    muted: bool,
+    start: Option<Duration>,
+}
+
+/// Opens the first playable item at or after `start_index`, skipping files with
+/// no video stream. When `wrap` is set the search wraps through the queue; when
+/// it is not, an audio-only tail ends the search with [`Error::NoVideo`] rather
+/// than replaying the head.
+fn find_playable(files: &[PathBuf], start_index: usize, wrap: bool) -> Result<(Core, usize, Size), Error> {
+    let total = files.len();
+    let mut index = start_index;
+    for _ in 0..total {
+        let core = Core::open(&files[index])?;
+        let picture = core
+            .info()
+            .video
+            .as_ref()
+            .map(|video| Size::new(video.width, video.height));
+        match picture {
+            Some(picture) => return Ok((core, index, picture)),
+            None => {
+                eprintln!("tmplay: {} has no video stream; skipping", files[index].display());
+                match playback::advance(Departure::End, index, total, wrap) {
+                    Some(next) => index = next,
+                    None => break,
+                }
+            }
+        }
+    }
+    Err(Error::NoVideo)
+}
+
+/// Starts one playable item: fits the decoder to the content area, takes the
+/// shared device, and applies `--start` once.
+fn open_item(
+    files: &[PathBuf],
+    start_index: usize,
+    wrap: bool,
+    plan: StartPlan,
+    device: &mut playback::Device,
+    wall: Duration,
+) -> Result<OpenedItem, Error> {
+    let (mut core, index, picture) = find_playable(files, start_index, wrap)?;
+    let content = plan.content.unwrap_or_else(|| {
+        let (width, height) = window_size(picture);
+        Size::new(width, height)
+    });
+    let target = decode_target(content, picture, plan.fit);
+    let needs = core.info().audio.is_some();
+    let mut warnings = Vec::new();
+    let sink = device.take(needs, plan.muted, &mut warnings);
+    for warning in warnings {
+        eprintln!("tmplay: {warning}");
+    }
+    core.start(target, sink, plan.muted)?;
+    if let Some(position) = plan.start {
+        core.seek(position, wall);
+    }
+    Ok(OpenedItem {
+        core,
+        index,
+        title: title_for(&files[index]),
+        picture,
+        target,
+        content,
+    })
+}
+
 struct Player {
-    core: Core,
-    /// What the window is called: the file's name.
+    core: Option<Core>,
+    files: Vec<PathBuf>,
+    index: usize,
+    looping: bool,
+    shuffle: bool,
+    muted: bool,
+    /// The `--start` position, consumed by the first item that opens.
+    start: Option<Duration>,
+    device: playback::Device,
+    /// The device-pixel content area last seen, which a new item decodes for.
+    content: Size,
+    /// What the window is called: the item's name.
     title: SharedString,
+    /// The title last written to the native caption, so an unchanged one is not
+    /// written again.
+    shown_title: SharedString,
     /// The picture's own size, which [`decode_target`] fits into the content
     /// area.
     picture: Size,
@@ -356,7 +492,8 @@ struct Player {
     /// `true` draws the whole picture (contain), `false` stretches it (fill).
     fit: bool,
     frame: Option<Arc<RenderImage>>,
-    /// The wall origin every [`Core`] call is measured from.
+    /// The wall origin every [`Core`] call is measured from. It is reset when a
+    /// new item opens, so its first frame anchors near zero.
     wall: Instant,
     /// A decode failure, shown in place of the picture.
     error: Option<String>,
@@ -378,41 +515,84 @@ struct Player {
 }
 
 impl Player {
-    /// Opens the file and starts the decoder before a window exists, so a
-    /// failure is reported to the caller rather than in the tick loop.
-    fn open(path: &Path) -> Result<Opened, Error> {
-        let mut core = Core::open(path)?;
-        let (width, height) = {
-            let video = core.info().video.as_ref().ok_or(Error::NoVideo)?;
-            (video.width, video.height)
-        };
-        let picture = Size::new(width, height);
-        // The first decode fits the picture to the window it will open; the
-        // first render corrects it for the title bar the window draws.
-        let (window_width, window_height) = window_size(picture);
-        let target = decode_target(Size::new(window_width, window_height), picture, true);
-        // Open the device only for a file with an audio stream, and let a
-        // missing one degrade to silent playback rather than failing the run
-        // (ADR 004). The terminal prints the same line before its screen
-        // changes.
-        let sink = if core.info().audio.is_some() {
-            match playback::open_sink() {
-                Ok(sink) => Some(sink),
-                Err(error) => {
-                    eprintln!("tmplay: {error}; continuing without sound");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        core.start(target, sink, false)?;
+    /// Opens the first playable item of a queue before a window exists, so a
+    /// missing file or codec is reported to the caller rather than in the tick
+    /// loop.
+    fn load(files: Vec<PathBuf>, options: Options, mut device: playback::Device) -> Result<Opened, Error> {
+        let item = open_item(
+            &files,
+            0,
+            true,
+            StartPlan {
+                content: None,
+                fit: true,
+                muted: options.muted,
+                start: options.start,
+            },
+            &mut device,
+            Duration::ZERO,
+        )?;
         Ok(Opened {
-            core,
-            title: title_for(path),
-            picture,
-            target,
+            core: Some(item.core),
+            files,
+            index: item.index,
+            looping: options.looping,
+            shuffle: options.shuffle,
+            muted: options.muted,
+            // The first open consumed `--start`; later items start at zero.
+            start: None,
+            device,
+            content: item.content,
+            title: item.title,
+            picture: item.picture,
+            target: item.target,
         })
+    }
+
+    /// Places a freshly started item in the window and resets the per-item
+    /// surface state: the picture, the OSD caches and the wall origin.
+    fn install(&mut self, item: OpenedItem) {
+        self.core = Some(item.core);
+        self.index = item.index;
+        self.title = item.title;
+        self.picture = item.picture;
+        self.target = item.target;
+        self.frame = None;
+        self.wall = Instant::now();
+        // The OSD shows the new item without waiting for a pointer move.
+        self.last_input = Instant::now();
+        self.osd_shown = false;
+        self.osd_tenths = 0;
+    }
+
+    /// Leaves the current item for `departure`. The device is returned before
+    /// the range check, so a queue that ends still hands its sink back. Returns
+    /// `true` when a new item started.
+    fn advance(&mut self, departure: Departure, cx: &mut Context<Self>) -> Result<bool, media::MediaError> {
+        if let Some(core) = self.core.take() {
+            self.device.restore(core.into_sink());
+        }
+        if self.shuffle && playback::starts_new_cycle(departure, self.index, self.files.len(), self.looping) {
+            playback::shuffle(&mut self.files);
+        }
+        let Some(next) = playback::advance(departure, self.index, self.files.len(), self.looping) else {
+            return Ok(false);
+        };
+        let plan = StartPlan {
+            content: Some(self.content),
+            fit: self.fit,
+            muted: self.muted,
+            start: self.start.take(),
+        };
+        match open_item(&self.files, next, self.looping, plan, &mut self.device, Duration::ZERO) {
+            Ok(item) => {
+                self.install(item);
+                cx.notify();
+                Ok(true)
+            }
+            Err(Error::Media(error)) => Err(error),
+            Err(Error::NoVideo) => Ok(false),
+        }
     }
 
     /// One tick at the window's wall clock. Returns `false` once the decoder
@@ -420,39 +600,55 @@ impl Player {
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let wall = self.wall.elapsed();
         let mut changed = false;
-        match self.core.tick(wall) {
-            Ok(Some(frame)) => {
-                if let Some(image) = render_image(&frame.image) {
-                    self.frame = Some(image);
+        let mut ended = false;
+
+        if let Some(core) = self.core.as_mut() {
+            match core.tick(wall) {
+                Ok(Some(frame)) => {
+                    if let Some(image) = render_image(&frame.image) {
+                        self.frame = Some(image);
+                    }
+                    changed = true;
                 }
-                changed = true;
+                Ok(None) => {}
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return false;
+                }
             }
-            Ok(None) => {}
-            Err(error) => {
+
+            // A device that failed after start degrades once to wall time; the
+            // core hands the warning back here exactly once.
+            if let Some(warning) = core.take_warning() {
+                self.notice = Some(warning);
+                cx.notify();
+            }
+
+            // The OSD shows a tenth of a second and its own visibility. Repaint
+            // only when one of those changes, so the 4 ms tick is not a redraw
+            // per frame.
+            let position = core.position(wall);
+            let visible = osd_visible(self.osd, core.paused(), self.help, self.last_input.elapsed());
+            let tenths = position.as_millis() / 100;
+            let visibility_changed = self.osd_shown != visible;
+            let tenth_changed = visible && self.osd_tenths != tenths;
+            self.osd_shown = visible;
+            self.osd_tenths = tenths;
+            if changed || visibility_changed || tenth_changed {
+                cx.notify();
+            }
+
+            ended = core.ended(wall);
+        }
+
+        if ended {
+            // The end of an item is the queue's decision, never the core's.
+            if let Err(error) = self.advance(Departure::End, cx) {
                 self.error = Some(error.to_string());
                 cx.notify();
                 return false;
             }
-        }
-
-        // A device that failed after start degrades once to wall time; the
-        // core hands the warning back here exactly once.
-        if let Some(warning) = self.core.take_warning() {
-            self.notice = Some(warning);
-            cx.notify();
-        }
-
-        // The OSD shows a tenth of a second and its own visibility. Repaint only
-        // when one of those changes, so the 4 ms tick is not a redraw per frame.
-        let position = self.core.position(wall);
-        let visible = osd_visible(self.osd, self.core.paused(), self.help, self.last_input.elapsed());
-        let tenths = position.as_millis() / 100;
-        let visibility_changed = self.osd_shown != visible;
-        let tenth_changed = visible && self.osd_tenths != tenths;
-        self.osd_shown = visible;
-        self.osd_tenths = tenths;
-        if changed || visibility_changed || tenth_changed {
-            cx.notify();
         }
         true
     }
@@ -489,17 +685,28 @@ impl Player {
             // The audio-only analyser is M10.7; the key exists so the map is
             // the whole set.
             Action::NextVisual => {}
-            // One file per window until the queue lands in M10.6.
-            Action::Next | Action::Previous => {}
+            Action::Next => self.navigate(Departure::Next, cx),
+            Action::Previous => self.navigate(Departure::Previous, cx),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
             Action::ToggleScale => self.fit = !self.fit,
             Action::ToggleStatus => self.osd = !self.osd,
             other => {
                 // Pause, mute, volume and the seeks are the core's.
-                let _unhandled = self.core.apply(other, self.wall.elapsed());
+                if let Some(core) = self.core.as_mut() {
+                    let _unhandled = core.apply(other, self.wall.elapsed());
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Moves to another item for an explicit key; a media error is shown in
+    /// place of the picture and stops the window.
+    fn navigate(&mut self, departure: Departure, cx: &mut Context<Self>) {
+        if let Err(error) = self.advance(departure, cx) {
+            self.error = Some(error.to_string());
+            cx.notify();
+        }
     }
 
     /// Opens or closes the help overlay. Opening pauses a playing file and
@@ -508,13 +715,17 @@ impl Player {
         if open == self.help {
             return;
         }
+        let paused = self.core.as_ref().is_some_and(Core::paused);
         if open {
-            self.resume_after_help = !self.core.paused();
-            if !self.core.paused() {
-                let _unhandled = self.core.apply(Action::TogglePause, self.wall.elapsed());
+            self.resume_after_help = !paused;
+            if !paused && let Some(core) = self.core.as_mut() {
+                let _unhandled = core.apply(Action::TogglePause, self.wall.elapsed());
             }
-        } else if self.resume_after_help && self.core.paused() {
-            let _unhandled = self.core.apply(Action::TogglePause, self.wall.elapsed());
+        } else if self.resume_after_help
+            && self.core.as_ref().is_some_and(Core::paused)
+            && let Some(core) = self.core.as_mut()
+        {
+            let _unhandled = core.apply(Action::TogglePause, self.wall.elapsed());
         }
         self.help = open;
         self.last_input = Instant::now();
@@ -524,6 +735,12 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The native caption follows the item; write it only when it changes.
+        if self.title != self.shown_title {
+            window.set_window_title(self.title.as_ref());
+            self.shown_title = self.title.clone();
+        }
+
         // The decoder must produce frames at the size the window shows. The
         // content area is the viewport in device pixels, minus the title bar
         // the application draws when it owns the chrome; a change retargets the
@@ -535,10 +752,13 @@ impl Render for Player {
             u32::from(viewport.width * scale),
             u32::from(px(content_height(window) as f32) * scale),
         );
+        self.content = content;
         let target = decode_target(content, self.picture, self.fit);
         if target != self.target {
             self.target = target;
-            self.core.set_target(target);
+            if let Some(core) = self.core.as_mut() {
+                core.set_target(target);
+            }
         }
 
         let picture = match &self.error {
@@ -595,8 +815,10 @@ impl Render for Player {
                 cx.notify();
             }));
 
-        if osd_visible(self.osd, self.core.paused(), self.help, self.last_input.elapsed()) {
-            screen = screen.child(self.osd(window));
+        if let Some(core) = self.core.as_ref()
+            && osd_visible(self.osd, core.paused(), self.help, self.last_input.elapsed())
+        {
+            screen = screen.child(self.osd(core, window));
         }
 
         // The banner sits over the picture, unlike `error`, which replaces it.
@@ -639,23 +861,27 @@ impl Render for Player {
 }
 
 impl Player {
-    /// The bottom overlay: state mark, position and duration, audio state, and a
-    /// progress bar. The bar's track and fill are integers; the only cast is at
-    /// `px(...)`, so no float operator enters this crate.
-    fn osd(&self, window: &Window) -> impl IntoElement {
-        let position = self.core.position(self.wall.elapsed());
-        let duration = self.core.info().duration;
+    /// The bottom overlay: the queue position, state mark, position and
+    /// duration, audio state, and a progress bar. The bar's track and fill are
+    /// integers; the only cast is at `px(...)`, so no float operator enters this
+    /// crate.
+    fn osd(&self, core: &Core, window: &Window) -> impl IntoElement {
+        let position = core.position(self.wall.elapsed());
+        let duration = core.info().duration;
 
-        let mark = if self.core.paused() { "||" } else { ">" };
-        let mut line = format!("{mark} {}", status::clock(position));
+        let mark = if core.paused() { "||" } else { ">" };
+        let mut line = queue_label(self.index, self.files.len()).unwrap_or_default();
+        line.push_str(mark);
+        line.push(' ');
+        line.push_str(&status::clock(position));
         if let Some(duration) = duration {
             line.push_str(" / ");
             line.push_str(&status::clock(duration));
         }
-        if self.core.muted() {
+        if core.muted() {
             line.push_str("  muted");
-        } else if self.core.volume() < 100 {
-            line.push_str(&format!("  vol:{}%", self.core.volume()));
+        } else if core.volume() < 100 {
+            line.push_str(&format!("  vol:{}%", core.volume()));
         }
 
         let viewport = u32::from(window.viewport_size().width);
@@ -936,5 +1162,58 @@ mod tests {
     #[test]
     fn a_path_without_a_name_is_the_whole_title() {
         assert_eq!(title_for(Path::new("/")).as_ref(), "/");
+    }
+
+    #[test]
+    fn the_osd_names_the_queue_position() {
+        assert_eq!(queue_label(1, 3).as_deref(), Some("2/3  "));
+        assert_eq!(queue_label(0, 3).as_deref(), Some("1/3  "));
+        assert_eq!(queue_label(0, 1), None, "one item needs no position");
+        assert_eq!(queue_label(0, 0), None, "an empty queue has no position");
+    }
+
+    const AV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
+    const TONE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
+
+    /// A device whose opener fails, so a load test never touches hardware.
+    fn no_device() -> playback::Device {
+        playback::Device::new(|| Err("no device".to_owned()))
+    }
+
+    #[test]
+    fn load_skips_an_audio_only_file_and_opens_the_next() {
+        let files = vec![PathBuf::from(TONE), PathBuf::from(AV)];
+        let opened = match Player::load(files, Options::default(), no_device()) {
+            Ok(opened) => opened,
+            Err(error) => panic!("the queue has a playable item: {error}"),
+        };
+
+        assert_eq!(opened.index, 1, "the audio-only first item was skipped");
+        assert_eq!(opened.title.as_ref(), "av.mp4");
+        assert!(opened.core.is_some(), "the video item was started");
+    }
+
+    #[test]
+    fn a_queue_with_no_video_stream_is_no_video() {
+        let files = vec![PathBuf::from(TONE)];
+        match Player::load(files, Options::default(), no_device()) {
+            Err(Error::NoVideo) => {}
+            Err(error) => panic!("expected NoVideo, got {error}"),
+            Ok(_) => panic!("an audio-only queue opened"),
+        }
+    }
+
+    #[test]
+    fn a_non_looping_search_does_not_wrap_past_an_audio_tail() {
+        let files = vec![PathBuf::from(AV), PathBuf::from(TONE)];
+        match find_playable(&files, 1, false) {
+            Err(Error::NoVideo) => {}
+            Err(error) => panic!("expected NoVideo, got {error}"),
+            Ok(_) => panic!("a non-looping search wrapped to the video"),
+        }
+        match find_playable(&files, 1, true) {
+            Ok((_, index, _)) => assert_eq!(index, 0, "the looping search wraps to the video"),
+            Err(error) => panic!("the looping search finds the video: {error}"),
+        }
     }
 }

@@ -565,7 +565,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         ));
     }
     if mode(cli.gui, cli.terminal, at_a_terminal(), window_possible) == Mode::Window {
-        return run_gui(path);
+        return run_gui(cli, path);
     }
     require_terminal()?;
     let fallback = terminal_size()?;
@@ -1532,8 +1532,33 @@ fn command_line_path(path: PathBuf) -> PathBuf {
     path
 }
 
-fn run_gui(path: &Path) -> Result<(), Failure> {
-    gpui_player::play(path).map_err(|error| Failure::new(1, error.to_string()))
+fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
+    use gpui_player::Options as PlayerOptions;
+    use playback::queue::Options as QueueOptions;
+
+    // The window takes the same queue as the terminal, so a directory walks the
+    // same way and a playlist expands the same way.
+    let Queue { files, warnings } = queue(
+        path,
+        QueueOptions {
+            depth: cli.depth,
+            shuffle: cli.shuffle,
+        },
+    )?;
+    for warning in warnings {
+        eprintln!("tmplay: {warning}");
+    }
+
+    gpui_player::play_queue(
+        files,
+        PlayerOptions {
+            looping: cli.r#loop,
+            shuffle: cli.shuffle,
+            muted: cli.mute,
+            start: cli.start,
+        },
+    )
+    .map_err(|error| Failure::new(1, error.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
