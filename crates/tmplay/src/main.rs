@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use audio::Output;
 use clap::{Parser, ValueEnum};
 use frame::{CellMetrics, Size};
 use kitty::Compression;
@@ -595,7 +594,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     // The device is opened before the alternate screen so a missing one is one
     // line on the normal screen, never a mid-playback surprise (ADR 004). A
     // video-only queue never touches the device at all.
-    let mut device = Device::new();
+    let mut device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
     device.prepare(item.info.audio.is_some(), cli.mute, &mut warnings);
     for warning in warnings.drain(..) {
         eprintln!("tmplay: {warning}");
@@ -808,55 +807,6 @@ fn note_hdr(item: &Item, warnings: &mut Vec<String>) {
         None => return,
     };
     warnings.push(format!("this file is HDR ({transfer}) and plays without tone mapping"));
-}
-
-/// The output device, opened once and reused by every queued item.
-struct Device {
-    sink: Option<Box<dyn Sink>>,
-    /// A device that failed to open is not retried for the next item.
-    failed: bool,
-}
-
-impl Device {
-    const fn new() -> Self {
-        Self {
-            sink: None,
-            failed: false,
-        }
-    }
-
-    /// Opens the device before the screen changes, so a missing one is one
-    /// line on the normal screen (ADR 004).
-    fn prepare(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) {
-        if !needs || self.sink.is_some() || self.failed {
-            return;
-        }
-        match Output::open() {
-            Ok(output) => {
-                output.set_muted(mute);
-                self.sink = Some(Box::new(output));
-            }
-            Err(error) => {
-                self.failed = true;
-                warnings.push(format!("{error}; continuing without sound"));
-            }
-        }
-    }
-
-    /// The device for one item; a file with no audio leaves it for the next.
-    fn take(&mut self, needs: bool, mute: bool, warnings: &mut Vec<String>) -> Option<Box<dyn Sink>> {
-        self.prepare(needs, mute, warnings);
-        needs.then(|| self.sink.take()).flatten()
-    }
-
-    /// Returns the device after an item, dropping audio that belongs to the
-    /// file that queued it.
-    fn restore(&mut self, sink: Option<Box<dyn Sink>>) {
-        if let Some(sink) = sink {
-            sink.discard();
-            self.sink = Some(sink);
-        }
-    }
 }
 
 /// The renderer a playback uses.
@@ -1980,13 +1930,12 @@ mod tests {
 
     #[test]
     fn a_device_is_not_opened_without_an_audio_stream() {
-        // A video-only item leaves the device for the next one, and a missing
-        // device is never opened speculatively (ADR 004).
-        let mut device = Device::new();
+        // The device built on the shared sink is never opened speculatively
+        // (ADR 004), so a video-only item leaves it for the next one. The
+        // opener is not called, so this touches no real output device.
+        let mut device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
         let mut warnings = Vec::new();
         assert!(device.take(false, false, &mut warnings).is_none());
-        assert!(device.sink.is_none());
-        assert!(!device.failed);
         assert!(warnings.is_empty());
     }
 

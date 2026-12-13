@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod core;
+pub mod device;
 pub mod feed;
 pub mod master;
 pub mod queue;
@@ -21,6 +22,7 @@ pub(crate) mod testing;
 
 pub use action::{Action, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
 pub use core::Core;
+pub use device::Device;
 pub use feed::Feed;
 pub use master::Master;
 pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};
