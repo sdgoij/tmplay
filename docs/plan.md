@@ -904,6 +904,8 @@ crates/
   media/                   decoder port, FFmpeg demux/decode thread      (M3–M4, done)
   audio/                   cpal output, ring, playhead clock         (M4, done)
   player/                  layout, renderers, pacing, demo, clock      (M2–M5, done)
+  playback/                playback core: clock, feed, actions, queue  (M10)
+  gpui_player/             the GPUI window front end                  (M10)
   tmplay/                  the binary: demo/probe/file playback     (M3–M5, done)
   testkit/                 fake terminal and PTY harness            (M2, dev)
 docs/
@@ -1003,24 +1005,366 @@ The pipeline is surface-independent, and a window is its second surface
 (ADR 010). GPUI 0.3 draws on all three platforms, so the front end is a crate
 rather than a rewrite.
 
-- `crates/gpui_player`: a window that drives `media` and gates frames with
-  `player`'s `Clock`; the picture is fitted with `frame::fit` against a 1280x720
-  cap (done).
-- `tmplay --gui`, `--terminal`, and the mode following the process when neither
-  is given (done).
-- Workspace toolchain 1.100.0 for GPUI's `DropGuard`; the Linux jobs install
-  GPUI's X11, Wayland and font packages (done).
-- Audio next: `Media::start(size, true)` and `audio::Output`, with the player's
-  audio clock as master (ADR 004), so both surfaces agree on time.
-- Then the shared surface: the same `Status` text and key bindings, `--start`,
-  `--loop`, playlists and `--stats`, drawn as GPUI elements instead of rows.
-- Then the surface work: a reusable texture ring instead of a `RenderImage` per
-  frame, a custom element or `wgpu` texture for 4K, resize without restarting
-  the decoder, HiDPI, fullscreen and accelerators.
-- Tests: `gpui`'s `TestAppContext` for the pts gate and the mode switch; the
-  window itself is host-gated like the PTY and audio-device cases, because a
-  runner has no GPU surface.
+Landed: `crates/gpui_player` opens a window, drives `media` and gates frames
+with `player`'s `Clock`; `--gui`, `--terminal` and the mode that follows the
+process; the toolchain and Linux packages GPUI needs; both display backends
+enabled; a window that names the file and draws its own title bar where GPUI
+says the application owns the chrome (`window_decorations()`), which is what
+gave WSLg a close button; and a static prefix that holds one archive set per
+target, so a shared `target/` no longer re-downloads FFmpeg on every host
+switch.
 
-Exit: `tmplay file.mkv --gui` plays a file with sound and seek on all three
-platforms; `tmplay file.mkv` in a terminal behaves exactly as it does today; the
-mode switch is unit-tested; CI is green with the new packages.
+The window still plays video and nothing else. The terminal has the rules the
+window lacks — sound and its clock, pause and seek, an OSD, a key map and an
+action vocabulary, queues and playlists, audio-only visualisation, resize —
+and the flags that select them. This milestone is those features and the one
+structural change they need: the playback loop moves out of the binary so two
+surfaces can run it.
+
+#### What is missing
+
+| Feature | Terminal | Window | Package |
+|---|---|---|---|
+| Quit, close | `q`, `Esc` | close button, last window closed | done |
+| Pause / resume | `Space`, `p` | — | M10.2 |
+| Seek ±1/±5/±10 s, 0–90 % | keys | — | M10.2 |
+| Volume, mute | `↑↓`, `m` | — | M10.3 |
+| Clock | audio playhead, wall fallback | wall only | M10.3 |
+| Sound | `audio::Output` + ring | — | M10.3 |
+| OSD: time, progress, state | status row | — | M10.2 |
+| Help | `?` | — | M10.1 |
+| Fit / stretch | `f` | fit only | M10.5 |
+| Fullscreen | the terminal is the screen | — | M10.4 |
+| Resize | `SIGWINCH` → `set_target` | — | M10.5 |
+| HiDPI | measured cells | logical size only | M10.5 |
+| Queues, playlists, `--loop` | M8 | one file | M10.6 |
+| Audio-only visualisation | M7 | — | M10.7 |
+| `--start`, `--mute`, `--shuffle`, `--depth`, `--viz`, `--scale` | yes | ignored | M10.9 |
+| Stats | `--stats` | — | M10.8 |
+| An error after open | status line, exit code | stderr, then exit | M10.9 |
+
+#### Package 0 — one playback core (`crates/playback`, new)
+
+ADR 001 deferred moving `Master`, `AudioFeed` and the loop
+"until a second front end (a future GUI or a library user) needs the loop
+without the CLI". That is now.
+
+A new crate rather than edges into `player`: ADR 001 kept `player` free of
+`media` and `audio` so its layout, renderer, clock and pacer cases need no
+FFmpeg and no device, and that inner loop is worth keeping. `playback` sits
+between the decoders and both surfaces:
+
+```text
+playback -> frame, player, media, audio
+tmplay, gpui-player -> playback
+```
+
+`player` keeps the pure half — `Clock`, `pacer`, `Status`, `Visualizer`,
+`layout` — and gains no edge. ADR 011 records the ring change and the action
+vocabulary below; ADR 001's amendment log points at it.
+
+- Move from `crates/tmplay/src/main.rs` into `playback`: `Master` (the audio
+  playhead or the wall clock), `AudioFeed` (ring top-up, analyser, first-chunk
+  base, discard, drained), `seek`, `toggle_pause`, `toggle_mute`,
+  `adjust_volume`, `degrade`, the size-checked frame poll, `stepped_volume`,
+  `clamp_position` and `analysis_horizon`.
+- Move `crates/tmplay/src/playlist.rs` into `playback::queue` unchanged. The
+  walk, the four readers and `advance` are already pure: no terminal, no
+  media.
+- Introduce the `Sink` port the device hides behind:
+
+  ```rust
+  pub trait Sink: Send {
+      fn push(&mut self, samples: &[f32]) -> usize;
+      fn buffered(&self) -> Duration;
+      fn play(&self) -> Result<(), AudioError>;
+      fn pause(&self) -> Result<(), AudioError>;
+      fn set_volume(&self, percent: u32);
+      fn set_muted(&self, muted: bool);
+      fn playhead(&self) -> Playhead;
+      fn take_failure(&self) -> Option<String>;
+  }
+  ```
+
+  `audio::Output` implements it; a `FakeSink` owning a sample counter and an
+  `AtomicU64` advances the playhead on demand, so the feed, the clock switch
+  and the degrade path are testable in CI, where there is no device.
+- `playback::Core` owns one open item and the clock. The wall time is an
+  argument, never an `Instant` inside: `frame(wall: Duration) -> Option<Frame>`,
+  `position(wall)`, `action(Action)`, `started(target)`, `finished()`,
+  `status(...)`. The surfaces supply `Instant::elapsed`; the tests supply
+  numbers. This is the same rule that makes `player::Clock` testable.
+- The terminal keeps its surface — layout, renderer, input reader, loop — and
+  delegates the rules. Every unit and PTY case is the acceptance test for the
+  move; none may be rewritten to fit it.
+- `playback::Action` is the vocabulary both surfaces speak:
+
+  ```rust
+  pub enum Action {
+      Quit, TogglePause, ToggleMute, VolumeUp, VolumeDown,
+      Seek(i64), SeekFraction(u8), NextVisual, ToggleScale, ToggleStatus,
+      ToggleFullscreen, Help, Next, Previous,
+  }
+  ```
+
+  `SEEK_STEP`, `SHORT_SEEK_STEP`, `LONG_SEEK_STEP` and `VOLUME_STEP` live with
+  it. `tmplay` keeps the terminal key parse that produces it; `gpui-player`
+  gains a GPUI one. Each adapter is a pure `key -> Option<Action>` function with
+  its own cases.
+
+Exit: `cargo test -p player` still builds without FFmpeg; `cargo test -p
+playback` runs the moved rules, the pure queue cases and the fake-sink cases;
+`just gate` and the PTY suite are green with no behaviour change in the
+terminal; `cargo tree -p player` names neither `media` nor `audio`.
+
+#### M10.1 — input, focus and actions
+
+- A `FocusHandle` on the view, tracked by the root (`track_focus`), focused on
+  open. A GPUI window without a focused view receives no keys; the first case
+  asserts a keystroke reaches `action_for` at all.
+- `action_for(&Keystroke) -> Option<Action>` maps the window's keys; the view
+  handles it with `on_key_down`. Key bindings are not registered with
+  `cx.bind_keys`: there is no menu to list them, and one pure map is easier to
+  test than a keymap plus listeners.
+- Mouse: click the picture toggles pause, double-click toggles fullscreen,
+  wheel seeks ±5 s, shift+wheel steps the volume, moving the pointer shows the
+  OSD and the cursor. `simulate_mouse_down` covers the first two.
+- The cursor hides after 2.5 s of no movement while playing (`set_cursor_style`
+  with `CursorStyle::None` over the picture's hitbox) and returns on the next
+  move or when paused.
+- `?` opens a help overlay listing the window's keys. The terminal's `HELP`
+  text stays in the binary because the two key maps differ; the window's is a
+  `const` in `gpui_player`.
+
+The window's keys, where they differ from the terminal:
+
+| Key | Action |
+|---|---|
+| `q`, `Ctrl+Q` (`Cmd+Q`), `Esc` | close the window |
+| `Esc` while fullscreen | leave fullscreen, do not close |
+| `Space`, `p`, click | pause / resume |
+| `←`, `→`, wheel | seek −5 s / +5 s |
+| `Shift+←`, `Shift+→` | seek −1 s / +1 s |
+| `j`, `l` | seek −10 s / +10 s |
+| `0`–`9` | seek to 0–90 % |
+| `↑`, `↓`, shift+wheel | volume ±5 % |
+| `m` | mute |
+| `v` | cycle the audio visualisation |
+| `f` | toggle fit / stretch |
+| `F`, double-click | toggle fullscreen |
+| `s` | toggle the OSD |
+| `<`, `>`, PageUp, PageDown | previous / next item |
+| `?` | help overlay |
+
+`c`, `[`, `]`, `--protocol`, `--encode`, `--compress`, `--cell-size` and
+`--no-alt-screen` stay terminal-only and conflict with `--gui` in clap.
+
+Exit: the pure map has a case per binding and rejects an unbound key; a
+simulated `space` toggles pause and `escape` closes the window in
+`TestAppContext`; `?` draws the overlay and `?` again closes it.
+
+#### M10.2 — pause, seek and the OSD
+
+- `Core` applies pause to both clocks and, once sound lands, to the device;
+  the picture stays on the frame the clock reached, and a paused window does
+  not decode.
+- A seek is one rule for both surfaces: discard queued audio, reset the base,
+  `media.seek`, set the clock, drop the pending frame. The steps come from the
+  shared constants and the target is `clamp_position` (already moved), so `9`
+  never lands past the end.
+- The OSD is a bottom overlay: elapsed and duration via the terminal's
+  `mm:ss.t` formatter (moved to `pub fn status::clock`), a progress bar, a
+  pause or play mark, the volume when below 100 %, and the visualisation name
+  for an audio-only file. It auto-hides 2.5 s after the last input while
+  playing, stays visible while paused, and `s` hides it for good.
+- Scaling rules stay integer: the bar's fill is a per-mille computed with
+  `u64` arithmetic (`elapsed.as_nanos() * 1000 / duration.as_nanos()`) and the
+  one cast to `f32` is at `px(...)`. `player::Status` gains
+  `progress_permille()`, tested at 0, mid, end and with no duration. A click or
+  drag maps to a position with a pure function; no float operator enters the
+  workspace.
+- `--start` seeds the first position (M10.6 wires the flag; the seek is here).
+
+Exit: space freezes the picture and the clock together and space resumes from
+it; `6` seeks to 60 % and clamps at the end; the OSD shows `00:12 / 03:45` with
+a proportional bar; the progress and click-mapping cases are pure; `s` hides
+and shows it.
+
+#### M10.3 — sound and the master clock
+
+- `run_gui` opens `audio::Output` before the window when the first item has an
+audio stream, exactly as `run_file` opens it before the alternate screen. A
+failed device prints one warning and plays silently on the wall clock; it does
+not fail the run — the terminal's rule.
+- `Core` tops the ring up to `AUDIO_HIGH` every tick, audio before video, and
+  the first chunk after `start` or a seek sets the clock base (ADR 004). With a
+  device the master is the playhead; without one it is the wall clock; a device
+  lost mid-playback degrades once, from the position it reached.
+- Pause stops the device and the clock; resume restarts both from the same
+  position. Seek discards the ring so the old position is never heard.
+- Volume and mute act on the device and on the OSD; `--mute` starts muted. A
+  volume step unmutes, because a change nobody hears is not a control.
+- The audio-only analyser is fed from the same chunks (M10.7 uses it).
+
+Exit: a file with sound plays with the playhead as master and both surfaces
+agree on time; pausing silences and freezes; seeking never plays pre-seek
+audio; killing the device mid-file leaves the picture running on wall time
+with one warning; `FakeSink` cases cover the base, the bound, the discard and
+the degrade; `cargo test -p audio` and `just test-device` pass on a host with a
+device.
+
+#### M10.4 — fullscreen and the window's own chrome
+
+- `F` and a double-click call `window.toggle_fullscreen()`; `is_fullscreen()`
+  hides the custom title bar (the `Decorations::Client` bar from ADR 010) and
+  the OSD after the idle timeout. `Esc` leaves fullscreen first and closes only
+  when already windowed.
+- The title bar's double-click calls `window.zoom_window()`, the platform
+  maximise. The drag and close regions stay as they are.
+- A client-side window has no frame to grab on Linux, so the picture's edges
+  become resize handles: eight zones, each `on_mouse_down` →
+  `window.start_window_resize(ResizeEdge::…)` with the matching cursor. The
+  edge under a point is a pure function (`edge_at(point, area, margin)`), so
+  the geometry is tested without a window.
+- `WindowOptions::inactive_frame_interval` is set so an unfocused window does
+  not fall to 30 fps (GPUI's default); a player's cadence is the stream's
+  whether or not it has focus.
+
+Exit: fullscreen entered and left with `F` and with a double-click on Windows,
+WSLg and macOS; the title bar and OSD are absent in fullscreen; `Esc` leaves
+fullscreen without quitting; a window on Linux can be resized by its edges; the
+edge cases pin corners and edges and leave the middle alone.
+
+#### M10.5 — fit, stretch, resize and HiDPI
+
+- `player::layout::Scale` selects `ObjectFit::Contain` (fit) or `Fill`
+  (stretch); `f` cycles it and `--scale` seeds it.
+- Resize: `cx.observe_window_bounds` records a new viewport, and the next tick
+  calls `media.set_target(frame::fit(target, picture, scale))`. The decoder
+  keeps running; frames decoded at the old size are dropped by the existing
+  size check. The target is the viewport in device pixels:
+  `window.viewport_size() * window.scale_factor()`, a `Pixels * f32` through
+  GPUI's own `Mul`, so no float operator appears in this workspace.
+- `--max-pixels` still caps the decode target (default 1 000 000), so a 4K file
+  in a small window does not decode 4K; `--max-pixels 0` removes the cap.
+  `target(viewport, picture, scale, max_pixels)` is one pure function with the
+  contain, fill, cap and HiDPI cases.
+- The initial window size stays `frame::fit` against 1280×720 (ADR 010), now
+  also seeding the first decode target.
+
+Exit: resizing the window refits the picture within a frame or two without
+restarting the decoder; on a 2× display the decode target follows the device
+pixels; `f` stretches without a rebuild; the pure target cases cover both
+scales, the cap and a degenerate viewport.
+
+#### M10.6 — queues, playlists and the flags that build them
+
+- `run_gui` takes the same `Queue` as `run_file`: a directory walks with
+  `--depth`, a named M3U/M3U8/PLS/XSPF/WPL expands, `--shuffle` orders it and
+  `--loop` cycles it. The queue code moves to `playback::queue` in Package 0,
+  so both surfaces share it rather than reimplementing the walk.
+- A finished item advances to the next and wraps with `<`/`>`;
+  `starts_new_cycle` decides when a looped queue is shuffled again. `--start`
+  applies to the first item only.
+- One device is opened for the queue and reused between items; the renderer is
+  reconfigured (target, scale) for each item's aspect ratio. The window title
+  follows the item and the OSD shows `2/5` when there is more than one.
+
+Exit: `tmplay --gui <dir>` plays the queue and `>`/`<` move through it;
+`--loop` cycles and reshuffles only at the boundary; `--start` lands the first
+item; the M8 queue cases pass unchanged under `cargo test -p playback`; the
+window title changes with the item.
+
+#### M10.7 — audio-only files and visualisations
+
+- A file with no video stream renders `player::Visualizer` frames from the
+  analyser at `--fps`, with `v` cycling the modes and `--viz` the start. Cover
+  art comes from `Media::take_cover`; the cover mode is in the cycle only when
+  the file has artwork, as in the terminal.
+- The window opens square (`720×720`) for an audio-only file, since there is no
+  picture aspect to follow; a resize is handled by the same target rule with a
+  square source.
+
+Exit: `tmplay --gui song.flac` plays the spectrum with sound, `v` cycles to the
+scope and back, a file with artwork reaches the cover mode, and no video frame
+is requested.
+
+#### M10.8 — frame delivery, pacing and stats
+
+- The tick stays 4 ms, but it notifies the view only when the shown frame or
+  the OSD changed, so an idle window is not repainting 250 times a second.
+- One conversion per shown frame: RGB24 → BGRA into the `RenderImage` the view
+  draws. The reusable texture ring is deferred: it needs a custom element and
+  is only worth its risk when a 4K measurement says the copy dominates. The
+  measurement goes in `docs/perf.md` either way.
+- `--stats` adds an overlay with frames shown, frames dropped, the decode
+  target and the tick rate, and prints the terminal's summary line on close.
+
+Exit: a 1080p60 fixture holds its rate with fewer than 5 % dropped frames on
+the development host; `--stats` shows counters that match the terminal's for
+the same file; a 4K measurement is recorded before the ring is proposed.
+
+#### M10.9 — errors, CLI parity and documentation
+
+- Every `Cli` flag either applies to the window or `conflicts_with("gui")`
+  with a message that says it is terminal-only. Applied: `--start`, `--mute`,
+  `--loop`, `--shuffle`, `--depth`, `--scale`, `--viz`, `--max-pixels`,
+  `--no-status` (the OSD starts hidden), `--fps` (visualisations only),
+  `--stats`. Rejected: `--protocol`, `--encode`, `--compress`, `--cell-size`,
+  `--no-alt-screen`.
+- A failure after the window opens (a decode error, a lost item, an empty
+  queue) draws an in-window message with the window's close button instead of
+  only stderr, and the exit code follows the terminal's mapping (media 4,
+  no stream 5, and so on). A launch failure still prints before any window.
+- Documentation: the README's window section gains the key map and the flag
+  table; ADR 011 and ADR 001's amendment log record the ring; CONTRIBUTING's
+  crate table gains `playback` and `gpui_player`; the manual matrix (Windows,
+  WSLg, macOS: fullscreen, sound, resize, keys) becomes an agent skill beside
+  `terminal-testing`.
+
+Exit: every flag on `Cli` is handled and the rejected ones say why; a corrupt
+file mid-queue shows the message and closes with the terminal's code; the
+README, ADRs and skill describe what is there.
+
+#### Tests
+
+| Layer | What it pins | Where |
+|---|---|---|
+| Pure rules | actions per key, seek steps and clamp, volume stepping, progress per-mille, click-to-position, resize edge, decode target | `playback`, `player`, `gpui-player` unit cases |
+| Core with fakes | clock base and switch, ring bound and discard, degrade, pause/resume, seek flush | `playback` with `FakeSink` and committed fixtures |
+| View | focus, keystroke → action, mouse click/double-click, OSD visibility, fullscreen chrome | `TestAppContext` (`simulate_keystroke`, `simulate_mouse_down`) |
+| Host-gated | a real window, a real device, fullscreen, HiDPI | ignored cases on a developer host, like the PTY and device suites |
+| Regression | the terminal behaves exactly as before | the existing PTY suite, untouched |
+
+`gpui`'s `test-support` feature and `gpui_platform`'s are enabled as
+dev-dependencies only; they add no production code. `cargo test -p player`
+must still run without FFmpeg; `cargo test -p playback` and `-p gpui-player`
+link the prefix, like `media`'s cases do.
+
+#### Risks
+
+| Risk | Mitigation |
+|---|---|
+| GPUI 0.3's API moves under us | pin `=0.3.0`, keep every GPUI type inside `gpui-player`, and record a fork in an ADR before taking one |
+| Keys never reach the view | an explicit focus handle, focused on open, with a case that asserts the keystroke path |
+| CI and WSLg have no usable device | the `Sink` port with a fake; the degrade path keeps video playing; the real device is a host-gated suite |
+| Fullscreen differs per compositor | call the platform's toggle, keep chrome decisions behind `is_fullscreen()` and `Decorations`, test the manual matrix |
+| A 4K copy per frame costs more than the decode | measure first (`docs/perf.md`); the ring is a follow-up only if the numbers ask for it |
+| Integer geometry erodes in the OSD | per-mille arithmetic in `u64`, one cast at `px(...)`, no float operators |
+| A second window or a second instance | one window per process, as the terminal has one session; a second launch is a second process |
+
+#### Open questions
+
+- Should `q` close the window, or is it only for the terminal? Current
+  answer: yes, and `Esc`/`Cmd+Q` do too; there is no text input to steal it.
+- OSD auto-hide timeout: 2.5 s is the proposal; the field test may prefer 2 s.
+- Does the window remember its geometry between runs? Deferred; it needs a
+  config file, which the project has no other use for yet.
+- Is `--fps` meaningful in a window? Current answer: only for the audio-only
+  visualisation, whose frames the clock does not pace.
+
+Exit: `tmplay file.mkv --gui` plays a file with sound, pause, seek, volume,
+fullscreen and a queue on all three platforms, with the terminal's behaviour
+unchanged; the mode switch, the action maps, the clock rules and the OSD
+formatting are unit-tested; the host-gated cases cover the window itself; CI is
+green, and the README, the ADRs and the crate table describe the result.
