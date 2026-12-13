@@ -1556,6 +1556,8 @@ fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
             shuffle: cli.shuffle,
             muted: cli.mute,
             start: cli.start,
+            viz: cli.viz.into(),
+            fps: cli.fps,
         },
     )
     .map_err(|error| Failure::new(1, error.to_string()))

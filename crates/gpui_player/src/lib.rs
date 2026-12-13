@@ -22,6 +22,7 @@ use gpui::{
 };
 use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
 use player::status;
+use player::visual::{Mode, Visualizer};
 
 /// How often the view looks for a frame. The decoder paces the stream; this is
 /// only how late a frame can be noticed.
@@ -69,15 +70,12 @@ const HELP: &[&str] = &[
 pub enum Error {
     /// The file, its streams or its codec failed.
     Media(media::MediaError),
-    /// The container has no video stream, so there is nothing to draw.
-    NoVideo,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Media(error) => write!(formatter, "{error}"),
-            Self::NoVideo => write!(formatter, "the file has no video stream"),
         }
     }
 }
@@ -91,7 +89,6 @@ impl From<media::MediaError> for Error {
 }
 
 /// How a queue of files plays in the window.
-#[derive(Default)]
 pub struct Options {
     /// Wrap from the last item back to the first.
     pub looping: bool,
@@ -101,6 +98,23 @@ pub struct Options {
     pub muted: bool,
     /// The position the first item opens at.
     pub start: Option<Duration>,
+    /// The visualisation an audio-only item starts in.
+    pub viz: Mode,
+    /// The rate an audio-only item's visualisation is drawn at.
+    pub fps: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            looping: false,
+            shuffle: false,
+            muted: false,
+            start: None,
+            viz: Mode::Spectrum,
+            fps: 30,
+        }
+    }
 }
 
 /// Opens `files` in a window and returns when the window closes. The queue is
@@ -340,6 +354,12 @@ struct OpenedItem {
     target: Size,
     /// The content area `target` was fitted into.
     content: Size,
+    /// The audio-only visualisation, `None` when the item has video.
+    visual: Option<Visualizer>,
+    /// The rate an audio-only item draws at.
+    fps: u32,
+    /// The mode an audio-only item starts in.
+    viz: Mode,
 }
 
 /// A queue with its first item loaded before the window opens.
@@ -356,6 +376,9 @@ struct Opened {
     title: SharedString,
     picture: Size,
     target: Size,
+    visual: Option<Visualizer>,
+    fps: u32,
+    viz: Mode,
 }
 
 impl Opened {
@@ -375,6 +398,11 @@ impl Opened {
             shown_title: title,
             picture: self.picture,
             target: self.target,
+            visual: self.visual,
+            fps: self.fps,
+            viz: self.viz,
+            visual_tick: 0,
+            next_visual: Duration::ZERO,
             focus: cx.focus_handle(),
             fit: true,
             frame: None,
@@ -392,53 +420,39 @@ impl Opened {
 }
 
 /// How an item opens: the decode rectangle, the inherited fit and mute state,
-/// and the `--start` position.
+/// the `--start` position, and the visualisation settings.
 struct StartPlan {
     content: Option<Size>,
     fit: bool,
     muted: bool,
     start: Option<Duration>,
+    viz: Mode,
+    fps: u32,
 }
 
-/// Opens the first playable item at or after `start_index`, skipping files with
-/// no video stream. When `wrap` is set the search wraps through the queue; when
-/// it is not, an audio-only tail ends the search with [`Error::NoVideo`] rather
-/// than replaying the head.
-fn find_playable(files: &[PathBuf], start_index: usize, wrap: bool) -> Result<(Core, usize, Size), Error> {
-    let total = files.len();
-    let mut index = start_index;
-    for _ in 0..total {
-        let core = Core::open(&files[index])?;
-        let picture = core
-            .info()
-            .video
-            .as_ref()
-            .map(|video| Size::new(video.width, video.height));
-        match picture {
-            Some(picture) => return Ok((core, index, picture)),
-            None => {
-                eprintln!("tmplay: {} has no video stream; skipping", files[index].display());
-                match playback::advance(Departure::End, index, total, wrap) {
-                    Some(next) => index = next,
-                    None => break,
-                }
-            }
-        }
-    }
-    Err(Error::NoVideo)
-}
-
-/// Starts one playable item: fits the decoder to the content area, takes the
-/// shared device, and applies `--start` once.
+/// Starts one item: opens the file, fits the decoder to the content area, takes
+/// the shared device, and applies `--start` once. A file with no video stream
+/// opens as an audio-only visualisation rather than being skipped.
 fn open_item(
     files: &[PathBuf],
-    start_index: usize,
-    wrap: bool,
+    index: usize,
     plan: StartPlan,
     device: &mut playback::Device,
     wall: Duration,
 ) -> Result<OpenedItem, Error> {
-    let (mut core, index, picture) = find_playable(files, start_index, wrap)?;
+    let mut core = Core::open(&files[index])?;
+    let picture = core
+        .info()
+        .video
+        .as_ref()
+        .map_or(Size::new(720, 720), |video| Size::new(video.width, video.height));
+    // The cover is taken at open, before the decoder moves: only an audio-only
+    // item draws it. A file with video keeps `None`.
+    let visual = if core.info().video.is_none() {
+        Some(Visualizer::with_cover(plan.viz, core.take_cover()))
+    } else {
+        None
+    };
     let content = plan.content.unwrap_or_else(|| {
         let (width, height) = window_size(picture);
         Size::new(width, height)
@@ -461,6 +475,9 @@ fn open_item(
         picture,
         target,
         content,
+        visual,
+        fps: plan.fps,
+        viz: plan.viz,
     })
 }
 
@@ -487,6 +504,16 @@ struct Player {
     /// The rectangle the decoder is currently producing. A resize that changes
     /// it only retargets the decoder; it never restarts it.
     target: Size,
+    /// The audio-only visualisation; `None` for a file with video.
+    visual: Option<Visualizer>,
+    /// The rate the visualisation draws at.
+    fps: u32,
+    /// The mode a newly opened audio-only item starts in.
+    viz: Mode,
+    /// The frame index the visualisation draws; it drives the scan line.
+    visual_tick: u64,
+    /// The wall time the next visualisation frame is due.
+    next_visual: Duration,
     /// Receives the keys while the picture has focus.
     focus: FocusHandle,
     /// `true` draws the whole picture (contain), `false` stretches it (fill).
@@ -522,12 +549,13 @@ impl Player {
         let item = open_item(
             &files,
             0,
-            true,
             StartPlan {
                 content: None,
                 fit: true,
                 muted: options.muted,
                 start: options.start,
+                viz: options.viz,
+                fps: options.fps,
             },
             &mut device,
             Duration::ZERO,
@@ -546,6 +574,9 @@ impl Player {
             title: item.title,
             picture: item.picture,
             target: item.target,
+            visual: item.visual,
+            fps: item.fps,
+            viz: item.viz,
         })
     }
 
@@ -557,6 +588,12 @@ impl Player {
         self.title = item.title;
         self.picture = item.picture;
         self.target = item.target;
+        self.visual = item.visual;
+        self.fps = item.fps;
+        self.viz = item.viz;
+        // The first visualisation frame draws at once.
+        self.visual_tick = 0;
+        self.next_visual = Duration::ZERO;
         self.frame = None;
         self.wall = Instant::now();
         // The OSD shows the new item without waiting for a pointer move.
@@ -583,15 +620,16 @@ impl Player {
             fit: self.fit,
             muted: self.muted,
             start: self.start.take(),
+            viz: self.viz,
+            fps: self.fps,
         };
-        match open_item(&self.files, next, self.looping, plan, &mut self.device, Duration::ZERO) {
+        match open_item(&self.files, next, plan, &mut self.device, Duration::ZERO) {
             Ok(item) => {
                 self.install(item);
                 cx.notify();
                 Ok(true)
             }
             Err(Error::Media(error)) => Err(error),
-            Err(Error::NoVideo) => Ok(false),
         }
     }
 
@@ -615,6 +653,40 @@ impl Player {
                     self.error = Some(error.to_string());
                     cx.notify();
                     return false;
+                }
+            }
+
+            // An audio-only item draws the visualisation at `--fps`; `core.tick`
+            // above only fed the analyser and advanced the audio clock, so the
+            // picture comes from here. A video item leaves `visual` `None`.
+            if !core.paused()
+                && wall >= self.next_visual
+                && let Some(visual) = self.visual.as_mut()
+            {
+                let interval = Duration::from_nanos(1_000_000_000 / u64::from(self.fps.max(1)));
+                let (bands, wave) = core.analysis();
+                match visual.render(self.target, bands, &wave, self.visual_tick) {
+                    Ok(frame) => {
+                        if let Some(image) = render_image(&frame) {
+                            self.frame = Some(image);
+                        }
+                        self.visual_tick = self.visual_tick.wrapping_add(1);
+                        // Coalesce missed deadlines rather than drawing
+                        // faster than `--fps` to catch up.
+                        self.next_visual = self
+                            .next_visual
+                            .checked_add(interval)
+                            .unwrap_or_else(|| wall + interval);
+                        if self.next_visual < wall {
+                            self.next_visual = wall;
+                        }
+                        changed = true;
+                    }
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        cx.notify();
+                        return false;
+                    }
                 }
             }
 
@@ -682,9 +754,12 @@ impl Player {
                 return;
             }
             Action::Help => self.set_help(!self.help, cx),
-            // The audio-only analyser is M10.7; the key exists so the map is
-            // the whole set.
-            Action::NextVisual => {}
+            // Cycle the audio-only visualisation; a video item has none.
+            Action::NextVisual => {
+                if let Some(visual) = self.visual.as_mut() {
+                    visual.next_mode();
+                }
+            }
             Action::Next => self.navigate(Departure::Next, cx),
             Action::Previous => self.navigate(Departure::Previous, cx),
             Action::ToggleFullscreen => window.toggle_fullscreen(),
@@ -882,6 +957,9 @@ impl Player {
             line.push_str("  muted");
         } else if core.volume() < 100 {
             line.push_str(&format!("  vol:{}%", core.volume()));
+        }
+        if let Some(visual) = &self.visual {
+            line.push_str(&format!("  viz:{}", visual.mode().name()));
         }
 
         let viewport = u32::from(window.viewport_size().width);
@@ -1181,39 +1259,39 @@ mod tests {
     }
 
     #[test]
-    fn load_skips_an_audio_only_file_and_opens_the_next() {
+    fn an_audio_only_file_opens_with_a_visualiser() {
+        let opened = match Player::load(vec![PathBuf::from(TONE)], Options::default(), no_device()) {
+            Ok(opened) => opened,
+            Err(error) => panic!("an audio-only file opens: {error}"),
+        };
+
+        assert!(opened.visual.is_some(), "the visualisation is the picture");
+        assert_eq!(opened.picture, Size::new(720, 720), "there is no aspect to follow");
+        assert_eq!(opened.title.as_ref(), "tone.flac");
+        assert!(opened.core.is_some(), "the analyser was started");
+    }
+
+    #[test]
+    fn a_video_file_opens_without_a_visualiser() {
+        let opened = match Player::load(vec![PathBuf::from(AV)], Options::default(), no_device()) {
+            Ok(opened) => opened,
+            Err(error) => panic!("the video file opens: {error}"),
+        };
+
+        assert!(opened.visual.is_none(), "the video is the picture");
+        assert_eq!(opened.title.as_ref(), "av.mp4");
+    }
+
+    #[test]
+    fn a_queue_keeps_an_audio_item_first() {
         let files = vec![PathBuf::from(TONE), PathBuf::from(AV)];
         let opened = match Player::load(files, Options::default(), no_device()) {
             Ok(opened) => opened,
-            Err(error) => panic!("the queue has a playable item: {error}"),
+            Err(error) => panic!("the first item opens: {error}"),
         };
 
-        assert_eq!(opened.index, 1, "the audio-only first item was skipped");
-        assert_eq!(opened.title.as_ref(), "av.mp4");
-        assert!(opened.core.is_some(), "the video item was started");
-    }
-
-    #[test]
-    fn a_queue_with_no_video_stream_is_no_video() {
-        let files = vec![PathBuf::from(TONE)];
-        match Player::load(files, Options::default(), no_device()) {
-            Err(Error::NoVideo) => {}
-            Err(error) => panic!("expected NoVideo, got {error}"),
-            Ok(_) => panic!("an audio-only queue opened"),
-        }
-    }
-
-    #[test]
-    fn a_non_looping_search_does_not_wrap_past_an_audio_tail() {
-        let files = vec![PathBuf::from(AV), PathBuf::from(TONE)];
-        match find_playable(&files, 1, false) {
-            Err(Error::NoVideo) => {}
-            Err(error) => panic!("expected NoVideo, got {error}"),
-            Ok(_) => panic!("a non-looping search wrapped to the video"),
-        }
-        match find_playable(&files, 1, true) {
-            Ok((_, index, _)) => assert_eq!(index, 0, "the looping search wraps to the video"),
-            Err(error) => panic!("the looping search finds the video: {error}"),
-        }
+        assert_eq!(opened.index, 0, "the audio-only first item is not skipped");
+        assert!(opened.visual.is_some(), "the first item is the visualisation");
+        assert_eq!(opened.title.as_ref(), "tone.flac");
     }
 }
