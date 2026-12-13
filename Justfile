@@ -32,9 +32,10 @@ _ffmpeg:
 default:
     @just --list
 
-# Run the window front end instead of this terminal.
-gui *args: _ffmpeg
-    {{cargo}} run --release -p tmplay -- --gui {{args}}
+# Run the window front end instead of this terminal. The file is quoted like
+# `play`'s: `sh` reads an unquoted `D:\path` as escapes.
+gui file *args: _ffmpeg
+    {{cargo}} run --release -p tmplay -- --gui {{quote(file)}} {{args}}
 
 # What building the static FFmpeg prefix needs on this host, and what is missing.
 doctor:

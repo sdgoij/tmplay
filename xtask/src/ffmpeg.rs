@@ -980,6 +980,21 @@ mod tests {
         assert!(checked > 0, "no recipe runs cargo, so the scan proves nothing");
     }
 
+    /// `sh` reads an unquoted `D:\downloads\file.mkv` as escape sequences, so
+    /// the player was asked for `D:downloadsfile.mkv`. `play` quotes its file;
+    /// `gui` passed its arguments through raw until it learned to as well.
+    #[test]
+    fn the_window_recipe_quotes_the_file_it_opens() {
+        let gui = recipe_blocks(include_str!("../../Justfile"))
+            .into_iter()
+            .find(|(name, _, _)| name == "gui")
+            .expect("a `gui` recipe");
+        assert!(
+            gui.2.contains("quote(file)"),
+            "`just gui` hands its file to sh unquoted, so a Windows path loses its backslashes"
+        );
+    }
+
     /// The Justfile's recipes: name, declared dependencies and body. A recipe
     /// header starts in the first column and ends at a `:`; assignments and
     /// `set` lines also hold a colon and are skipped, and an indented line
