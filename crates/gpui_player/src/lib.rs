@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Size};
 use gpui::{
-    App, AsyncApp, Bounds, ClickEvent, Context, Decorations, FocusHandle, ImageSource, KeyDownEvent, Keystroke,
-    MouseButton, MouseMoveEvent, ObjectFit, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, rgba, size,
+    App, AsyncApp, Bounds, ClickEvent, Context, CursorStyle, Decorations, FocusHandle, ImageSource, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, ResizeEdge,
+    ScrollDelta, ScrollEvent, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img,
+    prelude::*, px, rgba, size,
 };
 use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
 use player::status;
@@ -39,6 +40,8 @@ const OSD_BAR_MAX: u32 = 720;
 /// The measured height of the client title bar (`py_2` plus `text_sm`), so the
 /// drawn bar and the content height below it agree and the OSD is not clipped.
 const TITLE_BAR_HEIGHT: u64 = 31;
+/// How close to the picture's edge a press must be to grab a resize handle.
+const RESIZE_MARGIN: f32 = 6.0;
 /// The window's key map, shown by `?`. It differs from the terminal's, so it is
 /// a `const` here rather than the binary's help panel.
 const HELP: &[&str] = &[
@@ -165,6 +168,9 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
                     title: Some(title.clone()),
                     ..Default::default()
                 }),
+                // A player's cadence is the stream's, whether or not it has
+                // focus; do not fall to GPUI's default 30 fps while inactive.
+                inactive_frame_interval: None,
                 ..Default::default()
             },
             {
@@ -233,6 +239,36 @@ fn content_height(window: &Window) -> u64 {
         viewport.saturating_sub(TITLE_BAR_HEIGHT)
     } else {
         viewport
+    }
+}
+
+/// Which resize edge or corner `point` (relative to the picture area) is
+/// within `margin` of. Corners win over edges; the middle is `None`.
+fn edge_at(point: Point<Pixels>, area: gpui::Size<Pixels>, margin: Pixels) -> Option<ResizeEdge> {
+    let left = point.x < margin;
+    let right = point.x >= area.width - margin;
+    let top = point.y < margin;
+    let bottom = point.y >= area.height - margin;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(ResizeEdge::BottomRight),
+        (_, _, true, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, true, _, _) => Some(ResizeEdge::Right),
+        _ => None,
+    }
+}
+
+/// The cursor a resize edge shows: the axis, or both axes at a corner.
+fn cursor_for(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
     }
 }
 
@@ -426,6 +462,7 @@ impl Opened {
             help: false,
             resume_after_help: false,
             last_input: Instant::now(),
+            hover_edge: None,
             osd_shown: false,
             osd_tenths: 0,
         }
@@ -551,6 +588,8 @@ struct Player {
     resume_after_help: bool,
     /// When the last mouse or key input arrived; the OSD's idle clock.
     last_input: Instant,
+    /// The resize edge the pointer is over, or `None`; it drives the cursor.
+    hover_edge: Option<ResizeEdge>,
     /// The OSD visibility at the last tick, so an unchanged one does not notify.
     osd_shown: bool,
     /// The tenth of a second the OSD last showed, for the same reason.
@@ -887,14 +926,39 @@ impl Render for Player {
         let draws_chrome = app_draws_chrome(window);
         let content_height = content_height(window);
 
+        // The picture's rectangle in window coordinates, so a press near an edge
+        // can grab a resize handle. On a client-decorated window the picture
+        // sits below the drawn title bar; otherwise it fills the window.
+        let viewport_size = window.viewport_size();
+        let screen_height = px(content_height as f32);
+        let screen_origin = Point::new(px(0.0), px(if draws_chrome { TITLE_BAR_HEIGHT as f32 } else { 0.0 }));
+        let screen_area = gpui::Size::new(viewport_size.width, screen_height);
+
         let mut screen = div()
             .relative()
             .w_full()
-            .h(px(content_height as f32))
+            .h(screen_height)
             .bg(gpui::black())
             .child(picture)
             .id("picture")
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_this, event: &MouseDownEvent, window, _cx| {
+                    if app_draws_chrome(window)
+                        && let Some(edge) = edge_at(event.position - screen_origin, screen_area, px(RESIZE_MARGIN))
+                    {
+                        window.start_window_resize(edge);
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // A press on a resize handle is a resize, not a pause or a
+                // fullscreen toggle.
+                if app_draws_chrome(window)
+                    && edge_at(event.position() - screen_origin, screen_area, px(RESIZE_MARGIN)).is_some()
+                {
+                    return;
+                }
                 if event.click_count() >= 2 {
                     this.handle(Action::ToggleFullscreen, window, cx);
                 } else {
@@ -906,7 +970,10 @@ impl Render for Player {
                     this.handle(action, window, cx);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, _window, cx| {
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                this.hover_edge = app_draws_chrome(window)
+                    .then(|| edge_at(event.position - screen_origin, screen_area, px(RESIZE_MARGIN)))
+                    .flatten();
                 this.last_input = Instant::now();
                 cx.notify();
             }));
@@ -920,6 +987,13 @@ impl Render for Player {
         // The banner sits over the picture, unlike `error`, which replaces it.
         if let Some(notice) = &self.notice {
             screen = screen.child(self.notice_banner(notice));
+        }
+
+        // Show a resize cursor while the pointer is over a handle. `hover_edge`
+        // is only set when the application draws the chrome, so a native frame
+        // keeps its own cursors.
+        if let Some(edge) = self.hover_edge {
+            screen = screen.cursor(cursor_for(edge));
         }
 
         // GPUI says who draws the chrome: the platform (Windows, macOS, X11
@@ -1073,7 +1147,13 @@ impl Player {
                     .text_sm()
                     .text_color(gpui::rgb(0xd4d4d4))
                     .child(self.title.clone())
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+                    .on_mouse_down(MouseButton::Left, |event, window, _| {
+                        if event.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
             )
             .child(
                 div()
@@ -1290,6 +1370,56 @@ mod tests {
         assert_eq!(queue_label(0, 3).as_deref(), Some("1/3  "));
         assert_eq!(queue_label(0, 1), None, "one item needs no position");
         assert_eq!(queue_label(0, 0), None, "an empty queue has no position");
+    }
+
+    /// The edge under a point in a 1000x600 picture, with the real margin.
+    fn edge_in_picture(x: f32, y: f32) -> Option<ResizeEdge> {
+        edge_at(
+            Point::new(px(x), px(y)),
+            gpui::Size::new(px(1000.0), px(600.0)),
+            px(RESIZE_MARGIN),
+        )
+    }
+
+    #[test]
+    fn the_corners_resize_both_ways() {
+        assert_eq!(edge_in_picture(2.0, 2.0), Some(ResizeEdge::TopLeft));
+        assert_eq!(edge_in_picture(998.0, 2.0), Some(ResizeEdge::TopRight));
+        assert_eq!(edge_in_picture(2.0, 598.0), Some(ResizeEdge::BottomLeft));
+        assert_eq!(edge_in_picture(998.0, 598.0), Some(ResizeEdge::BottomRight));
+    }
+
+    #[test]
+    fn the_edges_resize_one_way() {
+        assert_eq!(edge_in_picture(500.0, 2.0), Some(ResizeEdge::Top));
+        assert_eq!(edge_in_picture(500.0, 598.0), Some(ResizeEdge::Bottom));
+        assert_eq!(edge_in_picture(2.0, 300.0), Some(ResizeEdge::Left));
+        assert_eq!(edge_in_picture(998.0, 300.0), Some(ResizeEdge::Right));
+    }
+
+    #[test]
+    fn the_middle_is_not_an_edge() {
+        assert_eq!(edge_in_picture(500.0, 300.0), None);
+    }
+
+    #[test]
+    fn a_point_on_the_margin_is_not_an_edge() {
+        // `left` is `point.x < margin`, so exactly at the margin is outside; a
+        // point one pixel inside is a handle.
+        assert_eq!(edge_in_picture(RESIZE_MARGIN, 300.0), None);
+        assert_eq!(edge_in_picture(5.0, 300.0), Some(ResizeEdge::Left));
+    }
+
+    #[test]
+    fn each_edge_has_its_cursor() {
+        assert_eq!(cursor_for(ResizeEdge::Top), CursorStyle::ResizeUpDown);
+        assert_eq!(cursor_for(ResizeEdge::Bottom), CursorStyle::ResizeUpDown);
+        assert_eq!(cursor_for(ResizeEdge::Left), CursorStyle::ResizeLeftRight);
+        assert_eq!(cursor_for(ResizeEdge::Right), CursorStyle::ResizeLeftRight);
+        assert_eq!(cursor_for(ResizeEdge::TopLeft), CursorStyle::ResizeUpLeftDownRight);
+        assert_eq!(cursor_for(ResizeEdge::BottomRight), CursorStyle::ResizeUpLeftDownRight);
+        assert_eq!(cursor_for(ResizeEdge::TopRight), CursorStyle::ResizeUpRightDownLeft);
+        assert_eq!(cursor_for(ResizeEdge::BottomLeft), CursorStyle::ResizeUpRightDownLeft);
     }
 
     const AV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");

@@ -1244,6 +1244,9 @@ WSLg and macOS; the title bar and OSD are absent in fullscreen; `Esc` leaves
 fullscreen without quitting; a window on Linux can be resized by its edges; the
 edge cases pin corners and edges and leave the middle alone.
 
+Status: window chrome landed — resize edges, title-bar zoom and the inactive
+interval are in the window (verified by unit tests; screenshot pending).
+
 #### M10.5 — fit, stretch, resize and HiDPI
 
 - `player::layout::Scale` selects `ObjectFit::Contain` (fit) or `Fill`
