@@ -61,8 +61,17 @@ pub fn play(path: &Path) -> Result<(), Error> {
     let (width, height) = window_size(player.size);
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // Closing the last window has to end the process: GPUI keeps its event
+        // loop alive otherwise, and `play` would never return.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(width as f32), px(height as f32)), cx);
-        cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -85,8 +94,19 @@ pub fn play(path: &Path) -> Result<(), Error> {
                     player
                 })
             },
-        )
-        .detach_and_log_err(cx);
+        );
+
+        // `detach_and_log_err` reports through the `log` facade, and a binary
+        // this small installs no logger, so a window that cannot open would
+        // exit silently. Await the handle and say it on stderr instead.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            if let Err(error) = opened.await {
+                eprintln!("tmplay: cannot open a window: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+
         cx.activate(true);
     });
     Ok(())
