@@ -40,8 +40,12 @@ It owns:
 - `Master`, the clock switch: the audio playhead when a device plays, wall time
   otherwise (ADR 004). The wall reading is an argument, never an `Instant`
   hidden in the type, so a test supplies numbers and a window supplies its tick.
-- `Feed`, the ring top-up, the analyser and the first-chunk base, with
-  `begin_seek` and `lose_device` as the only ways to disturb it.
+  An item starts at its own zero: `start` rebases a reused device's playhead,
+  so the previous item's position cannot make the new item's first frames look
+  late.
+- `Feed`, the ring top-up, the analyser and the first-chunk base. A new feed
+  discards the reused ring's tail for the same reason; `begin_seek` and
+  `lose_device` are the other ways it is disturbed.
 - `Core`, one open item: `open`, `start`, `tick`, `apply`, `position`. It owns
   the first-frame base, the one-time degrade to wall time, the seek flush, pause
   and the volume steps, and returns the actions the surface must handle.

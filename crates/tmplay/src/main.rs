@@ -990,10 +990,14 @@ impl<'a> Player<'a> {
         renderer: &'a mut dyn Surface,
     ) -> Self {
         let started = Instant::now();
-        let master = match &audio {
+        // A reused device's playhead counts from earlier items. Start this
+        // item at zero so a frame polled before the first audio chunk is not
+        // judged late against the previous item's position.
+        let mut master = match &audio {
             Some(sink) => Master::Audio(sink.playhead()),
             None => Master::wall(Duration::ZERO),
         };
+        master.set(Duration::ZERO, Duration::ZERO);
         // The device outlives the item: a queue reuses it, so the gain it
         // already carries is the volume the next item starts at.
         let volume = audio

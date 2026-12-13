@@ -95,10 +95,14 @@ impl Core {
         }
 
         self.target = target;
-        let master = match &sink {
+        // A reused device's playhead counts from earlier items. Start this
+        // item at zero so a frame polled before the first audio chunk is not
+        // judged late against the previous item's position.
+        let mut master = match &sink {
             Some(sink) => Master::Audio(sink.playhead()),
             None => Master::wall(Duration::ZERO),
         };
+        master.set(Duration::ZERO, Duration::ZERO);
         // The device outlives the item: a queue reuses it, so the gain it
         // already carries is the volume this item starts at.
         let volume = match &sink {
@@ -623,6 +627,31 @@ mod tests {
         assert_eq!(core.volume(), 0, "the step is clamped at the bottom");
         assert_eq!(core.apply(Action::VolumeDown, Duration::ZERO), None);
         assert_eq!(core.volume(), 0);
+    }
+
+    #[test]
+    fn a_reused_device_starts_the_next_item_at_zero_and_drops_its_tail() {
+        // A device the queue reuses has already played an earlier item: its
+        // playhead reads that item's position and the ring still holds its
+        // tail. Both would make the new item's first video frames look late.
+        let (state, consumed, sink) = FakeSink::new();
+        consumed.store(48_000 * 300, std::sync::atomic::Ordering::Relaxed);
+        state.lock().expect("the fake state").queued = vec![0.0; 9_600]; // 100 ms stereo tail
+
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+
+        let buffered = core.feed.as_ref().expect("the feed").buffered();
+        assert!(
+            buffered.is_zero(),
+            "the previous item's tail was discarded: {buffered:?}"
+        );
+        assert_eq!(
+            core.position(Duration::ZERO),
+            Duration::ZERO,
+            "the clock rebased to the new item's zero, not the old position"
+        );
     }
 
     #[test]

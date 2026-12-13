@@ -35,6 +35,11 @@ impl Feed {
     pub fn new(sink: Option<Box<dyn Sink>>, muted: bool, analyze: bool) -> Self {
         if let Some(sink) = &sink {
             sink.set_muted(muted);
+            // A device the queue reuses still holds the previous item's tail.
+            // A new item must start clean: the tail would otherwise block the
+            // first chunk, so the clock would not rebase and the new item's
+            // first video frames would look late and be dropped.
+            let _ = sink.discard();
         }
         Self {
             awaiting_base: sink.is_some(),
