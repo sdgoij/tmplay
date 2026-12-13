@@ -1136,9 +1136,10 @@ terminal; `cargo tree -p player` names neither `media` nor `audio`.
 - Mouse: click the picture toggles pause, double-click toggles fullscreen,
   wheel seeks ±5 s, shift+wheel steps the volume, moving the pointer shows the
   OSD and the cursor. `simulate_mouse_down` covers the first two.
-- The cursor hides after 2.5 s of no movement while playing (`set_cursor_style`
-  with `CursorStyle::None` over the picture's hitbox) and returns on the next
-  move or when paused.
+- The OSD hides after 2.5 s of no movement while playing and returns on the next
+  move or when paused. The cursor stays visible: GPUI 0.3's `CursorStyle` has no
+  hiding variant and the platform hook is not reachable through `Window`, so the
+  pointer half of this item is blocked until the framework exposes one.
 - `?` opens a help overlay listing the window's keys. The terminal's `HELP`
   text stays in the binary because the two key maps differ; the window's is a
   `const` in `gpui_player`.
