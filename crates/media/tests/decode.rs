@@ -51,9 +51,15 @@ fn settle(media: &Media) {
 
 #[test]
 fn a_bgra_playback_matches_the_rgb24_pixels_in_the_window_byte_order() {
+    // swscale's RGB24 and BGRA destinations round the YUV conversion slightly
+    // differently on some architectures (up to a few levels); a channel swap
+    // would be far larger. The spread guard below keeps the tolerance from
+    // hiding one.
+    const TOLERANCE: u8 = 12;
     let target = Size::new(80, 45);
     let rgb = open("testsrc/testsrc.mp4", target);
     let bgra = open_in("testsrc/testsrc.mp4", target, PixelFormat::Bgra32);
+    let mut red_blue_spread = 0u8;
 
     for index in 0..10 {
         let rgb_frame = next(&rgb, index);
@@ -62,22 +68,34 @@ fn a_bgra_playback_matches_the_rgb24_pixels_in_the_window_byte_order() {
         assert_eq!(bgra_frame.image.format(), PixelFormat::Bgra32);
         assert_eq!(bgra_frame.pts_nanos, rgb_frame.pts_nanos);
 
-        let first = rgb_frame.image.pixel(0, 0).expect("a first pixel");
-        assert_eq!(
-            &bgra_frame.image.data()[..4],
-            &[first[2], first[1], first[0], 255],
-            "frame {index} is stored blue-green-red-alpha"
+        let first_rgb = rgb_frame.image.pixel(0, 0).expect("a first pixel");
+        let raw = &bgra_frame.image.data()[..4];
+        assert_eq!(raw[3], 255, "frame {index} is opaque");
+        assert!(
+            raw[0].abs_diff(first_rgb[2]) <= TOLERANCE
+                && raw[1].abs_diff(first_rgb[1]) <= TOLERANCE
+                && raw[2].abs_diff(first_rgb[0]) <= TOLERANCE,
+            "frame {index} is stored blue-green-red-alpha: {raw:?} for {first_rgb:?}"
         );
         for y in 0..target.height {
             for x in 0..target.width {
-                assert_eq!(
-                    bgra_frame.image.pixel(x, y),
-                    rgb_frame.image.pixel(x, y),
-                    "frame {index} pixel {x},{y}"
-                );
+                let bgra_pixel = bgra_frame.image.pixel(x, y).expect("a bgra pixel");
+                let rgb_pixel = rgb_frame.image.pixel(x, y).expect("an rgb pixel");
+                red_blue_spread = red_blue_spread.max(rgb_pixel[0].abs_diff(rgb_pixel[2]));
+                for channel in 0..3 {
+                    assert!(
+                        bgra_pixel[channel].abs_diff(rgb_pixel[channel]) <= TOLERANCE,
+                        "frame {index} pixel {x},{y} channel {channel}: {bgra_pixel:?} vs {rgb_pixel:?}"
+                    );
+                }
+                assert_eq!(bgra_pixel[3], rgb_pixel[3], "frame {index} pixel {x},{y} alpha");
             }
         }
     }
+    assert!(
+        red_blue_spread > TOLERANCE,
+        "the fixture has colors that would expose a swapped red and blue: spread {red_blue_spread}"
+    );
     settle(&rgb);
     settle(&bgra);
 }
