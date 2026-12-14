@@ -226,6 +226,35 @@ fn a_display_matrix_swaps_the_display_geometry() {
 }
 
 #[test]
+fn a_video_with_unsupported_audio_still_opens() {
+    let mut media = Media::open(fixture("av/unsupported-audio.mkv")).expect("the fixture opens");
+    let info = media.info();
+    let video = info.video.as_ref().expect("a video stream");
+    assert_eq!(video.width, 160);
+    assert_eq!(video.height, 90);
+    assert_eq!(video.codec, "h264");
+    #[cfg(feature = "pure-rust")]
+    assert!(info.audio.is_none(), "unsupported DTS audio should be skipped");
+    #[cfg(feature = "ffmpeg")]
+    assert_eq!(info.audio.expect("FFmpeg decodes DTS").codec, "dts");
+
+    media.start(Size::new(80, 45), false).expect("the decode thread starts");
+    let mut decoded = 0usize;
+    loop {
+        match media.video(Duration::from_millis(50)) {
+            Poll::Ready(frame) => {
+                assert_eq!(frame.image.size(), Size::new(80, 45));
+                decoded += 1;
+            }
+            Poll::Empty if media.finished() => break,
+            Poll::Empty => {}
+            Poll::Failed(error) => panic!("the video decode failed: {error}"),
+        }
+    }
+    assert!(decoded >= 10, "only {decoded} video frames decoded");
+}
+
+#[test]
 fn a_missing_file_is_an_open_error() {
     let path = fixture("nothing.mp4");
     let error = match Media::open(&path) {

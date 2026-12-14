@@ -143,6 +143,9 @@ yuv = "0.8.23"
 pic-scale = "0.7.17"
 rubato = "5.1.1"
 opus-decoder = "0.1"
+# Safe pure-Rust AC-3/E-AC-3 decoder (MIT OR Apache-2.0, only depends on
+# `thiserror`).
+filmcraft-ac3 = "0.9.0"
 lofty = "0.26"
 
 # Test-only.

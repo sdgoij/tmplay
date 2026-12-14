@@ -6,6 +6,12 @@ playback path: a file with no video stream still probes, decodes and resamples
 to the device's 48 kHz stereo contract. Opus is defined at 48 kHz, so its probe
 reports 48 kHz rather than the 22.05 kHz the sine was generated at.
 
+`tone-ac3.mkv` and `tone-eac3.mkv` are the same one-second, 440 Hz sine at
+48 kHz, encoded as stereo AC-3 and 5.1 E-AC-3 in Matroska. They cover the
+pure-Rust AC-3/E-AC-3 decoder and the stereo downmix of a 5.1 source: AC-3
+reports two channels, E-AC-3 reports six and must decode to stereo pairs at
+48 kHz. The E-AC-3 fixture is 5.1 (side) as reported by its container.
+
 They were generated once from FFmpeg's synthetic `sine` source and committed
 with the tests; no test looks for an `ffmpeg` executable.
 
@@ -16,6 +22,13 @@ ffmpeg -hide_banner -loglevel error \
 ffmpeg -hide_banner -loglevel error -i tone.wav -c:a flac tone.flac
 ffmpeg -hide_banner -loglevel error -i tone.wav -c:a libmp3lame -b:a 64k tone.mp3
 ffmpeg -hide_banner -loglevel error -i tone.wav -c:a libopus -b:a 48k tone.ogg
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" \
+  -af "pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0,volume=0.1" \
+  -c:a eac3 -b:a 384k tone-eac3.mkv
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" \
+  -af "volume=0.1" -ac 2 -c:a ac3 -b:a 192k tone-ac3.mkv
 ```
 
 `tone-cover.mp3` is the same MP3 with a 16x16 attached picture as its cover
@@ -46,7 +59,9 @@ ffmpeg -hide_banner -loglevel error -i tone.mp3 -i cover-blue.png \
 SHA-256:
 
 ```
+0705fc1fda8ae1dfbf16bdc0b71df527f9fe79992872b76592c97e8d6f471043  tone-ac3.mkv
 0d21141265a02a9614931ba93a617a721cbfa9e8306fe0ff87e2e7d13416ec4b  tone.flac
+b2cddd3281672c22e19c54d549d5f5d75e720fb65f037fb162f2564cfd4ad5cb  tone-eac3.mkv
 37ea9c059027a9e07a30a942f8551ee1389679f3f0cec046edc449ba829fab21  tone-cover.mp3
 64debcb2b70c9d44ae31c252e6689fce48bfc8d876a22dfba5d469ee9445e35a  tone-cover-png.mp3
 4d4fcb3a80ade59d76c5caab33a4b078e34a604a0f71087a48de5c479eee0659  tone.mp3

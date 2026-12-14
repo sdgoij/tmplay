@@ -23,6 +23,7 @@ pure-rust = [
     "dep:pic-scale",
     "dep:rubato",
     "dep:opus-decoder",
+    "dep:filmcraft-ac3",
     "dep:lofty",
     "dep:image",
 ]
@@ -43,6 +44,7 @@ yuv = { workspace = true, optional = true }
 pic-scale = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
 opus-decoder = { workspace = true, optional = true }
+filmcraft-ac3 = { workspace = true, optional = true }
 lofty = { workspace = true, optional = true }
 # Attached pictures are decoded with the pure-Rust `image` crate rather than
 # FFmpeg's decoder: the static prefix is built `--disable-autodetect`, so it has

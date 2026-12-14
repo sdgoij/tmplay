@@ -64,9 +64,11 @@ just test-rust
 It decodes H.264 (8-bit 4:2:0), AV1 (8/10-bit 4:2:0), HEVC (8/10-bit 4:2:0)
 and VP9 (8/10/12-bit 4:2:0) video, follows per-frame MP4 composition
 timestamps and real MP4/Matroska keyframe seek tables, reads MP4 rotation and
-Matroska HDR metadata, and decodes AAC/MP3/FLAC/Vorbis/PCM/Opus audio and
-embedded cover art into the same pipeline. The FFmpeg build remains the default
-and covers the full codec matrix.
+Matroska HDR metadata, and decodes AAC/MP3/FLAC/Vorbis/PCM/Opus/AC-3/E-AC-3
+audio (with stereo downmix for multichannel AC-3) and embedded cover art into
+the same pipeline. A video file with an unsupported audio codec plays silently
+in the pure build; the FFmpeg build remains the default and covers the full
+codec matrix.
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:

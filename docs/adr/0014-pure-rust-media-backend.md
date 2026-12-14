@@ -39,7 +39,11 @@ the crate into a backend-agnostic core and two engines:
   records Symphonia drops; `pure::mkv` reads the Matroska `Cues` index and opens
   a virtual cluster stream for seeking. Symphonia's
   AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler; Ogg/MP4 Opus
-  decodes through `opus-decoder` with pre-skip and packet trims. Attached cover
+  decodes through `opus-decoder` with pre-skip and packet trims, and AC-3/E-AC-3
+  decodes through `filmcraft-ac3` with a WAV-order stereo downmix (mono/stereo
+  copied, centre and surrounds at 0.707, LFE omitted) while skipping
+  non-primary E-AC-3 dependent substreams. A video file whose audio codec this
+  build cannot decode opens video-only instead of failing. Attached cover
   art is read with `lofty` and decoded with `image`. H.264 B-pictures are
   reordered by POC in a small display-order buffer while carrying each packet's
   timestamp; HEVC parameter sets come from the `hvcC` record and VP9's bit depth
@@ -114,6 +118,18 @@ Proven and tested through the existing `Media` API:
   H.264 with B-frames and `ctts`, keyframes at 0 and 500 ms); all seven cases
   pass under both backends.
 
+### Phase 2 part 4 scope (this change)
+
+- AC-3 and E-AC-3 through `filmcraft-ac3` (safe, nothing beyond `thiserror`)
+  with planar WAV-order to interleaved stereo downmixing for mono through 5.1
+  layouts, dependent E-AC-3 substream skipping, and decoder reset on seek.
+  Fixtures `audio/tone-ac3.mkv` and `audio/tone-eac3.mkv` cover stereo AC-3 and
+  5.1 E-AC-3 in `media/tests/audio_only.rs`.
+- Video files with an unsupported audio codec (DTS/TrueHD/unknown) open
+  video-only in the pure backend; an audio-only file with that codec still
+  returns the `CodecUnavailable` error. `av/unsupported-audio.mkv` pins both
+  backends in `media/tests/decode.rs`.
+
 The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
 Deferred to later phases:
 
@@ -144,8 +160,13 @@ Deferred to later phases:
 - Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause,
   `rust_h265` MIT/Apache-2.0, `rusty_vp9` Apache-2.0, `fabric_av1`
   MIT/Apache-2.0, `yuv` and `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and
-  `opus-decoder` MIT/Apache-2.0, `lofty` MIT/Apache-2.0; all are already
+  `opus-decoder` MIT/Apache-2.0, `filmcraft-ac3` MIT/Apache-2.0 (only
+  dependency `thiserror`), `lofty` MIT/Apache-2.0; all are already
   permitted by `deny.toml`.
+- Unsupported audio in a pure-build video file is skipped rather than failing
+  the open; E-AC-3 Atmos dependent substreams are skipped while the primary
+  substream plays. Downmix is fixed at stereo (LFE omitted, no user-selectable
+  layout).
 
 ## Alternatives considered
 
@@ -156,5 +177,6 @@ Deferred to later phases:
 | Use `rusty_h264`'s default features | Defaults include `asm` (nasm) and a global allocator installed process-wide; `default-features = false, features = ["std"]` keeps the build toolchain-free |
 | Use Symphonia's `exp-video-codecs` decoder trait | It is experimental and has no H.264 decoder; Symphonia is used for demuxing/audio and the video decoders stay explicit |
 | Use `rav1d` immediately for AV1 | Its public surface is a C ABI (`unsafe`), while the workspace denies `unsafe_code`; `fabric_av1` is a safe, zero-dependency pure-Rust decoder that covers the committed 8/10-bit fixtures |
+| Implement AC-3/E-AC-3 from scratch | `filmcraft-ac3` is safe, MIT/Apache-2.0, and already verified against FFmpeg for 5.1 E-AC-3 Matroska |
 | Split `Media` into two public player types | Violates ADR 002 (one home per type) and leaks the backend choice into `playback` and the surfaces; the shared core keeps one `Media` |
 | Drop the FFmpeg backend | FFmpeg still covers the long tail of containers, codecs and hardware-accelerated paths while the pure matrix grows |

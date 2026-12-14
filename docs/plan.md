@@ -947,6 +947,7 @@ crate that needs it.
 | `pic-scale` | pure-Rust resizing to the layout target (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
 | `rubato` | pure-Rust audio resampling to 48 kHz (`pure-rust`) | MIT/Apache-2.0 |
 | `opus-decoder` | pure-Rust Opus decoder (`pure-rust`) | MIT/Apache-2.0 |
+| `filmcraft-ac3` | safe pure-Rust AC-3/E-AC-3 decoder (`pure-rust`) | MIT/Apache-2.0 |
 | `lofty` | embedded cover/tag reading (`pure-rust` and cover fallback) | MIT/Apache-2.0 |
 | `thiserror` | named error enums | MIT/Apache-2.0 |
 | `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
@@ -1472,6 +1473,11 @@ Landed:
   under both backends.
 - The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14),
   covering 1080p30 H.264 and 10-bit AV1, HEVC and VP9 at 800x480.
+- AC-3/E-AC-3 decode through `filmcraft-ac3` with stereo downmix (mono through
+  5.1, LFE omitted, dependent E-AC-3 substreams skipped); `tone-ac3.mkv` and
+  `tone-eac3.mkv` cover audio-only playback, and a video file with an
+  unsupported audio codec (DTS in `av/unsupported-audio.mkv`) opens video-only
+  in the pure build instead of failing.
 
 #### Phase 3 — release and CI
 

@@ -33,22 +33,43 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+struct Drained {
+    samples: usize,
+    first: u64,
+    peak: f32,
+}
+
 /// Collects every chunk until the thread reports the end and the queue drains.
-fn drain(media: &Media) -> (usize, u64) {
+fn drain_all(media: &Media) -> Drained {
     let mut samples = 0usize;
     let mut first = None;
+    let mut peak = 0.0f32;
     for _ in 0..500 {
         match media.audio(Duration::from_millis(50)) {
             Poll::Ready(chunk) => {
                 first.get_or_insert(chunk.pts_nanos);
                 samples = samples.saturating_add(chunk.samples.len());
+                for &sample in &chunk.samples {
+                    peak = peak.max(sample.abs());
+                }
             }
             Poll::Failed(error) => panic!("the audio decode failed: {error}"),
-            Poll::Empty if media.finished() => return (samples, first.unwrap_or(0)),
+            Poll::Empty if media.finished() => {
+                return Drained {
+                    samples,
+                    first: first.unwrap_or(0),
+                    peak,
+                };
+            }
             Poll::Empty => {}
         }
     }
     panic!("the audio decode did not finish");
+}
+
+fn drain(media: &Media) -> (usize, u64) {
+    let drained = drain_all(media);
+    (drained.samples, drained.first)
 }
 
 #[test]
@@ -121,6 +142,78 @@ fn a_png_cover_art_decodes() {
     media.start(Size::new(80, 45), true).expect("the decode thread starts");
     let (samples, _) = drain(&media);
     assert!(samples > 0, "the audio after the cover did not decode");
+}
+
+#[test]
+fn an_eac3_5_1_mkv_mixes_to_stereo() {
+    let mut media = Media::open(fixture("tone-eac3.mkv")).expect("the E-AC-3 fixture opens");
+    let info = media.info();
+
+    assert!(info.video.is_none(), "the E-AC-3 MKV grew a video stream");
+    let audio = info.audio.expect("an audio stream");
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.rate, 48_000);
+    assert_eq!(audio.channels, 6);
+    let duration = info.duration.expect("a container duration");
+    assert!(
+        duration >= Duration::from_millis(900) && duration <= Duration::from_millis(1100),
+        "{duration:?}"
+    );
+
+    media.start(Size::new(80, 45), true).expect("the decode thread starts");
+    let drained = drain_all(&media);
+
+    assert_eq!(drained.samples % 2, 0, "stereo samples come in pairs");
+    let frames = drained.samples / 2;
+    assert!((45_600..=50_400).contains(&frames), "{frames} frames of audio");
+    assert!(
+        drained.peak > 0.001,
+        "the decoded audio is silent: peak {}",
+        drained.peak
+    );
+    // Matroska stores the encoder's 256-sample delay as a negative first
+    // packet timestamp, which the track maps to a small positive offset.
+    assert!(
+        drained.first < 10_000_000,
+        "the first chunk starts at {} ns",
+        drained.first
+    );
+}
+
+#[test]
+fn an_ac3_stereo_mkv_plays_as_stereo() {
+    let mut media = Media::open(fixture("tone-ac3.mkv")).expect("the AC-3 fixture opens");
+    let info = media.info();
+
+    assert!(info.video.is_none(), "the AC-3 MKV grew a video stream");
+    let audio = info.audio.expect("an audio stream");
+    assert_eq!(audio.codec, "ac3");
+    assert_eq!(audio.rate, 48_000);
+    assert_eq!(audio.channels, 2);
+    let duration = info.duration.expect("a container duration");
+    assert!(
+        duration >= Duration::from_millis(900) && duration <= Duration::from_millis(1100),
+        "{duration:?}"
+    );
+
+    media.start(Size::new(80, 45), true).expect("the decode thread starts");
+    let drained = drain_all(&media);
+
+    assert_eq!(drained.samples % 2, 0, "stereo samples come in pairs");
+    let frames = drained.samples / 2;
+    assert!((45_600..=50_400).contains(&frames), "{frames} frames of audio");
+    assert!(
+        drained.peak > 0.001,
+        "the decoded audio is silent: peak {}",
+        drained.peak
+    );
+    // See the E-AC-3 fixture: the Matroska encoder delay is a small positive
+    // offset after the track maps the negative packet timestamp.
+    assert!(
+        drained.first < 10_000_000,
+        "the first chunk starts at {} ns",
+        drained.first
+    );
 }
 
 #[test]

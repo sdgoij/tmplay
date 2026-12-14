@@ -2,10 +2,12 @@
 //!
 //! Symphonia demuxes the container, `rusty_h264`, `rust_h265`, `fabric_av1`
 //! and `rusty_vp9` decode the video packets (H.264, HEVC, AV1 and VP9),
-//! Symphonia decodes audio, `yuv`/`pic-scale` convert and resize pictures, and
-//! `rubato` resamples audio to the device rate. Container metadata that
-//! Symphonia drops (Matroska colour, MP4 rotation) is read directly. No C
-//! toolchain or FFmpeg library is involved.
+//! Symphonia decodes most audio, `opus-decoder` handles Opus,
+//! `filmcraft-ac3` decodes AC-3/E-AC-3 and is downmixed to stereo,
+//! `yuv`/`pic-scale` convert and resize pictures, and `rubato` resamples audio
+//! to the device rate. Container metadata that Symphonia drops (Matroska
+//! colour, MP4 rotation) is read directly. No C toolchain or FFmpeg library is
+//! involved.
 
 mod audio;
 mod metadata;
@@ -71,7 +73,13 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         None => None,
     };
     let audio = match &audio_choice {
-        Some((id, params, time_base, delay)) => Some(AudioTrack::new(*id, params, *time_base, *delay)?),
+        Some((id, params, time_base, delay)) => match AudioTrack::new(*id, params, *time_base, *delay) {
+            Ok(track) => Some(track),
+            // A video file with an audio codec this build cannot decode still
+            // plays silently rather than refusing to open at all.
+            Err(MediaError::CodecUnavailable { .. }) if video.is_some() => None,
+            Err(error) => return Err(error),
+        },
         None => None,
     };
     // Only an audio-only file can show the artwork; a real video has its own

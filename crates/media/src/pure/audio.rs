@@ -23,6 +23,7 @@ const MAX_FLUSH_CHUNKS: usize = 32;
 enum Decoder {
     Symphonia(Box<dyn AudioDecoder>),
     Opus(Box<opus_decoder::OpusDecoder>),
+    Ac3(Box<filmcraft_ac3::Decoder>),
 }
 
 struct DecodedAudio {
@@ -71,6 +72,7 @@ impl AudioTrack {
     ) -> Result<Self, MediaError> {
         let codec = audio_codec_name(params.codec);
         let is_opus = params.codec == audio_known::CODEC_ID_OPUS;
+        let is_ac3 = params.codec == audio_known::CODEC_ID_AC3 || params.codec == audio_known::CODEC_ID_EAC3;
         let (decoder, source_rate, channels) = if is_opus {
             let rate = params
                 .sample_rate
@@ -90,6 +92,24 @@ impl AudioTrack {
                 message: error.to_string(),
             })?;
             (Decoder::Opus(Box::new(decoder)), rate, channels)
+        } else if is_ac3 {
+            let rate = params
+                .sample_rate
+                .filter(|rate| *rate > 0)
+                .ok_or_else(|| MediaError::Decoder {
+                    codec: codec.to_owned(),
+                    message: "the stream did not name a sample rate".to_owned(),
+                })?;
+            let channels = params
+                .channels
+                .as_ref()
+                .map(|channels| channels.count())
+                .filter(|count| *count > 0)
+                .ok_or_else(|| MediaError::Decoder {
+                    codec: codec.to_owned(),
+                    message: "the stream did not name a channel layout".to_owned(),
+                })?;
+            (Decoder::Ac3(Box::new(filmcraft_ac3::Decoder::new())), rate, channels)
         } else {
             let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -226,6 +246,10 @@ impl AudioTrack {
                     interleaved,
                 }))
             }
+            Decoder::Ac3(decoder) => {
+                let data: &[u8] = &packet.data;
+                decode_ac3(data, decoder, self.source_rate, self.codec)
+            }
             Decoder::Opus(decoder) => {
                 let channels = usize::from(self.source_channels);
                 let mut pcm = vec![0.0f32; opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * channels];
@@ -305,6 +329,7 @@ impl AudioTrack {
         match &mut self.decoder {
             Decoder::Symphonia(decoder) => decoder.reset(),
             Decoder::Opus(decoder) => decoder.reset(),
+            Decoder::Ac3(decoder) => decoder.reset(),
         }
         self.resampler = None;
         self.pending.clear();
@@ -492,6 +517,160 @@ fn push_stereo(pending: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     }
 }
 
+fn decode_ac3(
+    data: &[u8],
+    decoder: &mut filmcraft_ac3::Decoder,
+    source_rate: u32,
+    codec: &str,
+) -> Result<Option<DecodedAudio>, MediaError> {
+    let decode_error = |message: String| MediaError::Decode {
+        codec: codec.to_owned(),
+        message,
+    };
+    let mut offset = 0usize;
+    let mut frames = 0usize;
+    let mut sample_rate = source_rate;
+    let mut interleaved = Vec::new();
+    while offset < data.len() {
+        let remaining = &data[offset..];
+        let header = filmcraft_ac3::parse_header(remaining).map_err(|error| decode_error(error.to_string()))?;
+        if header.frame_bytes == 0 {
+            return Err(decode_error("zero-length AC-3 syncframe".to_owned()));
+        }
+        if header.frame_bytes > remaining.len() {
+            return Err(decode_error(format!(
+                "truncated AC-3 syncframe: {} bytes claimed, {} available",
+                header.frame_bytes,
+                remaining.len()
+            )));
+        }
+        let frame = &remaining[..header.frame_bytes];
+        let decoded = decoder.decode(frame).map_err(|error| decode_error(error.to_string()))?;
+        offset += header.frame_bytes;
+        sample_rate = decoded.header.sample_rate;
+        if decoded.channels.is_empty() {
+            // Dependent or non-primary E-AC-3 substreams carry no program
+            // channels in this decoder; the primary substream supplies the
+            // stereo output.
+            continue;
+        }
+        let before = interleaved.len();
+        downmix_stereo(&decoded.header, &decoded.channels, &mut interleaved);
+        frames = frames.saturating_add((interleaved.len() - before) / 2);
+    }
+    if frames == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DecodedAudio {
+        frames,
+        sample_rate,
+        channels: 2,
+        interleaved,
+    }))
+}
+
+/// Mixes planar WAV-order AC-3 channels to interleaved stereo f32.
+///
+/// Mixing to stereo inherently scales and adds samples; the workspace denies
+/// float arithmetic outside the audio analysis except where the operation is
+/// the point (ADR 004).
+#[allow(clippy::float_arithmetic)]
+fn downmix_stereo(header: &filmcraft_ac3::Header, channels: &[Vec<f32>], out: &mut Vec<f32>) {
+    const SURROUND_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let samples = header.samples();
+    let sample = |channel: usize, index: usize| -> f32 {
+        channels
+            .get(channel)
+            .and_then(|data| data.get(index))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    if header.acmod > 7 || channels.len() != header.channels() || channels.is_empty() {
+        if channels.len() == 1 {
+            for index in 0..samples {
+                let value = sample(0, index).clamp(-1.0, 1.0);
+                out.push(value);
+                out.push(value);
+            }
+        } else {
+            for index in 0..samples {
+                out.push(sample(0, index).clamp(-1.0, 1.0));
+                out.push(sample(1, index).clamp(-1.0, 1.0));
+            }
+        }
+        return;
+    }
+    let lfe = usize::from(header.lfeon);
+    let mut push = |left: f32, right: f32| {
+        out.push(left.clamp(-1.0, 1.0));
+        out.push(right.clamp(-1.0, 1.0));
+    };
+    match header.acmod {
+        // 1/0 mono: [C] (+ LFE).
+        1 => {
+            for index in 0..samples {
+                let centre = sample(0, index);
+                push(centre, centre);
+            }
+        }
+        // 1+1 dual mono or 2/0 stereo: [L, R] (+ LFE).
+        0 | 2 => {
+            for index in 0..samples {
+                push(sample(0, index), sample(1, index));
+            }
+        }
+        // 3/0: [L, R, C] (+ LFE).
+        3 => {
+            for index in 0..samples {
+                let centre = sample(2, index) * SURROUND_GAIN;
+                push(sample(0, index) + centre, sample(1, index) + centre);
+            }
+        }
+        // 2/1: [L, R, S] (+ LFE, placed before S in WAV order).
+        4 => {
+            let surround = 2 + lfe;
+            for index in 0..samples {
+                let side = sample(surround, index) * SURROUND_GAIN;
+                push(sample(0, index) + side, sample(1, index) + side);
+            }
+        }
+        // 3/1: [L, R, C, S] (+ LFE).
+        5 => {
+            let surround = 3 + lfe;
+            for index in 0..samples {
+                let centre = sample(2, index) * SURROUND_GAIN;
+                let side = sample(surround, index) * SURROUND_GAIN;
+                push(sample(0, index) + centre + side, sample(1, index) + centre + side);
+            }
+        }
+        // 2/2: [L, R, Ls, Rs] (+ LFE).
+        6 => {
+            let left_surround = 2 + lfe;
+            let right_surround = 3 + lfe;
+            for index in 0..samples {
+                push(
+                    sample(0, index) + SURROUND_GAIN * sample(left_surround, index),
+                    sample(1, index) + SURROUND_GAIN * sample(right_surround, index),
+                );
+            }
+        }
+        // 3/2: [L, R, C, Ls, Rs] (+ LFE); LFE is omitted from the standard
+        // stereo downmix.
+        7 => {
+            let left_surround = 3 + lfe;
+            let right_surround = 4 + lfe;
+            for index in 0..samples {
+                let centre = sample(2, index) * SURROUND_GAIN;
+                push(
+                    sample(0, index) + centre + SURROUND_GAIN * sample(left_surround, index),
+                    sample(1, index) + centre + SURROUND_GAIN * sample(right_surround, index),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn audio_codec_name(id: AudioCodecId) -> &'static str {
     if id == audio_known::CODEC_ID_AAC {
         "aac"
@@ -503,6 +682,14 @@ fn audio_codec_name(id: AudioCodecId) -> &'static str {
         "vorbis"
     } else if id == audio_known::CODEC_ID_OPUS {
         "opus"
+    } else if id == audio_known::CODEC_ID_AC3 {
+        "ac3"
+    } else if id == audio_known::CODEC_ID_EAC3 {
+        "eac3"
+    } else if id == audio_known::CODEC_ID_DCA {
+        "dts"
+    } else if id == audio_known::CODEC_ID_TRUEHD {
+        "truehd"
     } else if id == audio_known::CODEC_ID_ALAC {
         "alac"
     } else if id == audio_known::CODEC_ID_PCM_S16LE {
