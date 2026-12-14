@@ -60,6 +60,21 @@ impl Master {
             clock.resume(wall);
         }
     }
+
+    /// Hands the clock from the audio device to wall time at its current
+    /// position. This is the tail of an item whose audio stream ends before
+    /// its duration: the playhead stops when its ring empties, so the remaining
+    /// frames and the nominal end would never arrive. A no-op for a wall
+    /// clock, and a caller that seeks with a healthy device returns to the
+    /// playhead.
+    pub fn hand_over(&mut self, wall: Duration) {
+        if let Self::Audio(playhead) = self {
+            let position = playhead.now();
+            let mut clock = player::Clock::new();
+            clock.set(position, wall);
+            *self = Self::Wall { clock };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +139,28 @@ mod tests {
         master.set(millis(3_000), millis(9_000));
         consumed.store(48_000, Ordering::Relaxed);
         assert_eq!(master.now(millis(42)), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn handing_over_keeps_the_position_and_advances_on_the_wall() {
+        let consumed = Arc::new(AtomicU64::new(0));
+        let mut master = Master::Audio(audio::Playhead::new(Arc::clone(&consumed), 48_000));
+        consumed.store(48_000, Ordering::Relaxed);
+
+        master.hand_over(millis(5_000));
+
+        assert_eq!(master.now(millis(5_000)), Duration::from_secs(1));
+        assert_eq!(master.now(millis(5_100)), millis(1_100));
+        // Once handed over, the device no longer moves the clock.
+        consumed.store(96_000, Ordering::Relaxed);
+        assert_eq!(master.now(millis(5_100)), millis(1_100));
+    }
+
+    #[test]
+    fn handing_over_a_wall_master_keeps_its_progress() {
+        let mut master = Master::wall(millis(1_000));
+        master.hand_over(millis(500));
+        assert_eq!(master.now(millis(500)), millis(1_500));
+        assert_eq!(master.now(millis(700)), millis(1_700));
     }
 }

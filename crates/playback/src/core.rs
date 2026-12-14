@@ -201,6 +201,16 @@ impl Core {
             feed.begin(&mut self.master);
         }
 
+        // An audio stream can end a few milliseconds before the container's
+        // duration (frame rounding, resampler delay), and the playhead stops
+        // when its ring empties. Once the decoder is done and the feed has
+        // played out, carry the tail on the wall clock so the last frames and
+        // the nominal end still arrive.
+        if !self.paused && self.feed_enabled() && self.media.finished() && self.feed.as_ref().is_some_and(Feed::drained)
+        {
+            self.master.hand_over(wall);
+        }
+
         if let Some(pending) = &self.pending
             && pending.at <= self.master.now(wall)
         {
@@ -413,6 +423,11 @@ impl Core {
             feed.begin_seek();
         }
         self.media.seek(target);
+        // A seek after the tail handed over to wall time returns to the
+        // device's playhead while the device is still healthy.
+        if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
+            self.master = Master::Audio(sink.playhead());
+        }
         self.master.set(target, wall);
         self.pending = None;
         self.first = true;
@@ -431,6 +446,7 @@ mod tests {
 
     const AV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
     const TONE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.flac");
+    const TONE_OGG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.ogg");
     const TARGET: frame::Size = frame::Size::new(80, 45);
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -539,6 +555,51 @@ mod tests {
             "the clock is not at the end yet, so the item is not over"
         );
         assert!(core.ended(end), "the decoder finished and the clock passed the end");
+    }
+
+    #[test]
+    fn an_item_whose_audio_ends_before_its_duration_still_ends() {
+        // tone.ogg reports 1.0065 s but decodes to 1.000 s of audio, so the
+        // audio clock freezes short of the duration when the ring empties.
+        // The tail moves to the wall clock and the item ends.
+        use std::sync::atomic::Ordering;
+
+        let (state, consumed, sink) = FakeSink::new();
+        let mut core = open(TONE_OGG);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+
+        let mut wall = Duration::ZERO;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let _ = core.tick(wall).expect("the playback ticks");
+            // Model a device that drains everything queued at once.
+            {
+                let mut state = state.lock().expect("the fake state");
+                let frames = state.queued.len() / 2;
+                state.queued.clear();
+                consumed.fetch_add(u64::try_from(frames).expect("a frame count"), Ordering::Relaxed);
+            }
+            if core.ended(wall) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the item never ended; position {:?} of {:?}",
+                core.position(wall),
+                core.info().duration
+            );
+            wall = wall.saturating_add(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A seek while the device is still healthy returns the clock to its
+        // playhead; the hand-over is only for the end of the audio stream.
+        core.seek(Duration::from_millis(500), wall);
+        assert!(
+            matches!(core.master, Master::Audio(_)),
+            "a seek returns to the device clock"
+        );
     }
 
     #[test]

@@ -105,3 +105,10 @@ Negative:
   analysis (`audio::spectrum`) is the workspace's one float module, named in
   the crate that owns the device samples; the player receives only band
   levels and quantised wave samples.
+- 2026-12-14: An audio stream can end before the container's duration (MP3
+  frame rounding, resampler delay), and the playhead stops when its ring
+  empties. Once the decoder is finished and the feed has drained, the master
+  hands the tail over to the wall clock at its current position, so the last
+  video frames and the nominal end still arrive; a seek with a healthy device
+  returns to its playhead. Without the hand-over a file whose audio is even a
+  few milliseconds short never reports ended and the queue stalls on it.

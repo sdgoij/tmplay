@@ -1132,7 +1132,7 @@ impl<'a> Player<'a> {
             }
 
             if self.pending.is_none() {
-                if self.media.finished() {
+                if self.media.finished() && self.audio.drained() {
                     if self.restart_at_end {
                         self.seek_to = Some(Duration::ZERO);
                     } else {
@@ -1141,6 +1141,15 @@ impl<'a> Player<'a> {
                 }
                 timeout = AUDIO_POLL;
                 continue;
+            }
+
+            // An audio stream can end before the last video frame (or before
+            // the container's duration); its playhead stops when the ring
+            // empties. Once the decoder and the feed are done, the tail runs
+            // on the wall clock so the remaining frames still come due.
+            let wall = self.started.elapsed();
+            if self.audio.enabled() && self.media.finished() && self.audio.drained() {
+                self.master.hand_over(wall);
             }
 
             let Some(frame) = self.pending.take() else {
@@ -1337,6 +1346,11 @@ impl<'a> Player<'a> {
     fn seek(&mut self, target: Duration) {
         self.audio.begin_seek();
         self.media.seek(target);
+        // A seek after the tail handed over to wall time returns to the
+        // device's playhead while the device is still healthy.
+        if let Some(sink) = self.audio.sink() {
+            self.master = Master::Audio(sink.playhead());
+        }
         self.master.set(target, self.started.elapsed());
         self.pending = None;
         self.last_shown = None;
