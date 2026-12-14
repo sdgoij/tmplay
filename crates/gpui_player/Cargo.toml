@@ -7,6 +7,11 @@ license.workspace = true
 publish.workspace = true
 description = "A GPUI window front end for the tmplay decoders"
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["media/ffmpeg", "playback/ffmpeg"]
+pure-rust = ["media/pure-rust", "playback/pure-rust"]
+
 [dependencies]
 frame.workspace = true
 gpui = "0.3"
@@ -15,8 +20,8 @@ gpui = "0.3"
 # servers; the features resolve to nothing on the other platforms.
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image = "0.25"
-media.workspace = true
-playback.workspace = true
+media = { workspace = true, default-features = false }
+playback = { workspace = true, default-features = false }
 player.workspace = true
 
 [lints]

@@ -7,18 +7,37 @@ license.workspace = true
 publish.workspace = true
 description = "In-process FFmpeg probe and video decoder for tmplay"
 
+[features]
+# The linked FFmpeg build is the default (ADR 003). The pure-Rust backend is an
+# alternative build with no C toolchain: `--no-default-features --features
+# pure-rust` (ADR 0014).
+default = ["ffmpeg"]
+ffmpeg = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next", "dep:image"]
+pure-rust = [
+    "dep:symphonia",
+    "dep:rusty_h264",
+    "dep:yuv",
+    "dep:pic-scale",
+    "dep:rubato",
+]
+
 [dependencies]
-ffmpeg-next.workspace = true
+ffmpeg-next = { workspace = true, optional = true }
 # Static linkage is the only linkage (ADR 003). Without the `static` feature the
 # crate asks for `-lavcodec` as a dylib, and a system directory searched first
 # wins over the prefix's archive.
-ffmpeg-sys-next = { workspace = true, features = ["static"] }
+ffmpeg-sys-next = { workspace = true, features = ["static"], optional = true }
 frame.workspace = true
+symphonia = { workspace = true, optional = true }
+rusty_h264 = { workspace = true, optional = true }
+yuv = { workspace = true, optional = true }
+pic-scale = { workspace = true, optional = true }
+rubato = { workspace = true, optional = true }
 # Attached pictures are decoded with the pure-Rust `image` crate rather than
 # FFmpeg's decoder: the static prefix is built `--disable-autodetect`, so it has
 # no zlib and therefore no PNG decoder, while `image` handles PNG and JPEG from
 # the same packet bytes.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 
 [lints]
 workspace = true

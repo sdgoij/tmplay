@@ -7,10 +7,15 @@ license.workspace = true
 publish.workspace = true
 description = "Surface-independent playback actions and rules for tmplay"
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["media/ffmpeg"]
+pure-rust = ["media/pure-rust"]
+
 [dependencies]
 audio.workspace = true
 frame.workspace = true
-media.workspace = true
+media = { workspace = true, default-features = false }
 player.workspace = true
 
 [lints]

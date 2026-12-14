@@ -207,6 +207,9 @@ fn a_finished_playback_restarts_from_a_seek() {
     assert_eq!(Duration::from_nanos(frame.pts_nanos), Duration::ZERO);
 }
 
+// Rotation comes from the MP4 display matrix, which the pure backend reads
+// once its container parser lands (ADR 0014, Phase 2).
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn a_display_matrix_swaps_the_display_geometry() {
     let mut media = Media::open(fixture("testsrc/rotated.mp4")).expect("the rotated fixture opens");

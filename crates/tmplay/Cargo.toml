@@ -7,15 +7,20 @@ license.workspace = true
 publish.workspace = true
 description = "A terminal media player for the kitty graphics protocol"
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["media/ffmpeg", "playback/ffmpeg", "gpui-player/ffmpeg"]
+pure-rust = ["media/pure-rust", "playback/pure-rust", "gpui-player/pure-rust"]
+
 [dependencies]
 clap.workspace = true
 audio.workspace = true
 frame.workspace = true
-gpui-player.workspace = true
+gpui-player = { workspace = true, default-features = false }
 kitty.workspace = true
-media.workspace = true
+media = { workspace = true, default-features = false }
 player.workspace = true
-playback.workspace = true
+playback = { workspace = true, default-features = false }
 terminal.workspace = true
 
 [dev-dependencies]

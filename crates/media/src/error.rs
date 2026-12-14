@@ -4,8 +4,6 @@
 //! a container with neither audio nor video stream is 5, and a missing or
 //! failing decoder is 4 (see `docs/plan.md`).
 
-use ffmpeg_next as ffmpeg;
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +42,8 @@ pub enum MediaError {
 }
 
 impl MediaError {
-    pub(crate) fn open(path: &Path, error: ffmpeg::Error) -> Self {
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn open(path: &Path, error: impl fmt::Display) -> Self {
         Self::Open {
             path: path.to_path_buf(),
             message: error.to_string(),
@@ -63,21 +62,23 @@ impl MediaError {
         }
     }
 
-    pub(crate) fn decoder(codec: &'static str, error: ffmpeg::Error) -> Self {
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn decoder(codec: &'static str, error: impl fmt::Display) -> Self {
         Self::Decoder {
             codec: codec.to_owned(),
             message: error.to_string(),
         }
     }
 
-    pub(crate) fn decode(codec: &'static str, error: ffmpeg::Error) -> Self {
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn decode(codec: &'static str, error: impl fmt::Display) -> Self {
         Self::Decode {
             codec: codec.to_owned(),
             message: error.to_string(),
         }
     }
 
-    pub(crate) fn seek(error: ffmpeg::Error) -> Self {
+    pub(crate) fn seek(error: impl fmt::Display) -> Self {
         Self::Seek {
             message: error.to_string(),
         }
@@ -95,7 +96,7 @@ impl fmt::Display for MediaError {
                 write!(formatter, "{} has no audio or video stream", path.display())
             }
             Self::CodecUnavailable { codec } => {
-                write!(formatter, "no decoder for {codec} is linked into this FFmpeg build")
+                write!(formatter, "no decoder for {codec} is linked into this build")
             }
             Self::Decoder { codec, message } => {
                 write!(formatter, "cannot open the {codec} decoder: {message}")

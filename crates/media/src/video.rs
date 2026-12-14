@@ -23,16 +23,7 @@ use frame::{Frame as PixelFrame, PixelFormat, Rotation, Size};
 use crate::error::MediaError;
 use crate::media::Hdr;
 use crate::rate::{FrameRate, rescale_nanos};
-
-/// One decoded frame with its presentation time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VideoFrame {
-    /// Nanoseconds in the stream's own timeline, not rebased by the player.
-    pub pts_nanos: u64,
-    /// Pixels in the requested format at the size passed to
-    /// [`VideoFilter::set_target`].
-    pub image: PixelFrame,
-}
+use crate::types::VideoFrame;
 
 pub(crate) struct VideoTrack {
     pub stream: usize,
@@ -206,7 +197,11 @@ impl VideoTrack {
 
     fn pts_nanos(&self, decoded: &ffmpeg::frame::Video) -> u64 {
         if let Some(pts) = decoded.pts().or_else(|| decoded.timestamp())
-            && let Some(nanos) = rescale_nanos(pts, self.time_base)
+            && let Some(nanos) = rescale_nanos(
+                pts,
+                i64::from(self.time_base.numerator()),
+                i64::from(self.time_base.denominator()),
+            )
         {
             return nanos;
         }

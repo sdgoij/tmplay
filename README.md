@@ -53,6 +53,18 @@ AV1 decodes in software through the vendored dav1d, 8- and 10-bit among them
 (ADR 009); a file that opens as HDR warns once on stderr and plays
 untonemapped, because the static build carries no tonemap filter.
 
+A pure-Rust backend is available as a build-time feature for checkouts without
+an FFmpeg/C toolchain (ADR 014):
+
+```sh
+cargo build -p tmplay --no-default-features --features pure-rust
+just test-rust
+```
+
+It currently decodes H.264 (8-bit 4:2:0) video and AAC audio into the same
+pipeline; the FFmpeg build remains the default and covers the full codec
+matrix.
+
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:
 

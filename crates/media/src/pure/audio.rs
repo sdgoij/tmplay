@@ -1,0 +1,419 @@
+//! The pure-Rust audio track: Symphonia decoders, stereo conversion and a
+//! `rubato` resampler to the device's 48 kHz f32 stereo format.
+
+use std::collections::VecDeque;
+
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Indexing, Resampler};
+use symphonia::core::codecs::audio::well_known as audio_known;
+use symphonia::core::codecs::audio::{AudioCodecId, AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::packet::Packet;
+use symphonia::core::units::TimeBase;
+
+use crate::error::MediaError;
+use crate::rate::rescale_nanos;
+use crate::types::{AudioChunk, CHANNELS, SAMPLE_RATE};
+
+/// The resampler works in fixed input chunks of this many source frames.
+const RESAMPLE_CHUNK: usize = 1024;
+/// How many zero chunks the end flush may pump before giving up.
+const MAX_FLUSH_CHUNKS: usize = 32;
+
+pub(crate) struct AudioTrack {
+    pub track_id: u32,
+    codec: &'static str,
+    time_base: TimeBase,
+    decoder: Box<dyn AudioDecoder>,
+    source_rate: u32,
+    source_channels: u16,
+    resampler: Option<ResamplerState>,
+    pending: Vec<f32>,
+    timeline_base: Option<u64>,
+    next_nanos: u64,
+    floor: Option<u64>,
+    produced_frames: u64,
+    total_input_frames: u64,
+    delay_remaining: usize,
+    pub finished: bool,
+}
+
+struct ResamplerState {
+    resampler: Fft<f32>,
+    output_max: usize,
+    rate: u32,
+}
+
+impl AudioTrack {
+    pub(crate) fn new(track_id: u32, params: &AudioCodecParameters, time_base: TimeBase) -> Result<Self, MediaError> {
+        let codec = audio_codec_name(params.codec);
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|error| match error {
+                SymphoniaError::Unsupported(_) => MediaError::codec_unavailable(codec),
+                other => MediaError::Decoder {
+                    codec: codec.to_owned(),
+                    message: other.to_string(),
+                },
+            })?;
+        let decoder_params = decoder.codec_params();
+        let source_rate = decoder_params
+            .sample_rate
+            .or(params.sample_rate)
+            .filter(|rate| *rate > 0)
+            .ok_or_else(|| MediaError::Decoder {
+                codec: codec.to_owned(),
+                message: "the stream did not name a sample rate".to_owned(),
+            })?;
+        let channels = decoder_params
+            .channels
+            .as_ref()
+            .or(params.channels.as_ref())
+            .map(|channels| channels.count())
+            .filter(|count| *count > 0)
+            .ok_or_else(|| MediaError::Decoder {
+                codec: codec.to_owned(),
+                message: "the stream did not name a channel layout".to_owned(),
+            })?;
+        let source_channels = u16::try_from(channels).unwrap_or(u16::MAX);
+        Ok(Self {
+            track_id,
+            codec,
+            time_base,
+            decoder,
+            source_rate,
+            source_channels,
+            resampler: None,
+            pending: Vec::new(),
+            timeline_base: None,
+            next_nanos: 0,
+            floor: None,
+            produced_frames: 0,
+            total_input_frames: 0,
+            delay_remaining: 0,
+            finished: false,
+        })
+    }
+
+    pub(crate) const fn codec(&self) -> &'static str {
+        self.codec
+    }
+
+    pub(crate) const fn rate(&self) -> u32 {
+        self.source_rate
+    }
+
+    pub(crate) const fn channels(&self) -> u16 {
+        self.source_channels
+    }
+
+    pub(crate) fn send_packet(&mut self, packet: &Packet, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
+        let sample_rate;
+        let frames;
+        let mut interleaved = Vec::<f32>::new();
+        let channel_count;
+        {
+            let decoded = match self.decoder.decode(packet) {
+                Ok(decoded) => decoded,
+                Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => return Ok(()),
+                Err(SymphoniaError::ResetRequired) => return Ok(()),
+                Err(error) => {
+                    return Err(MediaError::Decode {
+                        codec: self.codec.to_owned(),
+                        message: error.to_string(),
+                    });
+                }
+            };
+            frames = decoded.frames();
+            if frames == 0 {
+                return Ok(());
+            }
+            sample_rate = decoded.spec().rate();
+            channel_count = decoded.spec().channels().count();
+            decoded.copy_to_vec_interleaved::<f32>(&mut interleaved);
+        }
+
+        if self.timeline_base.is_none() {
+            let pts = rescale_nanos(
+                packet.pts.get(),
+                i64::from(self.time_base.numer.get()),
+                i64::from(self.time_base.denom.get()),
+            )
+            .unwrap_or(0);
+            self.timeline_base = Some(pts);
+            self.next_nanos = pts;
+        }
+
+        self.ensure_resampler(sample_rate)?;
+        push_stereo(&mut self.pending, &interleaved, channel_count);
+        self.total_input_frames = self.total_input_frames.saturating_add(frames as u64);
+        self.process_pending(queue, None)
+    }
+
+    pub(crate) fn finish(&mut self, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let Some(state) = self.resampler.as_mut() else {
+            return Ok(());
+        };
+        let rate = state.rate;
+        let expected = u128::from(self.total_input_frames) * u128::from(SAMPLE_RATE) / u128::from(rate);
+        let expected = u64::try_from(expected).unwrap_or(u64::MAX);
+
+        let need = state.resampler.input_frames_next();
+        let leftover_frames = self.pending.len() / CHANNELS;
+        if leftover_frames > 0 {
+            let mut input = std::mem::take(&mut self.pending);
+            input.resize(need * CHANNELS, 0.0);
+            let (out, produced) = run_chunk(state, &input, Some(leftover_frames))?;
+            self.emit_output(&out[..produced * CHANNELS], produced, queue, Some(expected))?;
+        }
+
+        let zeros = vec![0.0f32; need * CHANNELS];
+        for _ in 0..MAX_FLUSH_CHUNKS {
+            if self.produced_frames >= expected {
+                break;
+            }
+            let Some(state) = self.resampler.as_mut() else {
+                break;
+            };
+            let (out, produced) = run_chunk(state, &zeros, Some(0))?;
+            if produced == 0 {
+                break;
+            }
+            self.emit_output(&out[..produced * CHANNELS], produced, queue, Some(expected))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn seek(&mut self, target_nanos: u64) {
+        self.decoder.reset();
+        self.resampler = None;
+        self.pending.clear();
+        self.timeline_base = None;
+        self.next_nanos = 0;
+        self.floor = Some(target_nanos);
+        self.produced_frames = 0;
+        self.total_input_frames = 0;
+        self.delay_remaining = 0;
+        self.finished = false;
+    }
+
+    fn ensure_resampler(&mut self, rate: u32) -> Result<(), MediaError> {
+        if self.resampler.as_ref().is_some_and(|state| state.rate == rate) {
+            return Ok(());
+        }
+        let resampler = Fft::<f32>::new(
+            rate as usize,
+            SAMPLE_RATE as usize,
+            RESAMPLE_CHUNK,
+            CHANNELS,
+            FixedSync::Input,
+        )
+        .map_err(|error| MediaError::Decoder {
+            codec: "rubato".to_owned(),
+            message: format!("{error:?}"),
+        })?;
+        let output_max = resampler.output_frames_max().max(resampler.output_frames_next());
+        self.delay_remaining = resampler.output_delay();
+        self.resampler = Some(ResamplerState {
+            resampler,
+            output_max,
+            rate,
+        });
+        Ok(())
+    }
+
+    fn process_pending(&mut self, queue: &mut VecDeque<AudioChunk>, cap: Option<u64>) -> Result<(), MediaError> {
+        loop {
+            let need = match self.resampler.as_ref() {
+                Some(state) => state.resampler.input_frames_next(),
+                None => return Ok(()),
+            };
+            if self.pending.len() < need * CHANNELS {
+                return Ok(());
+            }
+            let (out, produced) = {
+                let Some(state) = self.resampler.as_mut() else {
+                    return Ok(());
+                };
+                run_chunk(state, &self.pending[..need * CHANNELS], None)?
+            };
+            self.pending.drain(..need * CHANNELS);
+            self.emit_output(&out[..produced * CHANNELS], produced, queue, cap)?;
+        }
+    }
+
+    fn emit_output(
+        &mut self,
+        data: &[f32],
+        frames: usize,
+        queue: &mut VecDeque<AudioChunk>,
+        cap: Option<u64>,
+    ) -> Result<(), MediaError> {
+        let mut sample_start = 0usize;
+        let mut remaining = frames;
+
+        // Drop the resampler's startup delay once; those frames precede the
+        // first real source sample.
+        if self.delay_remaining > 0 {
+            let skip = self.delay_remaining.min(remaining);
+            self.delay_remaining -= skip;
+            sample_start += skip * CHANNELS;
+            remaining -= skip;
+        }
+        if remaining == 0 {
+            return Ok(());
+        }
+
+        let mut start = self.next_nanos;
+        if let Some(floor) = self.floor {
+            if start < floor {
+                let skip = frames_between(start, floor);
+                if skip >= remaining {
+                    self.produced_frames = self.produced_frames.saturating_add(remaining as u64);
+                    self.next_nanos = start.saturating_add(chunk_nanos(remaining));
+                    return Ok(());
+                }
+                sample_start += skip * CHANNELS;
+                remaining -= skip;
+                self.produced_frames = self.produced_frames.saturating_add(skip as u64);
+                start = floor;
+            }
+            self.floor = None;
+        }
+
+        if let Some(limit) = cap {
+            let remaining_cap = limit.saturating_sub(self.produced_frames);
+            let remaining_cap = usize::try_from(remaining_cap).unwrap_or(usize::MAX);
+            remaining = remaining.min(remaining_cap);
+        }
+        if remaining == 0 {
+            self.next_nanos = start;
+            return Ok(());
+        }
+
+        let end = sample_start + remaining * CHANNELS;
+        if end > data.len() {
+            return Err(MediaError::Surface {
+                message: format!(
+                    "the resampler emitted fewer samples than it claimed: {end} > {}",
+                    data.len()
+                ),
+            });
+        }
+        let samples = data[sample_start..end].to_vec();
+        self.next_nanos = start.saturating_add(chunk_nanos(remaining));
+        self.produced_frames = self.produced_frames.saturating_add(remaining as u64);
+        queue.push_back(AudioChunk {
+            pts_nanos: start,
+            samples,
+        });
+        Ok(())
+    }
+}
+
+fn run_chunk(
+    state: &mut ResamplerState,
+    input: &[f32],
+    partial: Option<usize>,
+) -> Result<(Vec<f32>, usize), MediaError> {
+    let need = state.resampler.input_frames_next();
+    let input_adapter = InterleavedSlice::new(input, CHANNELS, need).map_err(|error| MediaError::Decoder {
+        codec: "rubato".to_owned(),
+        message: format!("{error:?}"),
+    })?;
+    let mut output = vec![0.0f32; state.output_max * CHANNELS];
+    let mut output_adapter =
+        InterleavedSlice::new_mut(&mut output, CHANNELS, state.output_max).map_err(|error| MediaError::Decoder {
+            codec: "rubato".to_owned(),
+            message: format!("{error:?}"),
+        })?;
+    let produced = if let Some(partial) = partial {
+        let indexing = Indexing::new().partial_len(partial);
+        state
+            .resampler
+            .process_into_buffer(&input_adapter, &mut output_adapter, Some(&indexing))
+            .map_err(|error| MediaError::Decode {
+                codec: "rubato".to_owned(),
+                message: error.to_string(),
+            })?
+            .1
+    } else {
+        state
+            .resampler
+            .process_into_buffer(&input_adapter, &mut output_adapter, None)
+            .map_err(|error| MediaError::Decode {
+                codec: "rubato".to_owned(),
+                message: error.to_string(),
+            })?
+            .1
+    };
+    Ok((output, produced))
+}
+
+fn push_stereo(pending: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
+    match channels {
+        0 => {}
+        1 => {
+            for &sample in interleaved {
+                pending.push(sample);
+                pending.push(sample);
+            }
+        }
+        2 => pending.extend_from_slice(interleaved),
+        _ => {
+            for frame in interleaved.chunks_exact(channels) {
+                pending.push(frame[0]);
+                pending.push(frame[1]);
+            }
+        }
+    }
+}
+
+fn audio_codec_name(id: AudioCodecId) -> &'static str {
+    if id == audio_known::CODEC_ID_AAC {
+        "aac"
+    } else if id == audio_known::CODEC_ID_MP3 {
+        "mp3"
+    } else if id == audio_known::CODEC_ID_FLAC {
+        "flac"
+    } else if id == audio_known::CODEC_ID_VORBIS {
+        "vorbis"
+    } else if id == audio_known::CODEC_ID_OPUS {
+        "opus"
+    } else if id == audio_known::CODEC_ID_ALAC {
+        "alac"
+    } else if id == audio_known::CODEC_ID_PCM_S16LE {
+        "pcm_s16le"
+    } else if id == audio_known::CODEC_ID_PCM_S16BE {
+        "pcm_s16be"
+    } else if id == audio_known::CODEC_ID_PCM_S24LE {
+        "pcm_s24le"
+    } else if id == audio_known::CODEC_ID_PCM_S32LE {
+        "pcm_s32le"
+    } else if id == audio_known::CODEC_ID_PCM_F32LE {
+        "pcm_f32le"
+    } else if id == audio_known::CODEC_ID_PCM_S8 {
+        "pcm_s8"
+    } else if id == audio_known::CODEC_ID_PCM_U8 {
+        "pcm_u8"
+    } else {
+        "unknown"
+    }
+}
+
+/// Whole output frames that fit in `nanos` at [`SAMPLE_RATE`].
+fn frames_between(nanos: u64, target: u64) -> usize {
+    let span = u128::from(target.saturating_sub(nanos));
+    let frames = span * u128::from(SAMPLE_RATE) / 1_000_000_000;
+    usize::try_from(frames).unwrap_or(usize::MAX)
+}
+
+/// The duration of `frames` output frames, in nanoseconds, without overflow.
+fn chunk_nanos(frames: usize) -> u64 {
+    let nanos = u128::try_from(frames).unwrap_or(u128::MAX) * 1_000_000_000 / u128::from(SAMPLE_RATE);
+    u64::try_from(nanos).unwrap_or(u64::MAX)
+}

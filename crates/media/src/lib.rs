@@ -1,30 +1,50 @@
 //! In-process media decoding for tmplay.
 //!
-//! Everything here links FFmpeg through the safe `ffmpeg-next` API; there is no
-//! `ffmpeg`/`ffprobe` child process and no rawvideo pipe (ADR 003). The crate
-//! sees `frame` because a decoded picture is a `frame::Frame`, and it owns the
-//! timebase arithmetic so no float decides when a frame is shown.
+//! The crate has two interchangeable backends selected at build time: the
+//! default linked FFmpeg (`ffmpeg`, ADR 003) and a pure-Rust pipeline
+//! (`pure-rust`, ADR 0014). The player never sees a backend type: a decoded
+//! picture is a `frame::Frame`, audio is interleaved f32 stereo at 48 kHz, and
+//! the timebase arithmetic is integer.
 //!
 //! A [`Media`] is one demux/decode thread. It hands the player owned RGB24
-//! frames at the layout's exact size and interleaved f32 stereo audio at 48
-//! kHz; the player never sees an FFmpeg type.
+//! (or BGRA for the window) frames at the layout's exact size.
 
+#[cfg(not(any(feature = "ffmpeg", feature = "pure-rust")))]
+compile_error!("enable exactly one media backend: `ffmpeg` or `pure-rust`");
+#[cfg(all(feature = "ffmpeg", feature = "pure-rust"))]
+compile_error!("enable only one media backend, not both `ffmpeg` and `pure-rust`");
+
+#[cfg(feature = "ffmpeg")]
 mod audio;
+#[cfg(feature = "ffmpeg")]
 mod cover;
-mod error;
+#[cfg(feature = "ffmpeg")]
+mod ffmpeg_backend;
+#[cfg(feature = "ffmpeg")]
 mod input;
-mod media;
-mod rate;
-mod rotation;
+#[cfg(feature = "ffmpeg")]
 mod video;
 
-pub use audio::{AudioChunk, CHANNELS, SAMPLE_RATE};
+mod error;
+mod media;
+#[cfg(feature = "pure-rust")]
+mod pure;
+mod rate;
+#[cfg(feature = "ffmpeg")]
+mod rotation;
+mod types;
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) use ffmpeg_backend as backend;
+#[cfg(feature = "pure-rust")]
+pub(crate) use pure as backend;
+
 pub use error::MediaError;
 pub use media::{AudioInfo, Hdr, Media, MediaInfo, Poll, VideoInfo};
 pub use rate::FrameRate;
-pub use video::VideoFrame;
+pub use types::{AudioChunk, CHANNELS, SAMPLE_RATE, VideoFrame};
 
-/// Initialises libavformat and libavcodec. Idempotent.
+/// Initialises the selected backend. Idempotent.
 ///
 /// [`Media::open`] calls this itself; the binary calls it before it touches
 /// the terminal so a link-level failure is reported on a clean screen.
@@ -33,13 +53,20 @@ pub use video::VideoFrame;
 /// owns, so it is silenced: a warning during a mid-session open would land in
 /// the picture, and every failure the player cares about is a [`MediaError`].
 pub fn init() -> Result<(), MediaError> {
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Quiet);
-    ffmpeg_next::init().map_err(|error| MediaError::Init {
-        message: error.to_string(),
-    })
+    #[cfg(feature = "ffmpeg")]
+    {
+        ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Quiet);
+        ffmpeg_next::init().map_err(|error| MediaError::Init {
+            message: error.to_string(),
+        })
+    }
+    #[cfg(feature = "pure-rust")]
+    {
+        Ok(())
+    }
 }
 
-/// A decoder the player expects FFmpeg to provide.
+/// A decoder the player expects the backend to provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Codec {
     pub name: &'static str,
@@ -52,10 +79,7 @@ pub struct Codec {
 /// the containers the README claims play, and the rest are the video codecs it
 /// names. A build missing one still runs, and the probe is how the gap is seen
 /// before a file fails with exit 4.
-///
-/// The lookup is by codec id, like `Media::open`: a distribution may ship the
-/// H.264 decoder under a name other than `h264` (Fedora's free build does),
-/// and the question is whether a stream with that codec can be decoded at all.
+#[cfg(feature = "ffmpeg")]
 pub fn codecs() -> [Codec; 9] {
     use ffmpeg_next::codec::{Id, decoder};
 
@@ -76,10 +100,25 @@ pub fn codecs() -> [Codec; 9] {
     })
 }
 
-/// The linked library versions, for `tmplay --probe`.
-///
-/// A build compiles against one FFmpeg and runs against another often enough
-/// that naming both halves is worth one line.
+/// The pure-Rust backend's decoder table, in the same order as FFmpeg's.
+#[cfg(feature = "pure-rust")]
+pub fn codecs() -> [Codec; 9] {
+    [
+        ("h264", true),
+        ("hevc", false),
+        ("av1", false),
+        ("vp9", false),
+        ("aac", true),
+        ("opus", false),
+        ("mp3", true),
+        ("flac", true),
+        ("vorbis", true),
+    ]
+    .map(|(name, available)| Codec { name, available })
+}
+
+/// The backend and library versions, for `tmplay --probe`.
+#[cfg(feature = "ffmpeg")]
 pub fn version() -> String {
     let format = ffmpeg_next::format::version();
     let codec = ffmpeg_next::codec::version();
@@ -98,6 +137,12 @@ pub fn version() -> String {
     )
 }
 
+/// The pure-Rust backend identifies itself as such.
+#[cfg(feature = "pure-rust")]
+pub fn version() -> String {
+    "pure-rust (no FFmpeg)".to_owned()
+}
+
 #[cfg(test)]
 // A test may `expect` with a message; production code may not.
 #[allow(clippy::expect_used)]
@@ -110,6 +155,7 @@ mod tests {
         init().expect("the second init");
     }
 
+    #[cfg(feature = "ffmpeg")]
     #[test]
     fn the_ffmpeg_logger_is_silenced() {
         init().expect("init");
@@ -134,6 +180,7 @@ mod tests {
         // these cannot run the integration tests either.
         assert!(available("h264"), "the H.264 decoder is missing");
         assert!(available("aac"), "the AAC decoder is missing");
+        #[cfg(feature = "ffmpeg")]
         assert!(available("av1"), "the AV1 decoder is missing");
     }
 }

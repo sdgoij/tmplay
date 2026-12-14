@@ -1011,6 +1011,21 @@ mod tests {
             if !runs_cargo {
                 continue;
             }
+            // The pure-Rust recipes are the exception (ADR 014): they must
+            // never install or link the FFmpeg prefix.
+            if body.contains("--features pure-rust") {
+                assert!(
+                    body.contains("--no-default-features"),
+                    "recipe `{name}` enables pure-rust without --no-default-features"
+                );
+                assert!(
+                    !dependencies
+                        .split_whitespace()
+                        .any(|dependency| dependency == "_ffmpeg"),
+                    "recipe `{name}` builds the pure backend but depends on `_ffmpeg`"
+                );
+                continue;
+            }
             checked += 1;
             assert!(
                 dependencies

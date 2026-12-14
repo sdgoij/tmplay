@@ -19,6 +19,7 @@ and what was rejected.
 | [011](0011-playback-core.md) | A playback core shared by both surfaces |
 | [012](0012-av-start-alignment.md) | Preroll the first frame so picture and sound start together |
 | [013](0013-window-frame-format.md) | Decode directly into the window's BGRA byte order |
+| [014](0014-pure-rust-media-backend.md) | A pure-Rust media backend behind a build-time feature |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link

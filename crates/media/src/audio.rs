@@ -20,24 +20,11 @@ use ffmpeg_next as ffmpeg;
 
 use crate::error::MediaError;
 use crate::rate::rescale_nanos;
+use crate::types::{AudioChunk, CHANNELS, SAMPLE_RATE};
 use crate::video::is_again;
-
-/// The rate the device plays. The decoder resamples; the device never converts.
-pub const SAMPLE_RATE: u32 = 48_000;
-/// Interleaved stereo is the one channel count the device sees.
-pub const CHANNELS: usize = 2;
 
 /// The codec name an error uses when the resampler, not a decoder, failed.
 const RESAMPLER: &str = "swresample";
-
-/// One block of interleaved stereo samples and where they start.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioChunk {
-    /// Nanoseconds in the stream's own timeline, not rebased by the player.
-    pub pts_nanos: u64,
-    /// Interleaved left/right samples at [`SAMPLE_RATE`].
-    pub samples: Vec<f32>,
-}
 
 pub(crate) struct AudioTrack {
     pub stream: usize,
@@ -171,7 +158,11 @@ impl AudioTrack {
 
     fn pts_nanos(&mut self, decoded: &ffmpeg::frame::Audio) -> u64 {
         if let Some(pts) = decoded.pts().or_else(|| decoded.timestamp())
-            && let Some(nanos) = rescale_nanos(pts, self.time_base)
+            && let Some(nanos) = rescale_nanos(
+                pts,
+                i64::from(self.time_base.numerator()),
+                i64::from(self.time_base.denominator()),
+            )
         {
             return nanos;
         }

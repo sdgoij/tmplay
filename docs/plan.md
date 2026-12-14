@@ -941,6 +941,11 @@ crate that needs it.
 | `cpal` | audio output device | Apache-2.0/MIT |
 | `ringbuf` | the SPSC audio ring | MIT/Apache-2.0 |
 | `ffmpeg-next` | safe in-process demux, decode, `swscale`, `swresample` (no avdevice/avfilter) | WTFPL |
+| `symphonia` | pure-Rust demux (MP4/MKV/OGG/WAV/AIFF/FLAC/MP3) and audio codecs (`pure-rust`) | MPL-2.0 |
+| `rusty_h264` | pure-Rust H.264 decoder (`pure-rust`) | BSD-2-Clause |
+| `yuv` | planar YUV to RGB24/RGBA32/BGRA32 (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
+| `pic-scale` | pure-Rust resizing to the layout target (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
+| `rubato` | pure-Rust audio resampling to 48 kHz (`pure-rust`) | MIT/Apache-2.0 |
 | `thiserror` | named error enums | MIT/Apache-2.0 |
 | `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
 | `signal-hook` | `SIGINT`/`SIGTERM` without unsafe | Apache-2.0/MIT |
@@ -1406,3 +1411,54 @@ fullscreen and a queue on all three platforms, with the terminal's behaviour
 unchanged; the mode switch, the action maps, the clock rules and the OSD
 formatting are unit-tested; the host-gated cases cover the window itself; CI is
 green, and the README, the ADRs and the crate table describe the result.
+
+### M11 — pure-Rust media backend (ADR 014)
+
+A build-time choice on `media`: `--no-default-features --features pure-rust`
+replaces the linked FFmpeg with a pure-Rust pipeline, and the feature forwards
+through `playback`, `gpui-player` and `tmplay`. The shared `Media` worker,
+queues, seek generations and error/timebase types are backend-agnostic; the
+FFmpeg code lives in `ffmpeg_backend` and the pure code in `pure/`.
+
+#### Phase 0 — seam and fixture proof (landed)
+
+- `media` features `default = ["ffmpeg"]` and `pure-rust` (mutually exclusive,
+  `compile_error!` otherwise), with `build.rs` emitting the dav1d link only for
+  the FFmpeg feature.
+- Pure engine: Symphonia demux, `rusty_h264` H.264 decode with annex-B/avcC
+  conversion and POC display reorder, `yuv` + `pic-scale` conversion/scaling to
+  RGB24/RGBA32/BGRA32, AAC decode and `rubato` resampling to 48 kHz stereo with
+  startup-delay trim, seek floor and integer timestamps.
+- `media/tests/decode.rs` and `media/tests/audio.rs` pass on both backends.
+  Rotation, the audio-only matrix/cover art and AV1 stay FFmpeg-gated until
+  their phases.
+- Just recipes: `build-rust`, `clippy-rust`, `test-rust`, `gate-rust`.
+
+#### Phase 1 — audio-only parity
+
+- Add Opus decoding (`opus-decoder`) and cover art (`lofty` + `image`) to the
+  pure engine; ungate `audio_only.rs` and add `tone.mp3` delay/gapless cases.
+- Probe/status wording stays backend-neutral; `--probe` names the backend.
+
+#### Phase 2 — video parity and detail
+
+- AV1 through `rav1d` (or a pure-Rust API/wrapper that keeps `unsafe` out of
+  the workspace crates), HEVC and VP9.
+- Read rotation from the MP4 `tkhd` display matrix and MKV Colour, 10/12-bit
+  and HDR reporting, real keyframe seek tables and `ctts`/VFR timestamps.
+- Run the full video/AV1/measurement suite under `pure-rust` and record a
+  pure-vs-FFmpeg table in `docs/perf.md`.
+
+#### Phase 3 — release and CI
+
+- A CI job that builds and tests the pure backend with no FFmpeg tools or
+  prefix, release archives for the pure build, and licensing/notice updates.
+
+#### Risks
+
+| Risk | Mitigation |
+|---|---|
+| Pure H.264 is 8-bit 4:2:0 only and slower than FFmpeg | keep FFmpeg the default; exit 4 naming the codec for unsupported streams; measure in Phase 2 |
+| Symphonia video support is audio-first | verify each container/stream change against committed fixtures; keep rotation/VFR work isolated |
+| `rav1d` exposes a C-style `unsafe` API | used only behind a reviewed safe wrapper in Phase 2, or replaced by a safe pure-Rust AV1 crate |
+| Pure build drifts from FFmpeg behaviour | both backends share the public `Media` tests and the same `Media` core; gate both in CI from Phase 3 |

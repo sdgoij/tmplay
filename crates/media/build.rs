@@ -17,5 +17,8 @@
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
-    println!("cargo:rustc-link-lib=static:+whole-archive=dav1d");
+    // Only the linked-FFmpeg backend links the vendored dav1d (ADR 009, 0014).
+    if std::env::var_os("CARGO_FEATURE_FFMPEG").is_some() {
+        println!("cargo:rustc-link-lib=static:+whole-archive=dav1d");
+    }
 }

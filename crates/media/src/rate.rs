@@ -1,10 +1,6 @@
 //! Frame rates as an integer ratio and the timestamp arithmetic built on them.
 
-use ffmpeg_next as ffmpeg;
-
 use std::time::Duration;
-
-use ffmpeg::Rational;
 
 /// A frame rate as `numerator / denominator`, never zero.
 ///
@@ -29,6 +25,23 @@ impl FrameRate {
         } else {
             Some(Self { numerator, denominator })
         }
+    }
+
+    /// Builds a rate from two positive parts, reducing the ratio.
+    pub(crate) fn from_parts(numerator: i64, denominator: i64) -> Option<Self> {
+        if numerator <= 0 || denominator <= 0 {
+            return None;
+        }
+        let mut a = u64::try_from(numerator).ok()?;
+        let mut b = u64::try_from(denominator).ok()?;
+        while b != 0 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        let numerator = u32::try_from(u64::try_from(numerator).ok()? / a).ok()?;
+        let denominator = u32::try_from(u64::try_from(denominator).ok()? / a).ok()?;
+        Self::new(numerator, denominator)
     }
 
     pub const fn numerator(self) -> u32 {
@@ -56,12 +69,6 @@ impl FrameRate {
         let rounded = (u64::from(self.numerator) + u64::from(self.denominator) / 2) / u64::from(self.denominator);
         u32::try_from(rounded).unwrap_or(u32::MAX)
     }
-
-    pub(crate) fn from_rational(value: Rational) -> Option<Self> {
-        let numerator = u32::try_from(value.numerator()).ok()?;
-        let denominator = u32::try_from(value.denominator()).ok()?;
-        Self::new(numerator, denominator)
-    }
 }
 
 /// Rescales a stream timestamp into nanoseconds without a float.
@@ -69,13 +76,11 @@ impl FrameRate {
 /// A negative timestamp (a frame before the stream's start) has no meaningful
 /// presentation time and returns `None`, so the caller can use its index
 /// fallback instead.
-pub(crate) fn rescale_nanos(pts: i64, time_base: Rational) -> Option<u64> {
-    let numerator = i128::from(time_base.numerator());
-    let denominator = i128::from(time_base.denominator());
+pub(crate) fn rescale_nanos(pts: i64, numerator: i64, denominator: i64) -> Option<u64> {
     if numerator <= 0 || denominator <= 0 {
         return None;
     }
-    let nanos = i128::from(pts) * numerator * 1_000_000_000 / denominator;
+    let nanos = i128::from(pts) * i128::from(numerator) * 1_000_000_000 / i128::from(denominator);
     if nanos < 0 {
         return None;
     }
@@ -113,16 +118,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reduced_rate_is_the_same_ratio() {
+        assert_eq!(FrameRate::from_parts(10_240, 1_024), FrameRate::new(10, 1));
+        assert_eq!(FrameRate::from_parts(30_000, 1_001), FrameRate::new(30_000, 1_001));
+        assert_eq!(FrameRate::from_parts(0, 10), None);
+        assert_eq!(FrameRate::from_parts(-1, 10), None);
+    }
+
+    #[test]
     fn a_timebase_rescales_to_nanoseconds() {
-        assert_eq!(rescale_nanos(1024, Rational(1, 10_240)), Some(100_000_000));
-        assert_eq!(rescale_nanos(0, Rational(1, 1000)), Some(0));
-        assert_eq!(rescale_nanos(1, Rational(1, 1_000_000_000)), Some(1));
+        assert_eq!(rescale_nanos(1024, 1, 10_240), Some(100_000_000));
+        assert_eq!(rescale_nanos(0, 1, 1000), Some(0));
+        assert_eq!(rescale_nanos(1, 1, 1_000_000_000), Some(1));
     }
 
     #[test]
     fn a_negative_or_degenerate_timebase_has_no_timestamp() {
-        assert_eq!(rescale_nanos(-1, Rational(1, 1000)), None);
-        assert_eq!(rescale_nanos(5, Rational(0, 1)), None);
-        assert_eq!(rescale_nanos(5, Rational(1, 0)), None);
+        assert_eq!(rescale_nanos(-1, 1, 1000), None);
+        assert_eq!(rescale_nanos(5, 0, 1), None);
+        assert_eq!(rescale_nanos(5, 1, 0), None);
     }
 }

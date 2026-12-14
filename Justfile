@@ -76,6 +76,22 @@ test: _ffmpeg
 test-long: _ffmpeg
     {{cargo}} test --workspace --release -- --include-ignored
 
+# Build the player with the pure-Rust media backend: no FFmpeg and no C
+# toolchain (ADR 0014).
+build-rust:
+    {{cargo}} build -p tmplay --no-default-features --features pure-rust
+
+# Lint the pure-Rust backend build with warnings as errors.
+clippy-rust:
+    {{cargo}} clippy -p media --all-targets --no-default-features --features pure-rust -- -D warnings
+
+# The media crate's suite through the pure-Rust backend.
+test-rust:
+    {{cargo}} test -p media --no-default-features --features pure-rust
+
+# Gate for the pure-Rust backend slice.
+gate-rust: fmt clippy-rust deny test-rust
+
 # The real audio device smoke test. Needs an output device, so it is opt-in and
 # never part of the gate or `test-long`.
 test-device: _ffmpeg

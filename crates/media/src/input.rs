@@ -55,7 +55,7 @@ pub(crate) fn probe(input: &Input, path: &Path) -> Result<Streams, MediaError> {
         time_base: stream.time_base(),
         // `avg_frame_rate` is the presentation rate for a variable-rate
         // file; `r_frame_rate` is the decoder's ceiling and the fallback.
-        rate: FrameRate::from_rational(stream.avg_frame_rate()).or_else(|| FrameRate::from_rational(stream.rate())),
+        rate: rate_from_rational(stream.avg_frame_rate()).or_else(|| rate_from_rational(stream.rate())),
         rotation: stream_rotation(&stream),
     });
 
@@ -108,6 +108,10 @@ pub(crate) fn container_duration(input: &Input) -> Option<Duration> {
     } else {
         None
     }
+}
+
+fn rate_from_rational(value: Rational) -> Option<FrameRate> {
+    FrameRate::from_parts(i64::from(value.numerator()), i64::from(value.denominator()))
 }
 
 /// Reads the display matrix, then the older `rotate` metadata.
