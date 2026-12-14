@@ -946,6 +946,8 @@ crate that needs it.
 | `yuv` | planar YUV to RGB24/RGBA32/BGRA32 (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
 | `pic-scale` | pure-Rust resizing to the layout target (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
 | `rubato` | pure-Rust audio resampling to 48 kHz (`pure-rust`) | MIT/Apache-2.0 |
+| `opus-decoder` | pure-Rust Opus decoder (`pure-rust`) | MIT/Apache-2.0 |
+| `lofty` | embedded cover/tag reading (`pure-rust` and cover fallback) | MIT/Apache-2.0 |
 | `thiserror` | named error enums | MIT/Apache-2.0 |
 | `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
 | `signal-hook` | `SIGINT`/`SIGTERM` without unsafe | Apache-2.0/MIT |
@@ -1434,11 +1436,17 @@ FFmpeg code lives in `ffmpeg_backend` and the pure code in `pure/`.
   their phases.
 - Just recipes: `build-rust`, `clippy-rust`, `test-rust`, `gate-rust`.
 
-#### Phase 1 — audio-only parity
+Phase 0–1 exit: `media/tests/decode.rs`, `audio.rs` and `audio_only.rs` pass
+under both backends; `audio_only.rs` is ungated, `tone.mp3` starts at its LAME
+encoder delay, and Opus pre-skip/packet trims land on 48 kHz stereo.
 
-- Add Opus decoding (`opus-decoder`) and cover art (`lofty` + `image`) to the
-  pure engine; ungate `audio_only.rs` and add `tone.mp3` delay/gapless cases.
-- Probe/status wording stays backend-neutral; `--probe` names the backend.
+#### Phase 1 — audio-only parity (landed)
+
+- Opus decoding via `opus-decoder` (Ogg/MP4, mono/stereo, pre-skip and packet
+  trim handling) and cover art via `lofty` + `image` (front cover preferred,
+  first picture fallback, PNG and JPEG).
+- `media/tests/audio_only.rs` now runs against both backends: WAV/FLAC/MP3/Opus,
+  the MP3 encoder-delay start offset, and JPEG/PNG cover fixtures.
 
 #### Phase 2 — video parity and detail
 

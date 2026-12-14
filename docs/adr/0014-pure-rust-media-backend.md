@@ -1,6 +1,6 @@
 # ADR 014 — A pure-Rust media backend behind a build-time feature
 
-- Status: Accepted (Phase 0 landed)
+- Status: Accepted (Phases 0–1 landed)
 - Date: 2026-12-14
 - Related: ADR 003 (in-process FFmpeg), ADR 004 (audio master clock), ADR 009 (dav1d), ADR 013 (window byte order)
 
@@ -31,9 +31,11 @@ the crate into a backend-agnostic core and two engines:
   MKV/WebM, OGG, WAV, AIFF, FLAC, MP3), `rusty_h264` decodes 8-bit 4:2:0 H.264,
   `yuv` converts planes to RGB24/RGBA32/BGRA32, `pic-scale` resizes to the
   layout target, and `rubato` resamples decoded audio to 48 kHz f32 stereo.
-  Symphonia's AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler.
-  B-pictures are reordered by POC in a small display-order buffer before
-  presentation timestamps are assigned.
+  Symphonia's AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler;
+  Ogg/MP4 Opus decodes through `opus-decoder` with pre-skip and packet trims.
+  Attached cover art is read with `lofty` and decoded with `image`. B-pictures
+  are reordered by POC in a small display-order buffer before presentation
+  timestamps are assigned.
 
 Feature forwarding keeps the choice at the binary:
 
@@ -47,7 +49,7 @@ Feature forwarding keeps the choice at the binary:
 `ffmpeg` and `pure-rust` features forwarding to `media`; their `media`
 dependencies use `default-features = false`.
 
-### Phase 0 scope (this change)
+### Phase 0–1 scope (this change)
 
 Proven and tested through the existing `Media` API:
 
@@ -55,18 +57,20 @@ Proven and tested through the existing `Media` API:
   reordering and keyframe seeking;
 - RGB24/RGBA32/BGRA32 output at any target size, with the BGRA/RGB relation the
   window test pins;
-- AAC in MP4 decoded and resampled to 48 kHz stereo, with seek floor discarding;
-- the fixture suites `media/tests/decode.rs` and `media/tests/audio.rs` pass
-  under both backends on the same committed fixtures.
+- AAC in MP4 and MP3/FLAC/Vorbis/PCM/Opus audio-only containers, resampled to
+  48 kHz stereo, with seek floor discarding, MP3 encoder-delay start offset,
+  and Opus pre-skip/packet trims;
+- cover art read from tags (JPEG and PNG) via `lofty` + `image`;
+- the fixture suites `media/tests/decode.rs`, `media/tests/audio.rs` and
+  `media/tests/audio_only.rs` pass under both backends on the same committed
+  fixtures.
 
 Deferred to later phases:
 
-1. **Phase 1**: audio-only parity (Opus via a pure decoder, cover art via
-   `lofty` + `image`, `tone.wav`/`flac`/`mp3`/`ogg` fixtures, gapless tags).
-2. **Phase 2**: AV1 (`rav1d`), HEVC, VP9, rotation from the MP4 display matrix
+1. **Phase 2**: AV1 (`rav1d`), HEVC, VP9, rotation from the MP4 display matrix
    and MKV Colour, 10/12-bit and HDR reporting, seek to real keyframes,
    `ctts` composition timestamps.
-3. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
+2. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
    builds the pure backend without FFmpeg, release archives, and the
    `docs/perf.md` pure-vs-FFmpeg table.
 
@@ -79,9 +83,9 @@ Deferred to later phases:
 - The default FFmpeg build, crate dependency ring and all existing tests are
   unchanged. `media` still owns the only FFmpeg reference; no crate above it
   sees a backend type.
-- Phase 0 does not yet match FFmpeg's format/codec matrix: AV1/HEVC/VP9,
-  rotation, cover art and Opus return `CodecUnavailable`/no cover or are gated
-  in tests until their phases land. The pure build is also slightly slower on
+- The pure build now matches FFmpeg on the audio-only fixture matrix and
+  cover art, but AV1/HEVC/VP9 and rotation still return `CodecUnavailable` or
+  are gated in tests until Phase 2. The pure build is also slightly slower on
   H.264 and holds a few frames for B-frame reordering.
 - Symphonia's isomp4 reader drops its pending atom at EOF, so a seek after EOF
   reopens the reader; this is contained in `pure/mod.rs`.
@@ -89,8 +93,9 @@ Deferred to later phases:
   display order (Symphonia 0.6.1's isomp4 reader ignores `ctts`). Variable
   frame-rate files need `ctts` parsing in Phase 2.
 - Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause, `yuv` and
-  `pic-scale` BSD-3-Clause/Apache-2.0 and `rubato` MIT/Apache-2.0; all are
-  already permitted by `deny.toml`.
+  `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and `opus-decoder`
+  MIT/Apache-2.0, `lofty` MIT/Apache-2.0; all are already permitted by
+  `deny.toml`.
 
 ## Alternatives considered
 

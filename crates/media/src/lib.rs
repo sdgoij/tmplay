@@ -16,7 +16,6 @@ compile_error!("enable only one media backend, not both `ffmpeg` and `pure-rust`
 
 #[cfg(feature = "ffmpeg")]
 mod audio;
-#[cfg(feature = "ffmpeg")]
 mod cover;
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg_backend;
@@ -109,7 +108,7 @@ pub fn codecs() -> [Codec; 9] {
         ("av1", false),
         ("vp9", false),
         ("aac", true),
-        ("opus", false),
+        ("opus", true),
         ("mp3", true),
         ("flac", true),
         ("vorbis", true),

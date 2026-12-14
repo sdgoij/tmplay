@@ -48,8 +48,15 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         None => None,
     };
     let audio = match &audio_choice {
-        Some((id, params, time_base)) => Some(AudioTrack::new(*id, params, *time_base)?),
+        Some((id, params, time_base, delay)) => Some(AudioTrack::new(*id, params, *time_base, *delay)?),
         None => None,
+    };
+    // Only an audio-only file can show the artwork; a real video has its own
+    // picture and does not need a second pass over the file.
+    let cover = if video.is_none() {
+        crate::cover::load_lofty(path)
+    } else {
+        None
     };
 
     let info = MediaInfo {
@@ -83,7 +90,7 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
             at_eof: false,
         }),
         info,
-        cover: None,
+        cover,
     })
 }
 
@@ -129,7 +136,14 @@ fn video_track(tracks: &[Track]) -> Option<(u32, symphonia::core::codecs::video:
     Some((track.id, params, track.time_base.unwrap_or_default()))
 }
 
-fn audio_track(tracks: &[Track]) -> Option<(u32, symphonia::core::codecs::audio::AudioCodecParameters, TimeBase)> {
+fn audio_track(
+    tracks: &[Track],
+) -> Option<(
+    u32,
+    symphonia::core::codecs::audio::AudioCodecParameters,
+    TimeBase,
+    Option<u32>,
+)> {
     let matching = |track: &&Track| track.codec_params.as_ref().and_then(CodecParameters::audio).is_some();
     let track = tracks
         .iter()
@@ -137,7 +151,7 @@ fn audio_track(tracks: &[Track]) -> Option<(u32, symphonia::core::codecs::audio:
         .find(|track| track.flags.contains(TrackFlags::DEFAULT))
         .or_else(|| tracks.iter().find(matching))?;
     let params = track.codec_params.as_ref()?.audio()?.clone();
-    Some((track.id, params, track.time_base.unwrap_or_default()))
+    Some((track.id, params, track.time_base.unwrap_or_default(), track.delay))
 }
 
 /// Reads the first video packet's duration to learn the frame rate, then

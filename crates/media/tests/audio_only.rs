@@ -1,8 +1,4 @@
-//! Audio-only containers through the linked decoder.
-
-// The pure backend gains this matrix with its cover-art and Opus slices
-// (ADR 0014, Phase 1).
-#![cfg(feature = "ffmpeg")]
+//! Audio-only containers through the media decoder.
 //!
 //! The four fixtures are one second of the same 440 Hz sine, encoded once in
 //! each container the README claims. A file without a video stream has no

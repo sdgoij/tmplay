@@ -136,6 +136,8 @@ rusty_h264 = { version = "0.17.4", default-features = false, features = ["std"] 
 yuv = "0.8.23"
 pic-scale = "0.7.17"
 rubato = "5.1.1"
+opus-decoder = "0.1"
+lofty = "0.26"
 
 # Test-only.
 proptest = "1"

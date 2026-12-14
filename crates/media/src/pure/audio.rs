@@ -20,11 +20,23 @@ const RESAMPLE_CHUNK: usize = 1024;
 /// How many zero chunks the end flush may pump before giving up.
 const MAX_FLUSH_CHUNKS: usize = 32;
 
+enum Decoder {
+    Symphonia(Box<dyn AudioDecoder>),
+    Opus(Box<opus_decoder::OpusDecoder>),
+}
+
+struct DecodedAudio {
+    frames: usize,
+    sample_rate: u32,
+    channels: usize,
+    interleaved: Vec<f32>,
+}
+
 pub(crate) struct AudioTrack {
     pub track_id: u32,
     codec: &'static str,
     time_base: TimeBase,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: Decoder,
     source_rate: u32,
     source_channels: u16,
     resampler: Option<ResamplerState>,
@@ -35,6 +47,12 @@ pub(crate) struct AudioTrack {
     produced_frames: u64,
     total_input_frames: u64,
     delay_remaining: usize,
+    /// The first valid frame of an MP3 stream starts after the encoder delay.
+    initial_offset_nanos: u64,
+    /// The stream's Opus pre-skip in frames.
+    pre_skip: usize,
+    /// Opus pre-skip frames still to discard from the front of the decoded audio.
+    pre_skip_remaining: usize,
     pub finished: bool,
 }
 
@@ -45,37 +63,73 @@ struct ResamplerState {
 }
 
 impl AudioTrack {
-    pub(crate) fn new(track_id: u32, params: &AudioCodecParameters, time_base: TimeBase) -> Result<Self, MediaError> {
+    pub(crate) fn new(
+        track_id: u32,
+        params: &AudioCodecParameters,
+        time_base: TimeBase,
+        delay: Option<u32>,
+    ) -> Result<Self, MediaError> {
         let codec = audio_codec_name(params.codec);
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(params, &AudioDecoderOptions::default())
-            .map_err(|error| match error {
-                SymphoniaError::Unsupported(_) => MediaError::codec_unavailable(codec),
-                other => MediaError::Decoder {
+        let is_opus = params.codec == audio_known::CODEC_ID_OPUS;
+        let (decoder, source_rate, channels) = if is_opus {
+            let rate = params
+                .sample_rate
+                .filter(|rate| matches!(rate, 8000 | 12000 | 16000 | 24000 | 48000))
+                .unwrap_or(SAMPLE_RATE);
+            let channels = params
+                .channels
+                .as_ref()
+                .map(|channels| channels.count())
+                .filter(|count| (1..=2).contains(count))
+                .ok_or_else(|| MediaError::Decoder {
                     codec: codec.to_owned(),
-                    message: other.to_string(),
-                },
-            })?;
-        let decoder_params = decoder.codec_params();
-        let source_rate = decoder_params
-            .sample_rate
-            .or(params.sample_rate)
-            .filter(|rate| *rate > 0)
-            .ok_or_else(|| MediaError::Decoder {
+                    message: "the Opus stream did not name a mono or stereo layout".to_owned(),
+                })?;
+            let decoder = opus_decoder::OpusDecoder::new(rate, channels).map_err(|error| MediaError::Decoder {
                 codec: codec.to_owned(),
-                message: "the stream did not name a sample rate".to_owned(),
+                message: error.to_string(),
             })?;
-        let channels = decoder_params
-            .channels
-            .as_ref()
-            .or(params.channels.as_ref())
-            .map(|channels| channels.count())
-            .filter(|count| *count > 0)
-            .ok_or_else(|| MediaError::Decoder {
-                codec: codec.to_owned(),
-                message: "the stream did not name a channel layout".to_owned(),
-            })?;
+            (Decoder::Opus(Box::new(decoder)), rate, channels)
+        } else {
+            let decoder = symphonia::default::get_codecs()
+                .make_audio_decoder(params, &AudioDecoderOptions::default())
+                .map_err(|error| match error {
+                    SymphoniaError::Unsupported(_) => MediaError::codec_unavailable(codec),
+                    other => MediaError::Decoder {
+                        codec: codec.to_owned(),
+                        message: other.to_string(),
+                    },
+                })?;
+            let decoder_params = decoder.codec_params();
+            let rate = decoder_params
+                .sample_rate
+                .or(params.sample_rate)
+                .filter(|rate| *rate > 0)
+                .ok_or_else(|| MediaError::Decoder {
+                    codec: codec.to_owned(),
+                    message: "the stream did not name a sample rate".to_owned(),
+                })?;
+            let channel_count = decoder_params
+                .channels
+                .as_ref()
+                .or(params.channels.as_ref())
+                .map(|channels| channels.count())
+                .filter(|count| *count > 0)
+                .ok_or_else(|| MediaError::Decoder {
+                    codec: codec.to_owned(),
+                    message: "the stream did not name a channel layout".to_owned(),
+                })?;
+            (Decoder::Symphonia(decoder), rate, channel_count)
+        };
         let source_channels = u16::try_from(channels).unwrap_or(u16::MAX);
+        let initial_offset_nanos = if !is_opus && params.codec == audio_known::CODEC_ID_MP3 {
+            delay
+                .and_then(|delay| rescale_nanos(i64::from(delay), 1, i64::from(source_rate)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let pre_skip_remaining = if is_opus { delay.unwrap_or(0) as usize } else { 0 };
         Ok(Self {
             track_id,
             codec,
@@ -91,6 +145,9 @@ impl AudioTrack {
             produced_frames: 0,
             total_input_frames: 0,
             delay_remaining: 0,
+            initial_offset_nanos,
+            pre_skip: pre_skip_remaining,
+            pre_skip_remaining,
             finished: false,
         })
     }
@@ -108,46 +165,102 @@ impl AudioTrack {
     }
 
     pub(crate) fn send_packet(&mut self, packet: &Packet, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
-        let sample_rate;
-        let frames;
-        let mut interleaved = Vec::<f32>::new();
-        let channel_count;
-        {
-            let decoded = match self.decoder.decode(packet) {
-                Ok(decoded) => decoded,
-                Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => return Ok(()),
-                Err(SymphoniaError::ResetRequired) => return Ok(()),
-                Err(error) => {
-                    return Err(MediaError::Decode {
-                        codec: self.codec.to_owned(),
-                        message: error.to_string(),
-                    });
-                }
-            };
-            frames = decoded.frames();
-            if frames == 0 {
-                return Ok(());
-            }
-            sample_rate = decoded.spec().rate();
-            channel_count = decoded.spec().channels().count();
-            decoded.copy_to_vec_interleaved::<f32>(&mut interleaved);
-        }
+        let Some(decoded) = self.decode_packet(packet)? else {
+            return Ok(());
+        };
 
         if self.timeline_base.is_none() {
-            let pts = rescale_nanos(
-                packet.pts.get(),
-                i64::from(self.time_base.numer.get()),
-                i64::from(self.time_base.denom.get()),
-            )
-            .unwrap_or(0);
-            self.timeline_base = Some(pts);
-            self.next_nanos = pts;
+            let raw = packet.pts.get();
+            let pts = if raw < 0 {
+                rescale_nanos(
+                    -raw,
+                    i64::from(self.time_base.numer.get()),
+                    i64::from(self.time_base.denom.get()),
+                )
+                .unwrap_or(0)
+            } else {
+                rescale_nanos(
+                    raw,
+                    i64::from(self.time_base.numer.get()),
+                    i64::from(self.time_base.denom.get()),
+                )
+                .unwrap_or(0)
+            };
+            let base = pts.saturating_add(self.initial_offset_nanos);
+            self.timeline_base = Some(base);
+            self.next_nanos = base;
         }
 
-        self.ensure_resampler(sample_rate)?;
-        push_stereo(&mut self.pending, &interleaved, channel_count);
-        self.total_input_frames = self.total_input_frames.saturating_add(frames as u64);
+        self.ensure_resampler(decoded.sample_rate)?;
+        push_stereo(&mut self.pending, &decoded.interleaved, decoded.channels);
+        self.total_input_frames = self.total_input_frames.saturating_add(decoded.frames as u64);
         self.process_pending(queue, None)
+    }
+
+    fn decode_packet(&mut self, packet: &Packet) -> Result<Option<DecodedAudio>, MediaError> {
+        match &mut self.decoder {
+            Decoder::Symphonia(decoder) => {
+                let decoded = match decoder.decode(packet) {
+                    Ok(decoded) => decoded,
+                    Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => return Ok(None),
+                    Err(SymphoniaError::ResetRequired) => return Ok(None),
+                    Err(error) => {
+                        return Err(MediaError::Decode {
+                            codec: self.codec.to_owned(),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                let frames = decoded.frames();
+                if frames == 0 {
+                    return Ok(None);
+                }
+                let sample_rate = decoded.spec().rate();
+                let channel_count = decoded.spec().channels().count();
+                let mut interleaved = Vec::new();
+                decoded.copy_to_vec_interleaved::<f32>(&mut interleaved);
+                Ok(Some(DecodedAudio {
+                    frames,
+                    sample_rate,
+                    channels: channel_count,
+                    interleaved,
+                }))
+            }
+            Decoder::Opus(decoder) => {
+                let channels = usize::from(self.source_channels);
+                let mut pcm = vec![0.0f32; opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * channels];
+                let decoded =
+                    decoder
+                        .decode_float(&packet.data, &mut pcm, false)
+                        .map_err(|error| MediaError::Decode {
+                            codec: self.codec.to_owned(),
+                            message: error.to_string(),
+                        })?;
+                if decoded == 0 {
+                    return Ok(None);
+                }
+                let mut start = 0usize;
+                let pre = self.pre_skip_remaining.min(decoded);
+                self.pre_skip_remaining -= pre;
+                start += pre;
+                let trim_start = usize::try_from(packet.trim_start.get()).unwrap_or(usize::MAX);
+                let trim_start = trim_start.min(decoded - start);
+                start += trim_start;
+                let trim_end = usize::try_from(packet.trim_end.get()).unwrap_or(usize::MAX);
+                let end = decoded.saturating_sub(trim_end).max(start);
+                let frames = end - start;
+                if frames == 0 {
+                    return Ok(None);
+                }
+                let interleaved = pcm[start * channels..end * channels].to_vec();
+                Ok(Some(DecodedAudio {
+                    frames,
+                    sample_rate: self.source_rate,
+                    channels,
+                    interleaved,
+                }))
+            }
+        }
     }
 
     pub(crate) fn finish(&mut self, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
@@ -189,7 +302,10 @@ impl AudioTrack {
     }
 
     pub(crate) fn seek(&mut self, target_nanos: u64) {
-        self.decoder.reset();
+        match &mut self.decoder {
+            Decoder::Symphonia(decoder) => decoder.reset(),
+            Decoder::Opus(decoder) => decoder.reset(),
+        }
         self.resampler = None;
         self.pending.clear();
         self.timeline_base = None;
@@ -198,6 +314,9 @@ impl AudioTrack {
         self.produced_frames = 0;
         self.total_input_frames = 0;
         self.delay_remaining = 0;
+        // Pre-skip is a property of the stream start, so a seek to zero
+        // discards it again.
+        self.pre_skip_remaining = self.pre_skip;
         self.finished = false;
     }
 

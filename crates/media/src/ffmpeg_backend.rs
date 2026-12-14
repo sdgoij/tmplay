@@ -25,7 +25,7 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
     // Only an audio-only file can show the artwork; a real video has its
     // own picture and does not need a second pass over the container.
     let cover = if streams.video.is_none() {
-        cover::load(path)
+        cover::load_attached(path)
     } else {
         None
     };

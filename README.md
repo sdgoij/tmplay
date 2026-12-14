@@ -61,9 +61,9 @@ cargo build -p tmplay --no-default-features --features pure-rust
 just test-rust
 ```
 
-It currently decodes H.264 (8-bit 4:2:0) video and AAC audio into the same
-pipeline; the FFmpeg build remains the default and covers the full codec
-matrix.
+It currently decodes H.264 (8-bit 4:2:0) video, AAC/MP3/FLAC/Vorbis/PCM/Opus
+audio and embedded cover art into the same pipeline; the FFmpeg build remains
+the default and covers the full codec matrix.
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:

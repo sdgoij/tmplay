@@ -19,6 +19,9 @@ pure-rust = [
     "dep:yuv",
     "dep:pic-scale",
     "dep:rubato",
+    "dep:opus-decoder",
+    "dep:lofty",
+    "dep:image",
 ]
 
 [dependencies]
@@ -33,6 +36,8 @@ rusty_h264 = { workspace = true, optional = true }
 yuv = { workspace = true, optional = true }
 pic-scale = { workspace = true, optional = true }
 rubato = { workspace = true, optional = true }
+opus-decoder = { workspace = true, optional = true }
+lofty = { workspace = true, optional = true }
 # Attached pictures are decoded with the pure-Rust `image` crate rather than
 # FFmpeg's decoder: the static prefix is built `--disable-autodetect`, so it has
 # no zlib and therefore no PNG decoder, while `image` handles PNG and JPEG from
