@@ -9,6 +9,7 @@
 
 mod audio;
 mod metadata;
+mod mkv;
 mod video;
 
 use std::fs::File;
@@ -24,7 +25,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackFlags};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::error::MediaError;
 use crate::media::{AudioInfo, Command, Engine, MediaInfo, Opened, Queued, Queues, Sent, Step, VideoInfo, send_item};
@@ -32,7 +33,7 @@ use crate::rate::FrameRate;
 use crate::types::{AudioChunk, VideoFrame};
 
 use audio::AudioTrack;
-use video::VideoTrack;
+use video::{VideoTiming, VideoTrack};
 
 pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
     let mut format = open_format(path)?;
@@ -48,6 +49,7 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
             let probe = probe_video(format.as_mut(), *id, *time_base)?;
             let rotation = metadata::mp4_rotation(path, *id);
             let hdr = metadata::hdr(metadata::mkv_colour(path, *id));
+            let timeline = metadata::mp4_timeline(path, *id);
             let vp9_bit_depth = if params.codec == CODEC_ID_VP9 {
                 vp9_header_bit_depth(&probe.first_packet)
             } else {
@@ -57,7 +59,10 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
                 *id,
                 params,
                 *time_base,
-                probe.rate,
+                VideoTiming {
+                    rate: probe.rate,
+                    timeline,
+                },
                 vp9_bit_depth,
                 rotation,
                 hdr,
@@ -395,19 +400,51 @@ impl PureEngine {
     }
 
     fn apply_seek(&mut self, generation: u64, position_nanos: u64) -> Result<(), MediaError> {
-        // Symphonia 0.6.1's Matroska seeker computes the wrong cluster timestamp
-        // for cue points after the first cluster, so a VP9 packet decoded after a
-        // seek starts on the wrong frame. Restart from the beginning and let the
-        // presentation floor drop pictures before the target until real keyframe
-        // seek tables land.
-        let matroska_vp9 = self.format.format_info().short_name == "matroska"
-            && self.video.as_ref().is_some_and(|video| video.codec() == "vp9");
-        if matroska_vp9 {
-            self.format = open_format(&self.path)?;
-            self.at_eof = false;
-        } else {
+        let short_name = self.format.format_info().short_name;
+        if short_name == "isomp4" {
             // Symphonia's isomp4 reader drops its pending mdat atom when it reaches
             // EOF, so a later seek needs a fresh reader to read samples again.
+            if self.at_eof {
+                self.format = open_format(&self.path)?;
+                self.at_eof = false;
+            }
+            // Symphonia's seek iterates stts decode timestamps and ignores stss,
+            // so select the real sync sample ourselves and seek to its dts.
+            let keyframe = self.video.as_ref().and_then(|video| {
+                video
+                    .mp4_keyframe_at_or_before(position_nanos)
+                    .map(|keyframe| (video.track_id, keyframe))
+            });
+            if let Some((track_id, keyframe)) = keyframe
+                && let Ok(ts) = Timestamp::try_from(keyframe.dts_ticks)
+            {
+                self.format
+                    .seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id })
+                    .map_err(MediaError::seek)?;
+            } else {
+                let time = Time::try_from_nanos_u128(u128::from(position_nanos)).unwrap_or(Time::MAX);
+                self.format
+                    .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })
+                    .map_err(MediaError::seek)?;
+            }
+        } else if short_name == "matroska" {
+            // Symphonia's Matroska seeker miscomputes cue timestamps after the
+            // first cluster; the cue index picks a cluster and a virtual stream
+            // reopens a fresh reader there.
+            let opened = self.video.as_ref().and_then(|video| {
+                let index = mkv::mkv_seek_index(&self.path, video.track_id)?;
+                let keyframe = index.target_at_or_before(position_nanos)?;
+                mkv::open_mkv_at_cluster(&self.path, keyframe.cluster_offset).ok()
+            });
+            if let Some(opened) = opened {
+                self.format = opened.reader;
+            } else {
+                // No cue index or an unreadable cluster: restart from the
+                // beginning and let the presentation floor drop earlier frames.
+                self.format = open_format(&self.path)?;
+            }
+            self.at_eof = false;
+        } else {
             if self.at_eof {
                 self.format = open_format(&self.path)?;
                 self.at_eof = false;

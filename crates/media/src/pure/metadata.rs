@@ -5,7 +5,7 @@
 //! element and the MP4 `tkhd` display matrix, so these records are read
 //! directly from the container.
 
-// Consumed by the pure backend's metadata probe; tests exercise it directly.
+// The timeline helpers are shared with the unit tests.
 #![allow(dead_code)]
 
 use std::fs::File;
@@ -15,6 +15,7 @@ use std::path::Path;
 use frame::Rotation;
 
 use crate::media::Hdr;
+use crate::rate::FrameRate;
 
 const MKV_PREFIX: u64 = 4 * 1024 * 1024;
 
@@ -72,6 +73,94 @@ pub(crate) fn mp4_rotation(path: &Path, track_id: u32) -> Rotation {
         return Rotation::None;
     }
     rotation_in_moov(&data, track_id).unwrap_or(Rotation::None)
+}
+
+/// A keyframe in an MP4 track's timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mp4Keyframe {
+    pub sample_index: usize,
+    pub dts_ticks: u64,
+    pub display_nanos: u64,
+}
+
+/// Per-sample display times and keyframes parsed from an MP4 `stbl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mp4Timeline {
+    timescale: u32,
+    dts_ticks: Vec<u64>,
+    display_nanos: Vec<u64>,
+    sync_samples: Vec<usize>,
+    total_duration_ticks: u64,
+}
+
+impl Mp4Timeline {
+    pub(crate) fn sample_count(&self) -> usize {
+        self.dts_ticks.len()
+    }
+
+    pub(crate) fn display_nanos_for_sample(&self, sample_index: usize) -> Option<u64> {
+        self.display_nanos.get(sample_index).copied()
+    }
+
+    /// Maps a Symphonia MP4 packet pts (stts dts ticks) to the normalized display time.
+    pub(crate) fn display_nanos_for_dts_ticks(&self, dts_ticks: i64) -> Option<u64> {
+        let dts = u64::try_from(dts_ticks).ok()?;
+        let index = self.dts_ticks.partition_point(|&probe| probe < dts);
+        if self.dts_ticks.get(index) != Some(&dts) {
+            return None;
+        }
+        self.display_nanos.get(index).copied()
+    }
+
+    /// The latest sync sample whose display time is <= target, or the first sync
+    /// sample in decode order if none satisfy.
+    pub(crate) fn keyframe_at_or_before(&self, target_nanos: u64) -> Option<Mp4Keyframe> {
+        let mut best = None;
+        let mut first = None;
+        for &sample_index in &self.sync_samples {
+            let dts_ticks = *self.dts_ticks.get(sample_index)?;
+            let display_nanos = *self.display_nanos.get(sample_index)?;
+            let keyframe = Mp4Keyframe {
+                sample_index,
+                dts_ticks,
+                display_nanos,
+            };
+            if first.is_none() {
+                first = Some(keyframe);
+            }
+            if display_nanos <= target_nanos
+                && best.is_none_or(|current: Mp4Keyframe| display_nanos > current.display_nanos)
+            {
+                best = Some(keyframe);
+            }
+        }
+        best.or(first)
+    }
+
+    /// Average frame rate: sample_count * timescale / total stts duration ticks, reduced.
+    pub(crate) fn average_rate(&self) -> Option<FrameRate> {
+        if self.dts_ticks.is_empty() || self.total_duration_ticks == 0 {
+            return None;
+        }
+        let samples = u64::try_from(self.dts_ticks.len()).ok()?;
+        let numerator = u128::from(samples).checked_mul(u128::from(self.timescale))?;
+        FrameRate::from_parts(
+            i64::try_from(numerator).ok()?,
+            i64::try_from(self.total_duration_ticks).ok()?,
+        )
+    }
+}
+
+/// Reads the per-sample MP4 timeline of `track_id` from the `moov` box.
+pub(crate) fn mp4_timeline(path: &Path, track_id: u32) -> Option<Mp4Timeline> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let (start, len) = locate_moov(&mut file, file_len)?;
+    let len = usize::try_from(len).ok()?;
+    let mut data = vec![0u8; len];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(&mut data).ok()?;
+    timeline_in_moov(&data, track_id)
 }
 
 /// The wide-gamut transfer a colour description names.
@@ -437,6 +526,244 @@ fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes))
 }
 
+const MAX_MP4_SAMPLES: usize = 1_000_000;
+
+fn timeline_in_moov(data: &[u8], track_id: u32) -> Option<Mp4Timeline> {
+    let limit = data.len();
+    let mut pos = 0usize;
+    while pos < limit {
+        let trak = read_box(data, pos, limit)?;
+        if trak.kind == *b"trak" && track_id_in_trak(data, trak.payload_start, trak.end) == Some(track_id) {
+            return timeline_in_trak(data, trak.payload_start, trak.end);
+        }
+        pos = trak.end;
+    }
+    None
+}
+
+fn track_id_in_trak(data: &[u8], start: usize, end: usize) -> Option<u32> {
+    let mut pos = start;
+    while pos < end {
+        let child = read_box(data, pos, end)?;
+        if child.kind == *b"tkhd" {
+            let payload = data.get(child.payload_start..child.end)?;
+            let version = *payload.first()?;
+            let offset = match version {
+                0 => 12,
+                1 => 20,
+                _ => return None,
+            };
+            return read_u32_be(payload, offset);
+        }
+        pos = child.end;
+    }
+    None
+}
+
+fn timeline_in_trak(data: &[u8], start: usize, end: usize) -> Option<Mp4Timeline> {
+    let mut pos = start;
+    while pos < end {
+        let child = read_box(data, pos, end)?;
+        if child.kind == *b"mdia" {
+            return timeline_in_mdia(data, child.payload_start, child.end);
+        }
+        pos = child.end;
+    }
+    None
+}
+
+fn timeline_in_mdia(data: &[u8], start: usize, end: usize) -> Option<Mp4Timeline> {
+    let mut timescale = None;
+    let mut stbl = None;
+    let mut pos = start;
+    while pos < end {
+        let child = read_box(data, pos, end)?;
+        if child.kind == *b"mdhd" {
+            timescale = Some(parse_mdhd(data, child.payload_start, child.end)?);
+        } else if child.kind == *b"minf" {
+            let stbl_box = find_box(data, child.payload_start, child.end, *b"stbl")?;
+            stbl = Some((stbl_box.payload_start, stbl_box.end));
+        }
+        pos = child.end;
+    }
+    let (stbl_start, stbl_end) = stbl?;
+    timeline_in_stbl(data, stbl_start, stbl_end, timescale?)
+}
+
+fn parse_mdhd(data: &[u8], start: usize, end: usize) -> Option<u32> {
+    let payload = data.get(start..end)?;
+    let version = *payload.first()?;
+    let (timescale_offset, min_len) = match version {
+        0 => (12usize, 20usize),
+        1 => (20usize, 32usize),
+        _ => return None,
+    };
+    if payload.len() < min_len {
+        return None;
+    }
+    let timescale = read_u32_be(payload, timescale_offset)?;
+    (timescale != 0).then_some(timescale)
+}
+
+fn timeline_in_stbl(data: &[u8], start: usize, end: usize, timescale: u32) -> Option<Mp4Timeline> {
+    let mut stts = None;
+    let mut ctts = None;
+    let mut stss = None;
+    let mut pos = start;
+    while pos < end {
+        let child = read_box(data, pos, end)?;
+        if child.kind == *b"stts" {
+            stts = Some((child.payload_start, child.end));
+        } else if child.kind == *b"ctts" {
+            ctts = Some((child.payload_start, child.end));
+        } else if child.kind == *b"stss" {
+            stss = Some((child.payload_start, child.end));
+        }
+        pos = child.end;
+    }
+    let (stts_start, stts_end) = stts?;
+    let (dts_ticks, total_duration_ticks) = parse_stts(data, stts_start, stts_end)?;
+    let offsets = match ctts {
+        Some((ctts_start, ctts_end)) => parse_ctts(data, ctts_start, ctts_end, dts_ticks.len())?,
+        None => vec![0i64; dts_ticks.len()],
+    };
+    let sync_samples = match stss {
+        Some((stss_start, stss_end)) => parse_stss(data, stss_start, stss_end, dts_ticks.len())?,
+        None => (0..dts_ticks.len()).collect(),
+    };
+
+    let mut cts_raw = Vec::with_capacity(dts_ticks.len());
+    let mut min_cts = i64::MAX;
+    for (dts, offset) in dts_ticks.iter().zip(offsets) {
+        let dts = i64::try_from(*dts).ok()?;
+        let cts = dts.checked_add(offset)?;
+        min_cts = min_cts.min(cts);
+        cts_raw.push(cts);
+    }
+
+    let mut display_nanos = Vec::with_capacity(cts_raw.len());
+    for cts in cts_raw {
+        let delta = i128::from(cts) - i128::from(min_cts);
+        let nanos = delta.checked_mul(1_000_000_000)?.checked_div(i128::from(timescale))?;
+        display_nanos.push(u64::try_from(nanos).ok()?);
+    }
+
+    Some(Mp4Timeline {
+        timescale,
+        dts_ticks,
+        display_nanos,
+        sync_samples,
+        total_duration_ticks,
+    })
+}
+
+fn parse_stts(data: &[u8], start: usize, end: usize) -> Option<(Vec<u64>, u64)> {
+    let payload = data.get(start..end)?;
+    if payload.len() < 8 || *payload.first()? != 0 {
+        return None;
+    }
+    let entry_count = usize::try_from(read_u32_be(payload, 4)?).ok()?;
+    let available = payload.len().checked_sub(8)? / 8;
+    if entry_count > available {
+        return None;
+    }
+    let mut dts_ticks = Vec::new();
+    let mut current = 0u64;
+    for index in 0..entry_count {
+        let offset = 8usize.checked_add(index.checked_mul(8)?)?;
+        let sample_count = usize::try_from(read_u32_be(payload, offset)?).ok()?;
+        let sample_delta = read_u32_be(payload, offset.checked_add(4)?)?;
+        let new_len = dts_ticks.len().checked_add(sample_count)?;
+        if new_len > MAX_MP4_SAMPLES {
+            return None;
+        }
+        dts_ticks.try_reserve(sample_count).ok()?;
+        for _ in 0..sample_count {
+            dts_ticks.push(current);
+            current = current.checked_add(u64::from(sample_delta))?;
+        }
+    }
+    Some((dts_ticks, current))
+}
+
+fn parse_ctts(data: &[u8], start: usize, end: usize, sample_count: usize) -> Option<Vec<i64>> {
+    let payload = data.get(start..end)?;
+    if payload.len() < 8 {
+        return None;
+    }
+    let version = *payload.first()?;
+    if version > 1 {
+        return None;
+    }
+    let entry_count = usize::try_from(read_u32_be(payload, 4)?).ok()?;
+    let available = payload.len().checked_sub(8)? / 8;
+    if entry_count > available {
+        return None;
+    }
+    let mut offsets = vec![0i64; sample_count];
+    let mut index = 0usize;
+    for entry in 0..entry_count {
+        let offset = 8usize.checked_add(entry.checked_mul(8)?)?;
+        let count = usize::try_from(read_u32_be(payload, offset)?).ok()?;
+        let value_offset = offset.checked_add(4)?;
+        let delta = if version == 1 {
+            i64::from(read_i32_be(payload, value_offset)?)
+        } else {
+            i64::from(read_u32_be(payload, value_offset)?)
+        };
+        let next = index.checked_add(count)?;
+        if next > sample_count {
+            return None;
+        }
+        for slot in offsets.get_mut(index..next)? {
+            *slot = delta;
+        }
+        index = next;
+    }
+    Some(offsets)
+}
+
+fn parse_stss(data: &[u8], start: usize, end: usize, sample_count: usize) -> Option<Vec<usize>> {
+    let payload = data.get(start..end)?;
+    if payload.len() < 8 || *payload.first()? != 0 {
+        return None;
+    }
+    let entry_count = usize::try_from(read_u32_be(payload, 4)?).ok()?;
+    let available = payload.len().checked_sub(8)? / 4;
+    if entry_count > available {
+        return None;
+    }
+    let mut sync_samples = Vec::new();
+    sync_samples.try_reserve(entry_count).ok()?;
+    for index in 0..entry_count {
+        let offset = 8usize.checked_add(index.checked_mul(4)?)?;
+        let number = usize::try_from(read_u32_be(payload, offset)?).ok()?;
+        if !(1..=sample_count).contains(&number) {
+            return None;
+        }
+        sync_samples.push(number - 1);
+    }
+    Some(sync_samples)
+}
+
+fn find_box(data: &[u8], start: usize, end: usize, kind: [u8; 4]) -> Option<BoxSpan> {
+    let mut pos = start;
+    while pos < end {
+        let span = read_box(data, pos, end)?;
+        if span.kind == kind {
+            return Some(span);
+        }
+        pos = span.end;
+    }
+    None
+}
+
+fn read_i32_be(data: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
+    Some(i32::from_be_bytes(bytes))
+}
+
 fn rotation_from_matrix(matrix: &[i32; 9]) -> Rotation {
     let x = i64::from(matrix[0]).abs();
     let y = i64::from(matrix[1]).abs();
@@ -589,6 +916,263 @@ mod tests {
         assert_eq!(rotation_in_moov(&[], 1), None);
         assert_eq!(rotation_in_moov(&[0, 0, 0, 8, b't', b'r', b'a', b'k'], 1), None);
         assert_eq!(rotation_in_moov(&[0, 0, 0, 0x20, b't', b'r', b'a', b'k'], 1), None);
+    }
+
+    fn mdhd_v0(timescale: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 24];
+        payload[12..16].copy_from_slice(&timescale.to_be_bytes());
+        boxed(b"mdhd", &payload)
+    }
+
+    fn mdhd_v1(timescale: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 36];
+        payload[0] = 1;
+        payload[20..24].copy_from_slice(&timescale.to_be_bytes());
+        boxed(b"mdhd", &payload)
+    }
+
+    fn stts_box(entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(count, delta) in entries {
+            payload.extend_from_slice(&count.to_be_bytes());
+            payload.extend_from_slice(&delta.to_be_bytes());
+        }
+        boxed(b"stts", &payload)
+    }
+
+    fn ctts_box(version: u8, entries: &[(u32, i32)]) -> Vec<u8> {
+        let mut payload = vec![version, 0, 0, 0];
+        payload.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(count, offset) in entries {
+            payload.extend_from_slice(&count.to_be_bytes());
+            if version == 1 {
+                payload.extend_from_slice(&offset.to_be_bytes());
+            } else {
+                payload.extend_from_slice(&(offset as u32).to_be_bytes());
+            }
+        }
+        boxed(b"ctts", &payload)
+    }
+
+    fn stss_box(numbers: &[u32]) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(&(numbers.len() as u32).to_be_bytes());
+        for &number in numbers {
+            payload.extend_from_slice(&number.to_be_bytes());
+        }
+        boxed(b"stss", &payload)
+    }
+
+    fn synthetic_track(track_id: u32, timescale: u32, stbl_children: &[u8]) -> Vec<u8> {
+        let stbl = boxed(b"stbl", stbl_children);
+        let minf = boxed(b"minf", &stbl);
+        let mut mdia_payload = mdhd_v0(timescale);
+        mdia_payload.extend_from_slice(&minf);
+        let mdia = boxed(b"mdia", &mdia_payload);
+        let mut trak_payload = tkhd_v1(track_id, [0; 9]);
+        trak_payload.extend_from_slice(&mdia);
+        boxed(b"trak", &trak_payload)
+    }
+
+    fn display_ms(timeline: &Mp4Timeline) -> Vec<u64> {
+        (0..timeline.sample_count())
+            .filter_map(|index| timeline.display_nanos_for_sample(index))
+            .map(|nanos| nanos / 1_000_000)
+            .collect()
+    }
+
+    #[test]
+    fn testsrc_mp4_timeline_normalizes_composition_times() {
+        let Some(timeline) = mp4_timeline(&fixture("testsrc/testsrc.mp4"), 1) else {
+            panic!("testsrc timeline");
+        };
+        assert_eq!(timeline.sample_count(), 10);
+        assert_eq!(
+            display_ms(&timeline),
+            vec![0, 300, 100, 200, 400, 500, 900, 700, 600, 800]
+        );
+        assert_eq!(
+            timeline.dts_ticks,
+            (0..10).map(|index| index * 1024).collect::<Vec<_>>()
+        );
+        assert_eq!(timeline.display_nanos_for_dts_ticks(5120), Some(500_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(7168), Some(700_000_000));
+        assert_eq!(
+            timeline.keyframe_at_or_before(0),
+            Some(Mp4Keyframe {
+                sample_index: 0,
+                dts_ticks: 0,
+                display_nanos: 0,
+            })
+        );
+        assert_eq!(
+            timeline.keyframe_at_or_before(500_000_000),
+            Some(Mp4Keyframe {
+                sample_index: 5,
+                dts_ticks: 5120,
+                display_nanos: 500_000_000,
+            })
+        );
+        assert_eq!(
+            timeline.keyframe_at_or_before(700_000_000).map(|key| key.sample_index),
+            Some(5)
+        );
+        assert_eq!(
+            timeline
+                .keyframe_at_or_before(2_000_000_000)
+                .map(|key| key.sample_index),
+            Some(5)
+        );
+        assert_eq!(timeline.average_rate(), FrameRate::new(10, 1));
+        assert_eq!(mp4_timeline(&fixture("testsrc/testsrc.mp4"), 99), None);
+    }
+
+    #[test]
+    fn vfr_mp4_timeline_uses_variable_stts_durations() {
+        let Some(timeline) = mp4_timeline(&fixture("vfr/vfr.mp4"), 1) else {
+            panic!("vfr timeline");
+        };
+        assert_eq!(timeline.sample_count(), 10);
+        assert_eq!(
+            display_ms(&timeline),
+            vec![0, 300, 100, 200, 400, 500, 1300, 900, 700, 1100]
+        );
+        assert_eq!(
+            timeline.dts_ticks,
+            vec![0, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 9216, 11264]
+        );
+        assert_eq!(timeline.display_nanos_for_dts_ticks(5120), Some(500_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(7168), Some(900_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(6144), Some(1_300_000_000));
+        assert_eq!(
+            timeline.keyframe_at_or_before(0),
+            Some(Mp4Keyframe {
+                sample_index: 0,
+                dts_ticks: 0,
+                display_nanos: 0,
+            })
+        );
+        let expected = Some(Mp4Keyframe {
+            sample_index: 5,
+            dts_ticks: 5120,
+            display_nanos: 500_000_000,
+        });
+        assert_eq!(timeline.keyframe_at_or_before(500_000_000), expected);
+        assert_eq!(timeline.keyframe_at_or_before(550_000_000), expected);
+        assert_eq!(timeline.keyframe_at_or_before(700_000_000), expected);
+        assert_eq!(timeline.keyframe_at_or_before(1_500_000_000), expected);
+        assert_eq!(timeline.average_rate(), FrameRate::new(25, 3));
+    }
+
+    #[test]
+    fn stts_only_samples_are_all_sync_and_display_at_decode_time() {
+        let children = stts_box(&[(3, 100)]);
+        let moov = synthetic_track(1, 1000, &children);
+        let Some(timeline) = timeline_in_moov(&moov, 1) else {
+            panic!("synthetic timeline");
+        };
+        assert_eq!(timeline.sample_count(), 3);
+        assert_eq!(timeline.dts_ticks, vec![0, 100, 200]);
+        assert_eq!(timeline.display_nanos_for_sample(0), Some(0));
+        assert_eq!(timeline.display_nanos_for_sample(1), Some(100_000_000));
+        assert_eq!(timeline.display_nanos_for_sample(2), Some(200_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(100), Some(100_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(101), None);
+        assert_eq!(timeline.display_nanos_for_dts_ticks(-1), None);
+        assert_eq!(
+            timeline.keyframe_at_or_before(150_000_000).map(|key| key.sample_index),
+            Some(1)
+        );
+        assert_eq!(
+            timeline
+                .keyframe_at_or_before(1_000_000_000)
+                .map(|key| key.sample_index),
+            Some(2)
+        );
+        assert_eq!(timeline.average_rate(), FrameRate::new(10, 1));
+    }
+
+    #[test]
+    fn ctts_version_one_offsets_are_signed() {
+        let mut children = stts_box(&[(3, 100)]);
+        children.extend_from_slice(&ctts_box(1, &[(2, -50), (1, 100)]));
+        let moov = synthetic_track(1, 1000, &children);
+        let Some(timeline) = timeline_in_moov(&moov, 1) else {
+            panic!("signed ctts timeline");
+        };
+        assert_eq!(timeline.display_nanos_for_sample(0), Some(0));
+        assert_eq!(timeline.display_nanos_for_sample(1), Some(100_000_000));
+        assert_eq!(timeline.display_nanos_for_sample(2), Some(350_000_000));
+        assert_eq!(timeline.display_nanos_for_dts_ticks(100), Some(100_000_000));
+    }
+
+    #[test]
+    fn version_one_mdhd_timescale_is_read() {
+        let stts = stts_box(&[(2, 500)]);
+        let stbl = boxed(b"stbl", &stts);
+        let minf = boxed(b"minf", &stbl);
+        let mut mdia_payload = mdhd_v1(500);
+        mdia_payload.extend_from_slice(&minf);
+        let mdia = boxed(b"mdia", &mdia_payload);
+        let mut trak_payload = tkhd_v1(1, [0; 9]);
+        trak_payload.extend_from_slice(&mdia);
+        let trak = boxed(b"trak", &trak_payload);
+        let Some(timeline) = timeline_in_moov(&trak, 1) else {
+            panic!("mdhd v1 timeline");
+        };
+        assert_eq!(timeline.dts_ticks, vec![0, 500]);
+        assert_eq!(timeline.display_nanos_for_sample(1), Some(1_000_000_000));
+    }
+
+    #[test]
+    fn malformed_mp4_timelines_are_rejected() {
+        assert_eq!(timeline_in_moov(&[], 1), None);
+        assert_eq!(timeline_in_moov(&[0u8; 64], 1), None);
+        assert_eq!(timeline_in_moov(&[0xFF; 64], 1), None);
+        assert_eq!(timeline_in_moov(b"garbage", 1), None);
+        assert_eq!(mp4_timeline(Path::new("no-such-file.mp4"), 1), None);
+
+        let no_stts = synthetic_track(1, 1000, &stss_box(&[1]));
+        assert_eq!(timeline_in_moov(&no_stts, 1), None);
+
+        let mut truncated_stts = vec![0u8; 4];
+        truncated_stts.extend_from_slice(&2u32.to_be_bytes());
+        truncated_stts.extend_from_slice(&1u32.to_be_bytes());
+        truncated_stts.extend_from_slice(&100u32.to_be_bytes());
+        let truncated_stts = boxed(b"stts", &truncated_stts);
+        let track = synthetic_track(1, 1000, &truncated_stts);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let truncated_ctts = boxed(b"ctts", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+        let mut children = stts_box(&[(2, 100)]);
+        children.extend_from_slice(&truncated_ctts);
+        let track = synthetic_track(1, 1000, &children);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let mut children = stts_box(&[(2, 100)]);
+        children.extend_from_slice(&stss_box(&[0, 1]));
+        let track = synthetic_track(1, 1000, &children);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let mut children = stts_box(&[(2, 100)]);
+        children.extend_from_slice(&stss_box(&[1, 3]));
+        let track = synthetic_track(1, 1000, &children);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let truncated_stss = boxed(b"stss", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]);
+        let mut children = stts_box(&[(2, 100)]);
+        children.extend_from_slice(&truncated_stss);
+        let track = synthetic_track(1, 1000, &children);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let huge_stts = boxed(b"stts", &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let track = synthetic_track(1, 1000, &huge_stts);
+        assert_eq!(timeline_in_moov(&track, 1), None);
+
+        let huge_samples = boxed(b"stts", &[0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1]);
+        let track = synthetic_track(1, 1000, &huge_samples);
+        assert_eq!(timeline_in_moov(&track, 1), None);
     }
 
     #[test]

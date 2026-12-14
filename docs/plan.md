@@ -1448,7 +1448,7 @@ encoder delay, and Opus pre-skip/packet trims land on 48 kHz stereo.
 - `media/tests/audio_only.rs` now runs against both backends: WAV/FLAC/MP3/Opus,
   the MP3 encoder-delay start offset, and JPEG/PNG cover fixtures.
 
-#### Phase 2 — video parity and detail (parts 1–2 landed)
+#### Phase 2 — video parity and detail (landed)
 
 Landed:
 
@@ -1462,12 +1462,16 @@ Landed:
   parameter-set replay and end-of-stream flush) and VP9 8/10/12-bit 4:2:0
   through `rusty_vp9` (bit depth from the first frame's header);
   `media/tests/hevc.rs` and `media/tests/vp9.rs` run under both backends.
+- MP4 `stts`/`ctts`/`stss` timing and sync samples plus the Matroska `Cues`
+  cluster index with a virtual cluster reader; MP4 seeks use the selected sync
+  sample's decode timestamp and Matroska seeks reopen at the cue cluster,
+  removing the VP9 restart-from-start workaround.
+- Absolute per-frame timestamps through H.264 POC reorder, AV1, HEVC
+  display-order output and VP9; `media/tests/vfr.rs` covers the variable-rate
+  `vfr.mp4` fixture (25/3 average rate, `ctts` display times, keyframe seeks)
+  under both backends.
 - The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14),
   covering 1080p30 H.264 and 10-bit AV1, HEVC and VP9 at 800x480.
-
-Remaining:
-
-- Real keyframe seek tables and `ctts`/VFR timestamps.
 
 #### Phase 3 — release and CI
 

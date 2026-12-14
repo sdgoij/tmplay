@@ -9,7 +9,8 @@
 //! order to display order by POC before presentation time is assigned; HEVC is
 //! decoded in display order by the decoder itself.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use fabric_av1::{Decoder as Av1Decoder, Picture as Av1Picture, Samples as Av1Samples};
@@ -28,6 +29,7 @@ use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_
 use symphonia::core::packet::Packet;
 use symphonia::core::units::TimeBase;
 
+use super::metadata::{Mp4Keyframe, Mp4Timeline};
 use crate::error::MediaError;
 use crate::media::Hdr;
 use crate::rate::{FrameRate, rescale_nanos};
@@ -35,6 +37,12 @@ use crate::types::VideoFrame;
 
 /// How many decoded pictures stay buffered while POC reorders B-pictures.
 const REORDER_DELAY: usize = 2;
+
+/// Frame-rate and per-sample timing handed to a new video track.
+pub(crate) struct VideoTiming {
+    pub rate: Option<FrameRate>,
+    pub timeline: Option<Mp4Timeline>,
+}
 
 pub(crate) struct VideoTrack {
     pub track_id: u32,
@@ -46,6 +54,7 @@ pub(crate) struct VideoTrack {
     hdr: Option<Hdr>,
     decoder: VideoDecoder,
     presentation: Presentation,
+    timeline: Option<Mp4Timeline>,
     pub finished: bool,
 }
 
@@ -63,7 +72,7 @@ struct H264State {
     annex: Vec<u8>,
     /// The decoder was reset, so the next access unit must carry the SPS/PPS.
     need_params: bool,
-    reorder: Vec<(i32, YuvFrame)>,
+    reorder: Vec<(i32, YuvFrame, Option<u64>)>,
 }
 
 struct Av1State {
@@ -77,6 +86,10 @@ struct HevcState {
     config: HevcConfig,
     /// The decoder was reset, so the stored VPS/SPS/PPS must be replayed first.
     need_params: bool,
+    /// Display-order output consumes the minimum pending packet timestamp.
+    timestamps: BinaryHeap<Reverse<u64>>,
+    /// The first timestamp after construction/seek; earlier RASL packets are discarded.
+    anchor: Option<u64>,
 }
 
 struct Vp9State {
@@ -113,10 +126,23 @@ impl Presentation {
         self.filter.set_format(format);
     }
 
-    fn emit(&mut self, frame: PlanarFrame, queue: &mut VecDeque<VideoFrame>) -> Result<(), MediaError> {
-        let base = self.timeline_base.unwrap_or(0);
-        let rate = self.rate.unwrap_or(FrameRate::FALLBACK);
-        let pts_nanos = base.saturating_add(rate.frame_nanos(self.display_index));
+    fn emit(
+        &mut self,
+        frame: PlanarFrame,
+        timestamp: Option<u64>,
+        queue: &mut VecDeque<VideoFrame>,
+    ) -> Result<(), MediaError> {
+        let pts_nanos = match timestamp {
+            Some(timestamp) => {
+                self.timeline_base.get_or_insert(timestamp);
+                timestamp
+            }
+            None => {
+                let base = *self.timeline_base.get_or_insert(0);
+                let rate = self.rate.unwrap_or(FrameRate::FALLBACK);
+                base.saturating_add(rate.frame_nanos(self.display_index))
+            }
+        };
         self.display_index = self.display_index.saturating_add(1);
         if let Some(floor) = self.floor {
             if pts_nanos < floor {
@@ -141,11 +167,16 @@ impl VideoTrack {
         track_id: u32,
         params: &VideoCodecParameters,
         time_base: TimeBase,
-        rate: Option<FrameRate>,
+        timing: VideoTiming,
         vp9_bit_depth: Option<u8>,
         rotation: Rotation,
         hdr: Option<Hdr>,
     ) -> Result<Self, MediaError> {
+        let rate = timing
+            .timeline
+            .as_ref()
+            .and_then(Mp4Timeline::average_rate)
+            .or(timing.rate);
         let width = u32::from(params.width.unwrap_or(0));
         let height = u32::from(params.height.unwrap_or(0));
         let (codec, bit_depth, coded, decoder) = if params.codec == CODEC_ID_H264 {
@@ -225,6 +256,8 @@ impl VideoTrack {
                     decoder: HevcDecoder::new().with_display_order(),
                     config,
                     need_params: true,
+                    timestamps: BinaryHeap::new(),
+                    anchor: None,
                 })),
             )
         } else if params.codec == CODEC_ID_VP9 {
@@ -255,6 +288,7 @@ impl VideoTrack {
             hdr,
             decoder,
             presentation: Presentation::new(rate, rotation),
+            timeline: timing.timeline,
             finished: false,
         })
     }
@@ -283,6 +317,21 @@ impl VideoTrack {
         self.presentation.rate
     }
 
+    pub(crate) fn mp4_keyframe_at_or_before(&self, target_nanos: u64) -> Option<Mp4Keyframe> {
+        self.timeline.as_ref()?.keyframe_at_or_before(target_nanos)
+    }
+
+    fn packet_timestamp(&self, packet: &Packet) -> Option<u64> {
+        match &self.timeline {
+            Some(timeline) => timeline.display_nanos_for_dts_ticks(packet.pts.get()),
+            None => rescale_nanos(
+                packet.pts.get(),
+                i64::from(self.time_base.numer.get()),
+                i64::from(self.time_base.denom.get()),
+            ),
+        }
+    }
+
     pub(crate) fn set_target(&mut self, target: Size) {
         self.presentation.set_target(target);
     }
@@ -292,16 +341,7 @@ impl VideoTrack {
     }
 
     pub(crate) fn send_packet(&mut self, packet: &Packet, queue: &mut VecDeque<VideoFrame>) -> Result<(), MediaError> {
-        if self.presentation.timeline_base.is_none() {
-            let pts = rescale_nanos(
-                packet.pts.get(),
-                i64::from(self.time_base.numer.get()),
-                i64::from(self.time_base.denom.get()),
-            )
-            .unwrap_or(0);
-            self.presentation.timeline_base = Some(pts);
-        }
-
+        let timestamp = self.packet_timestamp(packet);
         match &mut self.decoder {
             VideoDecoder::H264(state) => {
                 let is_idr = state
@@ -319,11 +359,11 @@ impl VideoTrack {
                 state.need_params = false;
                 if let Some(frame) = decoded {
                     let poc = state.decoder.last_poc();
-                    state.reorder.push((poc, frame));
-                    state.reorder.sort_by_key(|(poc, _)| *poc);
+                    state.reorder.push((poc, frame, timestamp));
+                    state.reorder.sort_by_key(|(poc, _, _)| *poc);
                     while state.reorder.len() > REORDER_DELAY {
-                        if let Some((_, frame)) = pop_front_owned(&mut state.reorder) {
-                            self.presentation.emit(PlanarFrame::from_h264(frame)?, queue)?;
+                        if let Some((_, frame, pts)) = pop_front_owned(&mut state.reorder) {
+                            self.presentation.emit(PlanarFrame::from_h264(frame)?, pts, queue)?;
                         }
                     }
                 }
@@ -334,12 +374,14 @@ impl VideoTrack {
                     message: format!("{error:?}"),
                 })?;
                 for picture in pictures {
-                    self.presentation.emit(PlanarFrame::from_av1(picture)?, queue)?;
+                    self.presentation
+                        .emit(PlanarFrame::from_av1(picture)?, timestamp, queue)?;
                 }
             }
             VideoDecoder::Hevc(state) => {
                 if state.need_params {
-                    for raw in &state.config.param_sets {
+                    let param_sets = state.config.param_sets.clone();
+                    for raw in &param_sets {
                         let nal = rust_h265::parse_nal(raw).ok_or_else(|| MediaError::Decoder {
                             codec: "hevc".to_owned(),
                             message: "a stored HEVC parameter set is malformed".to_owned(),
@@ -348,36 +390,42 @@ impl VideoTrack {
                             codec: "hevc".to_owned(),
                             message: format!("{error:?}"),
                         })? {
-                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                            let pts = state.next_timestamp();
+                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, pts, queue)?;
                         }
                         while let Some(frame) = state.decoder.next_output() {
-                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                            let pts = state.next_timestamp();
+                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, pts, queue)?;
                         }
                     }
                     state.need_params = false;
                 }
+                state.push_timestamp(timestamp);
                 let nals = rust_h265::parse_hvcc(&packet.data, state.config.length_size);
                 for nal in &nals {
                     if let Some(frame) = state.decoder.decode_nal(nal).map_err(|error| MediaError::Decode {
                         codec: "hevc".to_owned(),
                         message: format!("{error:?}"),
                     })? {
-                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                        let pts = state.next_timestamp();
+                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, pts, queue)?;
                     }
                     while let Some(frame) = state.decoder.next_output() {
-                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                        let pts = state.next_timestamp();
+                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, pts, queue)?;
                     }
                 }
             }
             VideoDecoder::Vp9(state) => {
+                let pts = timestamp.and_then(|nanos| i64::try_from(nanos).ok());
                 state
                     .decoder
-                    .push(&packet.data, Some(packet.pts.get()))
+                    .push(&packet.data, pts)
                     .map_err(|error| MediaError::Decode {
                         codec: "vp9".to_owned(),
                         message: format!("{error:?}"),
                     })?;
-                drain_vp9(state, &mut self.presentation, queue)?;
+                drain_vp9(state, &mut self.presentation, queue, timestamp)?;
             }
         }
         Ok(())
@@ -392,12 +440,13 @@ impl VideoTrack {
             VideoDecoder::Av1(_) => {}
             VideoDecoder::Hevc(state) => {
                 while let Some(frame) = state.decoder.flush() {
-                    self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                    let pts = state.next_timestamp();
+                    self.presentation.emit(PlanarFrame::from_hevc(frame)?, pts, queue)?;
                 }
             }
             VideoDecoder::Vp9(state) => {
                 state.decoder.flush();
-                drain_vp9(state, &mut self.presentation, queue)?;
+                drain_vp9(state, &mut self.presentation, queue, None)?;
             }
         }
         self.finished = true;
@@ -417,6 +466,8 @@ impl VideoTrack {
             VideoDecoder::Hevc(state) => {
                 state.decoder = HevcDecoder::new().with_display_order();
                 state.need_params = true;
+                state.timestamps.clear();
+                state.anchor = None;
             }
             VideoDecoder::Vp9(state) => {
                 state.decoder = Vp9Decoder::new();
@@ -433,11 +484,27 @@ impl H264State {
         presentation: &mut Presentation,
         queue: &mut VecDeque<VideoFrame>,
     ) -> Result<(), MediaError> {
-        self.reorder.sort_by_key(|(poc, _)| *poc);
-        while let Some((_, frame)) = pop_front_owned(&mut self.reorder) {
-            presentation.emit(PlanarFrame::from_h264(frame)?, queue)?;
+        self.reorder.sort_by_key(|(poc, _, _)| *poc);
+        while let Some((_, frame, pts)) = pop_front_owned(&mut self.reorder) {
+            presentation.emit(PlanarFrame::from_h264(frame)?, pts, queue)?;
         }
         Ok(())
+    }
+}
+
+impl HevcState {
+    fn push_timestamp(&mut self, timestamp: Option<u64>) {
+        let Some(timestamp) = timestamp else {
+            return;
+        };
+        let anchor = *self.anchor.get_or_insert(timestamp);
+        if timestamp >= anchor {
+            self.timestamps.push(Reverse(timestamp));
+        }
+    }
+
+    fn next_timestamp(&mut self) -> Option<u64> {
+        self.timestamps.pop().map(|Reverse(timestamp)| timestamp)
     }
 }
 
@@ -447,10 +514,14 @@ fn drain_vp9(
     state: &mut Vp9State,
     presentation: &mut Presentation,
     queue: &mut VecDeque<VideoFrame>,
+    packet_timestamp: Option<u64>,
 ) -> Result<(), MediaError> {
     loop {
         match state.decoder.next_frame() {
-            Ok(frame) => presentation.emit(PlanarFrame::from_vp9(frame)?, queue)?,
+            Ok(frame) => {
+                let timestamp = frame.pts.and_then(|pts| u64::try_from(pts).ok()).or(packet_timestamp);
+                presentation.emit(PlanarFrame::from_vp9(frame)?, timestamp, queue)?;
+            }
             Err(Vp9Error::Again) | Err(Vp9Error::Eof) => return Ok(()),
             Err(error) => {
                 return Err(MediaError::Decode {

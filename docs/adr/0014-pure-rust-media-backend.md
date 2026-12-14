@@ -1,6 +1,6 @@
 # ADR 014 — A pure-Rust media backend behind a build-time feature
 
-- Status: Accepted (Phases 0–2 landed)
+- Status: Accepted (Phases 0–2 landed; Phase 3 open)
 - Date: 2026-12-14
 - Related: ADR 003 (in-process FFmpeg), ADR 004 (audio master clock), ADR 009 (dav1d), ADR 013 (window byte order)
 
@@ -34,14 +34,16 @@ the crate into a backend-agnostic core and two engines:
   8/10/12-bit 4:2:0 VP9, `yuv` converts planes to RGB24/RGBA32/BGRA32 (8-bit
   `yuv420_to_*`, 10-bit `i010_to_*`, 12-bit `i012_to_*`), `pic-scale` resizes
   to the layout target, and `rubato` resamples decoded audio to 48 kHz f32
-  stereo. `pure::metadata` reads the MP4 `tkhd` display rotation and Matroska
-  `Colour` HDR/bit-depth records Symphonia drops. Symphonia's
+  stereo. `pure::metadata` reads the MP4 `tkhd` display rotation, `stts`/`ctts`
+  composition timing and `stss` sync samples, plus Matroska `Colour` HDR/bit-depth
+  records Symphonia drops; `pure::mkv` reads the Matroska `Cues` index and opens
+  a virtual cluster stream for seeking. Symphonia's
   AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler; Ogg/MP4 Opus
   decodes through `opus-decoder` with pre-skip and packet trims. Attached cover
   art is read with `lofty` and decoded with `image`. H.264 B-pictures are
-  reordered by POC in a small display-order buffer before presentation
-  timestamps are assigned; HEVC parameter sets come from the `hvcC` record and
-  VP9's bit depth is read from the first packet's uncompressed header.
+  reordered by POC in a small display-order buffer while carrying each packet's
+  timestamp; HEVC parameter sets come from the `hvcC` record and VP9's bit depth
+  is read from the first packet's uncompressed header.
 
 Feature forwarding keeps the choice at the binary:
 
@@ -89,16 +91,33 @@ Proven and tested through the existing `Media` API:
   the `hvcC` record after decoder resets, display-order output and a flush at
   end of stream.
 - VP9 8/10/12-bit 4:2:0 through `rusty_vp9`, with the bit depth read from the
-  first packet's uncompressed header at open; Matroska VP9 seeks restart from
-  the beginning until keyframe seek tables land.
+  first packet's uncompressed header at open.
 - `media/tests/hevc.rs` and `media/tests/vp9.rs` now run under both backends.
+
+### Phase 2 part 3 scope (this change)
+
+- MP4 per-sample timing from `stts` + `ctts` + `stss`: `Mp4Timeline` normalizes
+  composition times to display nanoseconds keyed by packet decode timestamps,
+  supplies the average frame rate (`vfr.mp4` reports 25/3, `testsrc.mp4` 10/1)
+  and lists sync samples. MP4 seeks select the latest sync sample at or before
+  the target and seek to its decode timestamp with `SeekTo::Timestamp`.
+- Matroska seeking reads the `Cues` index and reopens a fresh Symphonia reader
+  over a virtual stream starting at the chosen cluster. The Matroska VP9
+  restart-from-start workaround is removed; a file without usable cues falls
+  back to reopening from the beginning with the presentation floor.
+- Frames carry absolute timestamps: H.264 threads each packet's timestamp
+  through POC reorder, AV1 uses the packet timestamp, HEVC pairs display-order
+  output with a min-heap of timestamps anchored at the first packet after a
+  seek (discarding RASL leading pictures), and VP9 passes timestamps through
+  `rusty_vp9`. Files without usable timestamps keep a constant-rate fallback.
+- Added `media/fixtures/vfr/vfr.mp4` and `media/tests/vfr.rs` (variable-rate
+  H.264 with B-frames and `ctts`, keyframes at 0 and 500 ms); all seven cases
+  pass under both backends.
 
 The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
 Deferred to later phases:
 
-1. **Phase 2 (remaining)**: real keyframe seek tables and `ctts` composition
-   timestamps.
-2. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
+1. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
    builds the pure backend without FFmpeg, and release archives.
 
 ## Consequences
@@ -111,15 +130,17 @@ Deferred to later phases:
   unchanged. `media` still owns the only FFmpeg reference; no crate above it
   sees a backend type.
 - The pure build now matches FFmpeg on the audio-only fixture matrix, cover
-  art, the AV1, HEVC and VP9 fixtures and MP4 rotation; real keyframe seek
-  tables and `ctts`/VFR timestamps remain for the rest of Phase 2. The pure
-  build is also slightly slower on H.264, holds a few frames for B-frame or
-  HEVC display-order output, and decodes VP9 from the start on a Matroska seek.
+  art, the AV1, HEVC, VP9 and VFR fixtures, MP4 rotation, `ctts`/VFR timing and
+  keyframe seeking. It is slightly slower on H.264 and holds a few frames for
+  B-frame or HEVC display-order output.
 - Symphonia's isomp4 reader drops its pending atom at EOF, so a seek after EOF
   reopens the reader; this is contained in `pure/mod.rs`.
-- Pure MP4 timestamps are assigned from the probed constant frame rate and
-  display order (Symphonia 0.6.1's isomp4 reader ignores `ctts`). Variable
-  frame-rate files need `ctts` parsing in Phase 2.
+- MP4 composition times are normalized by subtracting the minimum raw
+  composition time; edit-list (`elst`) media times are not applied separately.
+  The Matroska cue index is read per seek and falls back to reopening from the
+  start when a file has no Cues or the virtual cluster reader cannot open.
+  HEVC timestamps anchor at the first packet after construction or seek so RASL
+  leading pictures before a CRA are not queued.
 - Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause,
   `rust_h265` MIT/Apache-2.0, `rusty_vp9` Apache-2.0, `fabric_av1`
   MIT/Apache-2.0, `yuv` and `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and
