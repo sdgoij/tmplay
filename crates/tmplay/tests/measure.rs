@@ -32,6 +32,14 @@ fn av1_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/av1/av1_10bit.mkv")
 }
 
+fn hevc_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/hevc/hevc_10bit.mkv")
+}
+
+fn vp9_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/vp9/vp9_10bit.mkv")
+}
+
 struct Measured {
     /// Open, decoder build and the first decoded-and-scaled frame.
     startup: Duration,
@@ -168,6 +176,28 @@ fn measure_the_av1_ten_bit_file_at_800x480_with_zlib() {
     report(
         "av1-10bit zlib-1",
         &measure(av1_fixture(), Compression::Zlib { level: 1 }),
+    );
+}
+
+/// The HEVC 10-bit fixture: the decode path the H.264 and AV1 rows do not
+/// cover, 160x90 scaled up to the reference geometry.
+#[test]
+#[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+fn measure_the_hevc_ten_bit_file_at_800x480_with_zlib() {
+    report(
+        "hevc-10bit zlib-1",
+        &measure(hevc_fixture(), Compression::Zlib { level: 1 }),
+    );
+}
+
+/// The VP9 10-bit fixture: the decode path the H.264, AV1 and HEVC rows do not
+/// cover, 160x90 scaled up to the reference geometry.
+#[test]
+#[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+fn measure_the_vp9_ten_bit_file_at_800x480_with_zlib() {
+    report(
+        "vp9-10bit zlib-1",
+        &measure(vp9_fixture(), Compression::Zlib { level: 1 }),
     );
 }
 

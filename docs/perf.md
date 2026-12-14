@@ -358,3 +358,52 @@ The audio visualisation still draws RGB24. Its converter now walks each row in
 
 The before figures include the old `RenderImage` wrap and its release; the after
 column is the conversion alone, because the wrap allocates nothing.
+
+## 2026-12-14 — pure-Rust vs FFmpeg at 800x480
+
+ADR 014 adds a pure-Rust media backend behind
+`--no-default-features --features pure-rust`. The harness is
+`crates/tmplay/tests/measure.rs`; each case was run alone with `--exact`, once
+per backend:
+
+```sh
+cargo test -p tmplay --release --test measure -- --ignored --nocapture --exact <test>
+cargo test -p tmplay --release --no-default-features --features pure-rust \
+  --test measure -- --ignored --nocapture --exact <test>
+```
+
+The four tests are `measure_a_1080p30_file_at_800x480_with_zlib`,
+`measure_the_av1_ten_bit_file_at_800x480_with_zlib`,
+`measure_the_hevc_ten_bit_file_at_800x480_with_zlib` and
+`measure_the_vp9_ten_bit_file_at_800x480_with_zlib`. Host: AMD Ryzen 9 7950X
+(16 cores), Windows 11 Home (10.0.26300), rustc 1.100.1, release profile. This
+is a different host from the 2026-12-12 Apple M1 Pro entry above.
+
+Fixtures: `crates/media/fixtures/testsrc/1080p30.mp4` (1920x1080, 30 fps, 150
+frames, H.264), `crates/media/fixtures/av1/av1_10bit.mkv`,
+`crates/media/fixtures/hevc/hevc_10bit.mkv` and
+`crates/media/fixtures/vp9/vp9_10bit.mkv` (each 160x90, 10 fps, 10 frames,
+10-bit 4:2:0). Every fixture is decoded, scaled to 800x480 and base64/zlib-1
+encoded in the kitty frame loop; peak RSS is not sampled on Windows.
+
+| Case (zlib level 1) | Backend | Startup | Frames after startup | Per frame | Throughput | Bytes/frame |
+|---|---|---|---|---|---|---|
+| 1080p30 H.264 | FFmpeg | 19.0 ms | 149 | 5.06 ms | 197.5 fps | 147 532 |
+| 1080p30 H.264 | pure Rust | 28.1 ms | 149 | 6.18 ms | 161.6 fps | 162 463 |
+| AV1 10-bit | FFmpeg (dav1d) | 3.2 ms | 9 | 10.53 ms | 94.9 fps | 369 237 |
+| AV1 10-bit | pure Rust | 1.8 ms | 9 | 10.30 ms | 97.0 fps | 306 866 |
+| HEVC 10-bit | FFmpeg | 3.2 ms | 9 | 10.85 ms | 92.1 fps | 481 672 |
+| HEVC 10-bit | pure Rust | 2.3 ms | 9 | 11.83 ms | 84.5 fps | 441 602 |
+| VP9 10-bit | FFmpeg | 3.1 ms | 9 | 10.75 ms | 93.0 fps | 342 525 |
+| VP9 10-bit | pure Rust | 1.4 ms | 9 | 11.84 ms | 84.4 fps | 288 321 |
+
+Caveats: these are one run per cell, not repeated, so differences of a few
+percent are within noise. The AV1, HEVC and VP9 fixtures are 160x90 scaled up
+to 800x480, so scaling (swscale in FFmpeg, `pic-scale` in pure Rust), `yuv`
+conversion and the zlib/base64 frame loop dominate: around 10–12 ms of the
+per-frame time on both backends does not depend much on the codec, which is why
+the decode differences are small and the bytes/frame differ slightly (the two
+scalers produce slightly different 800x480 pixels, which zlib compresses
+differently). The 1080p30 row is the better decode-cost signal: pure Rust is
+about 22% slower per frame than linked FFmpeg, still well inside a 33.3 ms
+interval.

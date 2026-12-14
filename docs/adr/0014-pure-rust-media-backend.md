@@ -93,10 +93,11 @@ Proven and tested through the existing `Media` API:
   the beginning until keyframe seek tables land.
 - `media/tests/hevc.rs` and `media/tests/vp9.rs` now run under both backends.
 
+The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
 Deferred to later phases:
 
 1. **Phase 2 (remaining)**: real keyframe seek tables and `ctts` composition
-   timestamps; the pure-vs-FFmpeg table in `docs/perf.md`.
+   timestamps.
 2. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
    builds the pure backend without FFmpeg, and release archives.
 

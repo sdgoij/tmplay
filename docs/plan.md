@@ -1462,12 +1462,12 @@ Landed:
   parameter-set replay and end-of-stream flush) and VP9 8/10/12-bit 4:2:0
   through `rusty_vp9` (bit depth from the first frame's header);
   `media/tests/hevc.rs` and `media/tests/vp9.rs` run under both backends.
+- The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14),
+  covering 1080p30 H.264 and 10-bit AV1, HEVC and VP9 at 800x480.
 
 Remaining:
 
 - Real keyframe seek tables and `ctts`/VFR timestamps.
-- Run the full video/AV1/measurement suite under `pure-rust` and record a
-  pure-vs-FFmpeg table in `docs/perf.md`.
 
 #### Phase 3 — release and CI
 
