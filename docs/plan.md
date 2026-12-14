@@ -1448,7 +1448,7 @@ encoder delay, and Opus pre-skip/packet trims land on 48 kHz stereo.
 - `media/tests/audio_only.rs` now runs against both backends: WAV/FLAC/MP3/Opus,
   the MP3 encoder-delay start offset, and JPEG/PNG cover fixtures.
 
-#### Phase 2 — video parity and detail (part 1 landed)
+#### Phase 2 — video parity and detail (parts 1–2 landed)
 
 Landed:
 
@@ -1458,10 +1458,13 @@ Landed:
 - Rotation from the MP4 `tkhd` display matrix and MKV `Colour` HDR/bit-depth
   metadata; `VideoInfo` reports swapped display geometry and
   `media/tests/decode.rs`'s rotation case runs under both backends.
+- HEVC 8/10-bit 4:2:0 through `rust_h265` (display-order output, `hvcC`
+  parameter-set replay and end-of-stream flush) and VP9 8/10/12-bit 4:2:0
+  through `rusty_vp9` (bit depth from the first frame's header);
+  `media/tests/hevc.rs` and `media/tests/vp9.rs` run under both backends.
 
 Remaining:
 
-- HEVC and VP9.
 - Real keyframe seek tables and `ctts`/VFR timestamps.
 - Run the full video/AV1/measurement suite under `pure-rust` and record a
   pure-vs-FFmpeg table in `docs/perf.md`.
@@ -1475,7 +1478,7 @@ Remaining:
 
 | Risk | Mitigation |
 |---|---|
-| Pure H.264 is 8-bit 4:2:0 only and slower than FFmpeg | keep FFmpeg the default; exit 4 naming the codec for unsupported streams; measure in Phase 2 |
+| Pure H.264 is 8-bit 4:2:0 only, and HEVC/VP9 are 4:2:0 only and slower than FFmpeg | keep FFmpeg the default; exit 4 naming the codec for unsupported streams; measure in Phase 2 |
 | Symphonia video support is audio-first | verify each container/stream change against committed fixtures; keep rotation/VFR work isolated |
 | `rav1d` exposes a C-style `unsafe` API | used only behind a reviewed safe wrapper in Phase 2, or replaced by a safe pure-Rust AV1 crate |
 | Pure build drifts from FFmpeg behaviour | both backends share the public `Media` tests and the same `Media` core; gate both in CI from Phase 3 |

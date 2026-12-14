@@ -1,6 +1,6 @@
 # ADR 014 — A pure-Rust media backend behind a build-time feature
 
-- Status: Accepted (Phases 0–1 landed)
+- Status: Accepted (Phases 0–2 landed)
 - Date: 2026-12-14
 - Related: ADR 003 (in-process FFmpeg), ADR 004 (audio master clock), ADR 009 (dav1d), ADR 013 (window byte order)
 
@@ -28,17 +28,20 @@ the crate into a backend-agnostic core and two engines:
   behind `#[cfg(feature = "ffmpeg")]`. `build.rs` emits the dav1d link directive
   only for this feature.
 - **Pure-Rust backend** (`pure/`): Symphonia demuxes the container (MP4/MOV,
-  MKV/WebM, OGG, WAV, AIFF, FLAC, MP3), `rusty_h264` decodes 8-bit 4:2:0 H.264
-  and `fabric_av1` (safe, zero-dependency) decodes 8/10-bit 4:2:0 AV1, `yuv`
-  converts planes to RGB24/RGBA32/BGRA32 (8-bit `yuv420_to_*`, 10-bit
-  `i010_to_*`, 12-bit `i012_to_*`), `pic-scale` resizes to the layout target,
-  and `rubato` resamples decoded audio to 48 kHz f32 stereo. `pure::metadata`
-  reads the MP4 `tkhd` display rotation and Matroska `Colour` HDR/bit-depth
-  records Symphonia drops. Symphonia's AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM
-  decoders feed that resampler; Ogg/MP4 Opus decodes through `opus-decoder`
-  with pre-skip and packet trims. Attached cover art is read with `lofty` and
-  decoded with `image`. H.264 B-pictures are reordered by POC in a small
-  display-order buffer before presentation timestamps are assigned.
+  MKV/WebM, OGG, WAV, AIFF, FLAC, MP3), `rusty_h264` decodes 8-bit 4:2:0 H.264,
+  `rust_h265` decodes 8/10-bit 4:2:0 HEVC in display order, `fabric_av1` (safe,
+  zero-dependency) decodes 8/10-bit 4:2:0 AV1 and `rusty_vp9` decodes
+  8/10/12-bit 4:2:0 VP9, `yuv` converts planes to RGB24/RGBA32/BGRA32 (8-bit
+  `yuv420_to_*`, 10-bit `i010_to_*`, 12-bit `i012_to_*`), `pic-scale` resizes
+  to the layout target, and `rubato` resamples decoded audio to 48 kHz f32
+  stereo. `pure::metadata` reads the MP4 `tkhd` display rotation and Matroska
+  `Colour` HDR/bit-depth records Symphonia drops. Symphonia's
+  AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler; Ogg/MP4 Opus
+  decodes through `opus-decoder` with pre-skip and packet trims. Attached cover
+  art is read with `lofty` and decoded with `image`. H.264 B-pictures are
+  reordered by POC in a small display-order buffer before presentation
+  timestamps are assigned; HEVC parameter sets come from the `hvcC` record and
+  VP9's bit depth is read from the first packet's uncompressed header.
 
 Feature forwarding keeps the choice at the binary:
 
@@ -80,10 +83,20 @@ Proven and tested through the existing `Media` API:
 - `media/tests/av1.rs` and the rotated-fixture case in `media/tests/decode.rs`
   now run under both backends.
 
+### Phase 2 part 2 scope (this change)
+
+- HEVC 8- and 10-bit 4:2:0 through `rust_h265`, with VPS/SPS/PPS replayed from
+  the `hvcC` record after decoder resets, display-order output and a flush at
+  end of stream.
+- VP9 8/10/12-bit 4:2:0 through `rusty_vp9`, with the bit depth read from the
+  first packet's uncompressed header at open; Matroska VP9 seeks restart from
+  the beginning until keyframe seek tables land.
+- `media/tests/hevc.rs` and `media/tests/vp9.rs` now run under both backends.
+
 Deferred to later phases:
 
-1. **Phase 2 (remaining)**: HEVC, VP9, seek to real keyframes and `ctts`
-   composition timestamps; the pure-vs-FFmpeg table in `docs/perf.md`.
+1. **Phase 2 (remaining)**: real keyframe seek tables and `ctts` composition
+   timestamps; the pure-vs-FFmpeg table in `docs/perf.md`.
 2. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
    builds the pure backend without FFmpeg, and release archives.
 
@@ -97,19 +110,20 @@ Deferred to later phases:
   unchanged. `media` still owns the only FFmpeg reference; no crate above it
   sees a backend type.
 - The pure build now matches FFmpeg on the audio-only fixture matrix, cover
-  art, the AV1 fixtures and MP4 rotation, but HEVC and VP9 still return
-  `CodecUnavailable` and `ctts`/VFR timestamps remain for the rest of Phase 2.
-  The pure build is also slightly slower on H.264 and holds a few frames for
-  B-frame reordering; AV1 decodes without reordering.
+  art, the AV1, HEVC and VP9 fixtures and MP4 rotation; real keyframe seek
+  tables and `ctts`/VFR timestamps remain for the rest of Phase 2. The pure
+  build is also slightly slower on H.264, holds a few frames for B-frame or
+  HEVC display-order output, and decodes VP9 from the start on a Matroska seek.
 - Symphonia's isomp4 reader drops its pending atom at EOF, so a seek after EOF
   reopens the reader; this is contained in `pure/mod.rs`.
 - Pure MP4 timestamps are assigned from the probed constant frame rate and
   display order (Symphonia 0.6.1's isomp4 reader ignores `ctts`). Variable
   frame-rate files need `ctts` parsing in Phase 2.
 - Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause,
-  `fabric_av1` MIT/Apache-2.0, `yuv` and `pic-scale`
-  BSD-3-Clause/Apache-2.0, `rubato` and `opus-decoder` MIT/Apache-2.0,
-  `lofty` MIT/Apache-2.0; all are already permitted by `deny.toml`.
+  `rust_h265` MIT/Apache-2.0, `rusty_vp9` Apache-2.0, `fabric_av1`
+  MIT/Apache-2.0, `yuv` and `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and
+  `opus-decoder` MIT/Apache-2.0, `lofty` MIT/Apache-2.0; all are already
+  permitted by `deny.toml`.
 
 ## Alternatives considered
 

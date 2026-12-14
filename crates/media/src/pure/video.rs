@@ -1,22 +1,30 @@
-//! The pure-Rust video track: H.264 and AV1 in, scaled RGB24/BGRA frames out.
+//! The pure-Rust video track: H.264, HEVC, AV1 and VP9 in, scaled
+//! RGB24/BGRA frames out.
 //!
-//! Symphonia demuxes the container's video samples; `rusty_h264` decodes
-//! 8-bit 4:2:0 H.264 and `fabric_av1` decodes 8/10-bit 4:2:0 AV1 into planar
+//! Symphonia demuxes the container's video samples; `rusty_h264` decodes 8-bit
+//! 4:2:0 H.264, `rust_h265` decodes 8/10-bit 4:2:0 HEVC, `fabric_av1` decodes
+//! 8/10-bit 4:2:0 AV1 and `rusty_vp9` decodes 8/10/12-bit 4:2:0 VP9 into planar
 //! YUV; `yuv` converts the planes to the requested byte order and `pic-scale`
 //! resizes them to the layout's target. H.264 frames are reordered from decode
-//! order to display order by POC before presentation time is assigned.
+//! order to display order by POC before presentation time is assigned; HEVC is
+//! decoded in display order by the decoder itself.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use fabric_av1::{Decoder as Av1Decoder, Picture as Av1Picture, Samples as Av1Samples};
 use frame::{Frame as PixelFrame, PixelFormat, Rotation, Size};
-use rusty_h264::{Decoder, YuvFrame};
+use rust_h265::{Decoder as HevcDecoder, PixelData as HevcPixelData};
+use rusty_h264::{Decoder as H264Decoder, YuvFrame};
+use rusty_vp9::{DecodedFrame as Vp9Frame, Error as Vp9Error, Vp9Decoder};
 use symphonia::core::codecs::video::VideoCodecParameters;
 use symphonia::core::codecs::video::well_known::CODEC_ID_AV1;
 use symphonia::core::codecs::video::well_known::CODEC_ID_H264;
+use symphonia::core::codecs::video::well_known::CODEC_ID_HEVC;
+use symphonia::core::codecs::video::well_known::CODEC_ID_VP9;
 use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_AV1_DECODER_CONFIG;
 use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_AVC_DECODER_CONFIG;
+use symphonia::core::codecs::video::well_known::extra_data::VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::TimeBase;
 
@@ -44,10 +52,12 @@ pub(crate) struct VideoTrack {
 enum VideoDecoder {
     H264(Box<H264State>),
     Av1(Av1State),
+    Hevc(Box<HevcState>),
+    Vp9(Box<Vp9State>),
 }
 
 struct H264State {
-    decoder: Decoder,
+    decoder: H264Decoder,
     config: H264Config,
     /// Scratch buffer for the Annex-B access unit handed to the decoder.
     annex: Vec<u8>,
@@ -62,7 +72,18 @@ struct Av1State {
     config: Option<Vec<u8>>,
 }
 
-/// Timing, filtering and presentation state shared by both codecs.
+struct HevcState {
+    decoder: HevcDecoder,
+    config: HevcConfig,
+    /// The decoder was reset, so the stored VPS/SPS/PPS must be replayed first.
+    need_params: bool,
+}
+
+struct Vp9State {
+    decoder: Vp9Decoder,
+}
+
+/// Timing, filtering and presentation state shared by all codecs.
 struct Presentation {
     rate: Option<FrameRate>,
     rotation: Rotation,
@@ -121,6 +142,7 @@ impl VideoTrack {
         params: &VideoCodecParameters,
         time_base: TimeBase,
         rate: Option<FrameRate>,
+        vp9_bit_depth: Option<u8>,
         rotation: Rotation,
         hdr: Option<Hdr>,
     ) -> Result<Self, MediaError> {
@@ -152,7 +174,7 @@ impl VideoTrack {
                 8,
                 Size::new(width, height),
                 VideoDecoder::H264(Box::new(H264State {
-                    decoder: Decoder::new(),
+                    decoder: H264Decoder::new(),
                     config,
                     annex: Vec::new(),
                     need_params: true,
@@ -172,6 +194,53 @@ impl VideoTrack {
                 bit_depth,
                 Size::new(width, height),
                 VideoDecoder::Av1(Av1State { decoder, config }),
+            )
+        } else if params.codec == CODEC_ID_HEVC {
+            let extra = params
+                .extra_data
+                .iter()
+                .find(|data| data.id == VIDEO_EXTRA_DATA_ID_HEVC_DECODER_CONFIG)
+                .or_else(|| params.extra_data.first())
+                .map(|data| data.data.as_ref())
+                .ok_or_else(|| MediaError::Decoder {
+                    codec: "hevc".to_owned(),
+                    message: "the container has no HEVC decoder configuration".to_owned(),
+                })?;
+            let config = parse_hevc_config(extra).map_err(|message| MediaError::Decoder {
+                codec: "hevc".to_owned(),
+                message: message.to_owned(),
+            })?;
+            if width == 0 || height == 0 {
+                return Err(MediaError::Decoder {
+                    codec: "hevc".to_owned(),
+                    message: "the container did not name the picture size".to_owned(),
+                });
+            }
+            let bit_depth = config.bit_depth;
+            (
+                "hevc",
+                bit_depth,
+                Size::new(width, height),
+                VideoDecoder::Hevc(Box::new(HevcState {
+                    decoder: HevcDecoder::new().with_display_order(),
+                    config,
+                    need_params: true,
+                })),
+            )
+        } else if params.codec == CODEC_ID_VP9 {
+            if width == 0 || height == 0 {
+                return Err(MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: "the container did not name the picture size".to_owned(),
+                });
+            }
+            (
+                "vp9",
+                vp9_bit_depth.unwrap_or(8),
+                Size::new(width, height),
+                VideoDecoder::Vp9(Box::new(Vp9State {
+                    decoder: Vp9Decoder::new(),
+                })),
             )
         } else {
             return Err(MediaError::codec_unavailable(video_codec_name(params.codec)));
@@ -268,6 +337,48 @@ impl VideoTrack {
                     self.presentation.emit(PlanarFrame::from_av1(picture)?, queue)?;
                 }
             }
+            VideoDecoder::Hevc(state) => {
+                if state.need_params {
+                    for raw in &state.config.param_sets {
+                        let nal = rust_h265::parse_nal(raw).ok_or_else(|| MediaError::Decoder {
+                            codec: "hevc".to_owned(),
+                            message: "a stored HEVC parameter set is malformed".to_owned(),
+                        })?;
+                        if let Some(frame) = state.decoder.decode_nal(&nal).map_err(|error| MediaError::Decode {
+                            codec: "hevc".to_owned(),
+                            message: format!("{error:?}"),
+                        })? {
+                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                        }
+                        while let Some(frame) = state.decoder.next_output() {
+                            self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                        }
+                    }
+                    state.need_params = false;
+                }
+                let nals = rust_h265::parse_hvcc(&packet.data, state.config.length_size);
+                for nal in &nals {
+                    if let Some(frame) = state.decoder.decode_nal(nal).map_err(|error| MediaError::Decode {
+                        codec: "hevc".to_owned(),
+                        message: format!("{error:?}"),
+                    })? {
+                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                    }
+                    while let Some(frame) = state.decoder.next_output() {
+                        self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                    }
+                }
+            }
+            VideoDecoder::Vp9(state) => {
+                state
+                    .decoder
+                    .push(&packet.data, Some(packet.pts.get()))
+                    .map_err(|error| MediaError::Decode {
+                        codec: "vp9".to_owned(),
+                        message: format!("{error:?}"),
+                    })?;
+                drain_vp9(state, &mut self.presentation, queue)?;
+            }
         }
         Ok(())
     }
@@ -276,8 +387,18 @@ impl VideoTrack {
         if self.finished {
             return Ok(());
         }
-        if let VideoDecoder::H264(state) = &mut self.decoder {
-            state.flush_reorder(&mut self.presentation, queue)?;
+        match &mut self.decoder {
+            VideoDecoder::H264(state) => state.flush_reorder(&mut self.presentation, queue)?,
+            VideoDecoder::Av1(_) => {}
+            VideoDecoder::Hevc(state) => {
+                while let Some(frame) = state.decoder.flush() {
+                    self.presentation.emit(PlanarFrame::from_hevc(frame)?, queue)?;
+                }
+            }
+            VideoDecoder::Vp9(state) => {
+                state.decoder.flush();
+                drain_vp9(state, &mut self.presentation, queue)?;
+            }
         }
         self.finished = true;
         Ok(())
@@ -286,12 +407,19 @@ impl VideoTrack {
     pub(crate) fn seek(&mut self, target_nanos: u64) {
         match &mut self.decoder {
             VideoDecoder::H264(state) => {
-                state.decoder = Decoder::new();
+                state.decoder = H264Decoder::new();
                 state.need_params = true;
                 state.reorder.clear();
             }
             VideoDecoder::Av1(state) => {
                 state.decoder = av1_decoder(state.config.as_deref());
+            }
+            VideoDecoder::Hevc(state) => {
+                state.decoder = HevcDecoder::new().with_display_order();
+                state.need_params = true;
+            }
+            VideoDecoder::Vp9(state) => {
+                state.decoder = Vp9Decoder::new();
             }
         }
         self.presentation.seek(target_nanos);
@@ -310,6 +438,27 @@ impl H264State {
             presentation.emit(PlanarFrame::from_h264(frame)?, queue)?;
         }
         Ok(())
+    }
+}
+
+/// Drains every displayable frame VP9 has queued, stopping at the control-flow
+/// signals `Again` (needs input) and `Eof` (drained after flush).
+fn drain_vp9(
+    state: &mut Vp9State,
+    presentation: &mut Presentation,
+    queue: &mut VecDeque<VideoFrame>,
+) -> Result<(), MediaError> {
+    loop {
+        match state.decoder.next_frame() {
+            Ok(frame) => presentation.emit(PlanarFrame::from_vp9(frame)?, queue)?,
+            Err(Vp9Error::Again) | Err(Vp9Error::Eof) => return Ok(()),
+            Err(error) => {
+                return Err(MediaError::Decode {
+                    codec: "vp9".to_owned(),
+                    message: format!("{error:?}"),
+                });
+            }
+        }
     }
 }
 
@@ -436,6 +585,52 @@ fn read_nal<'a>(data: &'a [u8], pos: &mut usize, length: usize) -> Option<&'a [u
     let nal = data.get(*pos..end)?;
     *pos = end;
     Some(nal)
+}
+
+/// The parameter sets and NAL length size from an HEVCDecoderConfigurationRecord.
+struct HevcConfig {
+    /// The length of each NAL's big-endian length prefix in MP4/MKV samples.
+    length_size: u8,
+    bit_depth: u8,
+    /// VPS/SPS/PPS raw NAL units replayed to the decoder after a reset.
+    param_sets: Vec<Vec<u8>>,
+}
+
+fn parse_hevc_config(data: &[u8]) -> Result<HevcConfig, &'static str> {
+    if data.len() < 23 {
+        return Err("the HEVC decoder configuration is truncated");
+    }
+    if data[16] & 0x03 != 1 {
+        return Err("only 4:2:0 HEVC streams are supported");
+    }
+    let bit_depth = 8 + (data[17] & 0x07);
+    let length_size = (data[21] & 0x03) + 1;
+    let num_arrays = usize::from(data[22]);
+    let mut pos = 23usize;
+    let mut param_sets = Vec::new();
+    for _ in 0..num_arrays {
+        let Some(&header) = data.get(pos) else {
+            return Err("the HEVC decoder configuration is malformed");
+        };
+        pos += 1;
+        let nal_type = header & 0x3f;
+        let count = read_u16(data, &mut pos).ok_or("the HEVC decoder configuration is malformed")?;
+        for _ in 0..count {
+            let length = read_u16(data, &mut pos).ok_or("the HEVC decoder configuration is malformed")?;
+            let nal = read_nal(data, &mut pos, length).ok_or("the HEVC decoder configuration is malformed")?;
+            if matches!(nal_type, 32..=34) {
+                param_sets.push(nal.to_vec());
+            }
+        }
+    }
+    if param_sets.is_empty() {
+        return Err("the HEVC decoder configuration has no parameter sets");
+    }
+    Ok(HevcConfig {
+        length_size,
+        bit_depth,
+        param_sets,
+    })
 }
 
 fn video_codec_name(id: symphonia::core::codecs::video::VideoCodecId) -> &'static str {
@@ -567,6 +762,129 @@ impl PlanarFrame {
             bit_depth,
             range,
             matrix,
+            planes,
+        })
+    }
+
+    fn from_hevc(frame: rust_h265::Frame) -> Result<Self, MediaError> {
+        if frame.chroma_format_idc != 1 {
+            return Err(MediaError::Decoder {
+                codec: "hevc".to_owned(),
+                message: "only 4:2:0 HEVC pictures are supported".to_owned(),
+            });
+        }
+        let width = frame.width;
+        let height = frame.height;
+        let bit_depth = frame.bit_depth;
+        let planes = match (frame.y, frame.u, frame.v) {
+            (HevcPixelData::U8(y), HevcPixelData::U8(u), HevcPixelData::U8(v)) => Planes::Eight { y, u, v },
+            (HevcPixelData::U16(y), HevcPixelData::U16(u), HevcPixelData::U16(v)) => Planes::High { y, u, v },
+            _ => {
+                return Err(MediaError::Decoder {
+                    codec: "hevc".to_owned(),
+                    message: "the HEVC picture has mismatched plane depths".to_owned(),
+                });
+            }
+        };
+        Ok(Self {
+            width,
+            height,
+            y_stride: width,
+            uv_stride: width / 2,
+            bit_depth,
+            range: yuv::YuvRange::Limited,
+            matrix: yuv::YuvStandardMatrix::Bt601,
+            planes,
+        })
+    }
+
+    fn from_vp9(frame: Vp9Frame) -> Result<Self, MediaError> {
+        if frame.subsampling_x != 1 || frame.subsampling_y != 1 {
+            return Err(MediaError::Decoder {
+                codec: "vp9".to_owned(),
+                message: "only 4:2:0 VP9 pictures are supported".to_owned(),
+            });
+        }
+        if frame.planes.len() < 3 || frame.strides.len() < 3 {
+            return Err(MediaError::Decoder {
+                codec: "vp9".to_owned(),
+                message: "the decoded VP9 picture has missing planes".to_owned(),
+            });
+        }
+        let width = frame.width;
+        let height = frame.height;
+        let bit_depth = u8::try_from(frame.bit_depth).map_err(|_| MediaError::Decoder {
+            codec: "vp9".to_owned(),
+            message: "the decoded bit depth does not fit in 8 bits".to_owned(),
+        })?;
+        let (planes, y_stride, uv_stride) = match bit_depth {
+            8 => {
+                let y_stride = u32::try_from(frame.strides[0]).map_err(|_| MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: "the decoded luma stride does not fit in 32 bits".to_owned(),
+                })?;
+                let uv_stride = u32::try_from(frame.strides[1]).map_err(|_| MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: "the decoded chroma stride does not fit in 32 bits".to_owned(),
+                })?;
+                let mut source = frame.planes.into_iter();
+                let (Some(y), Some(u), Some(v)) = (source.next(), source.next(), source.next()) else {
+                    return Err(MediaError::Decoder {
+                        codec: "vp9".to_owned(),
+                        message: "the decoded VP9 picture has missing planes".to_owned(),
+                    });
+                };
+                (Planes::Eight { y, u, v }, y_stride, uv_stride)
+            }
+            10 | 12 => {
+                let y_stride = u32::try_from(frame.strides[0] / 2).map_err(|_| MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: "the decoded luma stride does not fit in 32 bits".to_owned(),
+                })?;
+                let uv_stride = u32::try_from(frame.strides[1] / 2).map_err(|_| MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: "the decoded chroma stride does not fit in 32 bits".to_owned(),
+                })?;
+                let samples = |bytes: Vec<u8>| -> Vec<u16> {
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| u16::from_le_bytes(*pair))
+                        .collect()
+                };
+                let mut source = frame.planes.into_iter();
+                let (Some(y), Some(u), Some(v)) = (source.next(), source.next(), source.next()) else {
+                    return Err(MediaError::Decoder {
+                        codec: "vp9".to_owned(),
+                        message: "the decoded VP9 picture has missing planes".to_owned(),
+                    });
+                };
+                (
+                    Planes::High {
+                        y: samples(y),
+                        u: samples(u),
+                        v: samples(v),
+                    },
+                    y_stride,
+                    uv_stride,
+                )
+            }
+            other => {
+                return Err(MediaError::Decoder {
+                    codec: "vp9".to_owned(),
+                    message: format!("{other}-bit VP9 pictures are not supported"),
+                });
+            }
+        };
+        Ok(Self {
+            width,
+            height,
+            y_stride,
+            uv_stride,
+            bit_depth,
+            range: yuv::YuvRange::Limited,
+            matrix: yuv::YuvStandardMatrix::Bt601,
             planes,
         })
     }

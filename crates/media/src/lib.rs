@@ -74,10 +74,10 @@ pub struct Codec {
 
 /// The decoders tmplay relies on, in `--probe` order.
 ///
-/// H.264, AAC and AV1 are the committed fixtures' codecs, the audio names are
-/// the containers the README claims play, and the rest are the video codecs it
-/// names. A build missing one still runs, and the probe is how the gap is seen
-/// before a file fails with exit 4.
+/// H.264, HEVC, VP9, AAC and AV1 are the committed fixtures' codecs, the audio
+/// names are the containers the README claims play, and the rest are the video
+/// codecs it names. A build missing one still runs, and the probe is how the
+/// gap is seen before a file fails with exit 4.
 #[cfg(feature = "ffmpeg")]
 pub fn codecs() -> [Codec; 9] {
     use ffmpeg_next::codec::{Id, decoder};
@@ -104,9 +104,9 @@ pub fn codecs() -> [Codec; 9] {
 pub fn codecs() -> [Codec; 9] {
     [
         ("h264", true),
-        ("hevc", false),
+        ("hevc", true),
         ("av1", true),
-        ("vp9", false),
+        ("vp9", true),
         ("aac", true),
         ("opus", true),
         ("mp3", true),
@@ -175,10 +175,12 @@ mod tests {
                 .expect("a named codec")
                 .available
         };
-        // The committed fixtures are H.264 with AAC and AV1; a build without
-        // these cannot run the integration tests either.
+        // The committed fixtures are H.264 with AAC, AV1, HEVC and VP9; a build
+        // without these cannot run the integration tests either.
         assert!(available("h264"), "the H.264 decoder is missing");
         assert!(available("aac"), "the AAC decoder is missing");
         assert!(available("av1"), "the AV1 decoder is missing");
+        assert!(available("hevc"), "the HEVC decoder is missing");
+        assert!(available("vp9"), "the VP9 decoder is missing");
     }
 }

@@ -16,6 +16,8 @@ ffmpeg = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next", "dep:image"]
 pure-rust = [
     "dep:symphonia",
     "dep:rusty_h264",
+    "dep:rust_h265",
+    "dep:rusty_vp9",
     "dep:fabric_av1",
     "dep:yuv",
     "dep:pic-scale",
@@ -34,6 +36,8 @@ ffmpeg-sys-next = { workspace = true, features = ["static"], optional = true }
 frame.workspace = true
 symphonia = { workspace = true, optional = true }
 rusty_h264 = { workspace = true, optional = true }
+rust_h265 = { workspace = true, optional = true }
+rusty_vp9 = { workspace = true, optional = true }
 fabric_av1 = { workspace = true, optional = true }
 yuv = { workspace = true, optional = true }
 pic-scale = { workspace = true, optional = true }

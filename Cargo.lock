@@ -3426,7 +3426,9 @@ dependencies = [
  "opus-decoder",
  "pic-scale",
  "rubato",
+ "rust_h265",
  "rusty_h264",
+ "rusty_vp9",
  "symphonia",
  "yuv",
 ]
@@ -5043,6 +5045,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust_h265"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673f6ab280648836c8a4b2bdaf4877532b2715e3fdcf6e37a2f46ebed41c8cfd"
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5154,6 +5162,12 @@ checksum = "1ecf0018e5589cd8ddae29193166022970766c1382377eb2cbbc069b0c0335ca"
 dependencies = [
  "rusty_h264-common",
 ]
+
+[[package]]
+name = "rusty_vp9"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46033a42db101a0d141e42e0ce93aa526dbd3ac1648acc787f07b52365a16d8d"
 
 [[package]]
 name = "ryu"

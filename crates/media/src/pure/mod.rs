@@ -1,10 +1,11 @@
 //! The pure-Rust media backend (ADR 0014).
 //!
-//! Symphonia demuxes the container, `rusty_h264` and `fabric_av1` decode the
-//! video packets, Symphonia decodes audio, `yuv`/`pic-scale` convert and resize
-//! pictures, and `rubato` resamples audio to the device rate. Container
-//! metadata that Symphonia drops (Matroska colour, MP4 rotation) is read
-//! directly. No C toolchain or FFmpeg library is involved.
+//! Symphonia demuxes the container, `rusty_h264`, `rust_h265`, `fabric_av1`
+//! and `rusty_vp9` decode the video packets (H.264, HEVC, AV1 and VP9),
+//! Symphonia decodes audio, `yuv`/`pic-scale` convert and resize pictures, and
+//! `rubato` resamples audio to the device rate. Container metadata that
+//! Symphonia drops (Matroska colour, MP4 rotation) is read directly. No C
+//! toolchain or FFmpeg library is involved.
 
 mod audio;
 mod metadata;
@@ -17,6 +18,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::video::well_known::CODEC_ID_VP9;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackFlags};
@@ -43,10 +45,23 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
 
     let video = match &video_choice {
         Some((id, params, time_base)) => {
-            let rate = probe_video_rate(format.as_mut(), *id, *time_base)?;
+            let probe = probe_video(format.as_mut(), *id, *time_base)?;
             let rotation = metadata::mp4_rotation(path, *id);
             let hdr = metadata::hdr(metadata::mkv_colour(path, *id));
-            Some(VideoTrack::new(*id, params, *time_base, rate, rotation, hdr)?)
+            let vp9_bit_depth = if params.codec == CODEC_ID_VP9 {
+                vp9_header_bit_depth(&probe.first_packet)
+            } else {
+                None
+            };
+            Some(VideoTrack::new(
+                *id,
+                params,
+                *time_base,
+                probe.rate,
+                vp9_bit_depth,
+                rotation,
+                hdr,
+            )?)
         }
         None => None,
     };
@@ -163,18 +178,22 @@ fn audio_track(
     Some((track.id, params, track.time_base.unwrap_or_default(), track.delay))
 }
 
-/// Reads the first video packet's duration to learn the frame rate, then
-/// rewinds the reader so playback starts at the beginning.
-fn probe_video_rate(
-    format: &mut dyn FormatReader,
-    track_id: u32,
-    time_base: TimeBase,
-) -> Result<Option<FrameRate>, MediaError> {
-    let duration = loop {
+/// What the first video packet reveals before playback starts: the frame rate
+/// and the packet bytes (used to read VP9's bit depth at open).
+struct VideoProbe {
+    rate: Option<FrameRate>,
+    first_packet: Vec<u8>,
+}
+
+/// Reads the first video packet's duration to learn the frame rate, keeps its
+/// bytes for codec-specific probing, then rewinds the reader so playback starts
+/// at the beginning.
+fn probe_video(format: &mut dyn FormatReader, track_id: u32, time_base: TimeBase) -> Result<VideoProbe, MediaError> {
+    let (duration, first_packet) = loop {
         match format.next_packet() {
-            Ok(Some(packet)) if packet.track_id == track_id => break packet.dur.get(),
+            Ok(Some(packet)) if packet.track_id == track_id => break (packet.dur.get(), packet.data.to_vec()),
             Ok(Some(_)) => continue,
-            Ok(None) => break 0,
+            Ok(None) => break (0, Vec::new()),
             Err(error) => {
                 return Err(MediaError::Decode {
                     codec: "demuxer".to_owned(),
@@ -192,17 +211,35 @@ fn probe_video_rate(
             },
         )
         .map_err(MediaError::seek)?;
-    if duration == 0 {
-        return Ok(None);
-    }
-    let numerator = i64::from(time_base.denom.get());
-    let Ok(duration) = i64::try_from(duration) else {
-        return Ok(None);
+    let rate = if duration == 0 {
+        None
+    } else {
+        let numerator = i64::from(time_base.denom.get());
+        let Ok(duration) = i64::try_from(duration) else {
+            return Ok(VideoProbe {
+                rate: None,
+                first_packet,
+            });
+        };
+        let Some(denominator) = i64::from(time_base.numer.get()).checked_mul(duration) else {
+            return Ok(VideoProbe {
+                rate: None,
+                first_packet,
+            });
+        };
+        FrameRate::from_parts(numerator, denominator)
     };
-    let Some(denominator) = i64::from(time_base.numer.get()).checked_mul(duration) else {
-        return Ok(None);
-    };
-    Ok(FrameRate::from_parts(numerator, denominator))
+    Ok(VideoProbe { rate, first_packet })
+}
+
+/// Reads the VP9 uncompressed header's bit depth from the first packet, falling
+/// back to eight bits when it cannot be parsed.
+fn vp9_header_bit_depth(packet: &[u8]) -> Option<u8> {
+    let mut reader = rusty_vp9::BitReader::new(packet);
+    rusty_vp9::parse_uncompressed_header(&mut reader, &[(0, 0); 8])
+        .ok()
+        .and_then(|header| u8::try_from(header.bit_depth).ok())
+        .filter(|depth| matches!(depth, 8 | 10 | 12))
 }
 
 struct PureEngine {
@@ -358,16 +395,28 @@ impl PureEngine {
     }
 
     fn apply_seek(&mut self, generation: u64, position_nanos: u64) -> Result<(), MediaError> {
-        // Symphonia's isomp4 reader drops its pending mdat atom when it reaches
-        // EOF, so a later seek needs a fresh reader to read samples again.
-        if self.at_eof {
+        // Symphonia 0.6.1's Matroska seeker computes the wrong cluster timestamp
+        // for cue points after the first cluster, so a VP9 packet decoded after a
+        // seek starts on the wrong frame. Restart from the beginning and let the
+        // presentation floor drop pictures before the target until real keyframe
+        // seek tables land.
+        let matroska_vp9 = self.format.format_info().short_name == "matroska"
+            && self.video.as_ref().is_some_and(|video| video.codec() == "vp9");
+        if matroska_vp9 {
             self.format = open_format(&self.path)?;
             self.at_eof = false;
+        } else {
+            // Symphonia's isomp4 reader drops its pending mdat atom when it reaches
+            // EOF, so a later seek needs a fresh reader to read samples again.
+            if self.at_eof {
+                self.format = open_format(&self.path)?;
+                self.at_eof = false;
+            }
+            let time = Time::try_from_nanos_u128(u128::from(position_nanos)).unwrap_or(Time::MAX);
+            self.format
+                .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })
+                .map_err(MediaError::seek)?;
         }
-        let time = Time::try_from_nanos_u128(u128::from(position_nanos)).unwrap_or(Time::MAX);
-        self.format
-            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })
-            .map_err(MediaError::seek)?;
         if let Some(video) = &mut self.video {
             video.seek(position_nanos);
         }
