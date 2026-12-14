@@ -1,4 +1,5 @@
-//! The video track: gather, scale, rotate and hand out RGB24 frames.
+//! The video track: gather, scale, rotate and hand out frames in the byte
+//! order the surface asked for.
 //!
 //! The decoder and the scaler are separate types on purpose. A scaler is not
 //! `Send`, so it is created on the decode thread, where the frames live; the
@@ -28,7 +29,8 @@ use crate::rate::{FrameRate, rescale_nanos};
 pub struct VideoFrame {
     /// Nanoseconds in the stream's own timeline, not rebased by the player.
     pub pts_nanos: u64,
-    /// RGB24 pixels at the size passed to [`VideoFilter::set_target`].
+    /// Pixels in the requested format at the size passed to
+    /// [`VideoFilter::set_target`].
     pub image: PixelFrame,
 }
 
@@ -216,6 +218,9 @@ impl VideoTrack {
 /// The scaler and the target geometry, created on the decode thread.
 pub(crate) struct VideoFilter {
     target: Option<Size>,
+    /// The byte order the surface uploads; the terminal takes RGB24 and the
+    /// window takes BGRA (ADR 0013).
+    format: PixelFormat,
     scaler: Option<Scaler>,
 }
 
@@ -223,6 +228,7 @@ impl VideoFilter {
     pub(crate) const fn new() -> Self {
         Self {
             target: None,
+            format: PixelFormat::Rgb24,
             scaler: None,
         }
     }
@@ -231,6 +237,14 @@ impl VideoFilter {
     pub(crate) fn set_target(&mut self, target: Size) {
         self.target = Some(target);
         self.scaler = None;
+    }
+
+    /// Sets the pixel format of the frames this filter produces.
+    pub(crate) fn set_format(&mut self, format: PixelFormat) {
+        if self.format != format {
+            self.format = format;
+            self.scaler = None;
+        }
     }
 
     /// Drops the scaler, whose buffers may hold frames from before a seek.
@@ -252,7 +266,7 @@ impl VideoFilter {
         };
 
         let rebuild = match &self.scaler {
-            Some(scaler) => !scaler.matches(decoded.format(), decoded.width(), decoded.height(), output),
+            Some(scaler) => !scaler.matches(decoded.format(), decoded.width(), decoded.height(), output, self.format),
             None => true,
         };
         if rebuild {
@@ -260,13 +274,14 @@ impl VideoFilter {
                 decoded.format(),
                 Size::new(decoded.width(), decoded.height()),
                 output,
+                self.format,
             )?);
         }
         let Some(scaler) = self.scaler.as_mut() else {
             return Err(MediaError::TargetMissing);
         };
         let rgb = scaler.run(decoded)?;
-        let image = copy_rows(rgb, output)?;
+        let image = copy_rows(rgb, output, self.format)?;
 
         let image = if rotation == Rotation::None {
             image
@@ -288,17 +303,23 @@ struct Scaler {
     source_format: Pixel,
     source: Size,
     output: Size,
+    output_format: PixelFormat,
     context: scaling::Context,
     buffer: ffmpeg::frame::Video,
 }
 
 impl Scaler {
-    fn new(source_format: Pixel, source: Size, output: Size) -> Result<Self, MediaError> {
+    fn new(source_format: Pixel, source: Size, output: Size, output_format: PixelFormat) -> Result<Self, MediaError> {
+        let target = match output_format {
+            PixelFormat::Rgb24 => Pixel::RGB24,
+            PixelFormat::Rgba32 => Pixel::RGBA,
+            PixelFormat::Bgra32 => Pixel::BGRA,
+        };
         let context = scaling::Context::get(
             source_format,
             source.width,
             source.height,
-            Pixel::RGB24,
+            target,
             output.width,
             output.height,
             Flags::BILINEAR,
@@ -311,13 +332,17 @@ impl Scaler {
             source_format,
             source,
             output,
+            output_format,
             context,
             buffer: ffmpeg::frame::Video::empty(),
         })
     }
 
-    fn matches(&self, format: Pixel, width: u32, height: u32, output: Size) -> bool {
-        self.source_format == format && self.source == Size::new(width, height) && self.output == output
+    fn matches(&self, format: Pixel, width: u32, height: u32, output: Size, output_format: PixelFormat) -> bool {
+        self.source_format == format
+            && self.source == Size::new(width, height)
+            && self.output == output
+            && self.output_format == output_format
     }
 
     fn run(&mut self, input: &ffmpeg::frame::Video) -> Result<&ffmpeg::frame::Video, MediaError> {
@@ -331,10 +356,14 @@ impl Scaler {
     }
 }
 
-pub(crate) fn copy_rows(video: &ffmpeg::frame::Video, size: Size) -> Result<PixelFrame, MediaError> {
+pub(crate) fn copy_rows(
+    video: &ffmpeg::frame::Video,
+    size: Size,
+    format: PixelFormat,
+) -> Result<PixelFrame, MediaError> {
     let width = size.width as usize;
     let height = size.height as usize;
-    let row = width * 3;
+    let row = width * format.bytes_per_pixel();
     let stride = video.stride(0);
     if stride < row {
         return Err(MediaError::Surface {
@@ -359,7 +388,7 @@ pub(crate) fn copy_rows(video: &ffmpeg::frame::Video, size: Size) -> Result<Pixe
         let start = y * stride;
         data.extend_from_slice(&plane[start..start + row]);
     }
-    PixelFrame::new(size, PixelFormat::Rgb24, data).map_err(MediaError::Image)
+    PixelFrame::new(size, format, data).map_err(MediaError::Image)
 }
 
 pub(crate) fn is_again(error: &Error) -> bool {

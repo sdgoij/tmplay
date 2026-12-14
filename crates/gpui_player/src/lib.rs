@@ -330,20 +330,52 @@ fn stats_line(frames: u64, drops: u64, target: Size) -> String {
 }
 
 /// A decoded frame as GPUI draws it: BGRA, four bytes a pixel.
-fn render_image(image: &PixelFrame) -> Option<Arc<RenderImage>> {
+///
+/// The window's decoder produces BGRA already (ADR 0013), so the owned buffer
+/// becomes the render image without a copy. The audio visualisation still draws
+/// RGB24; it is converted here, only for the frames it shows.
+fn render_image(image: PixelFrame) -> Option<Arc<RenderImage>> {
+    let size = image.size();
+    let data = match image.format() {
+        frame::PixelFormat::Bgra32 => image.into_data(),
+        frame::PixelFormat::Rgb24 => convert_rgb24(&image),
+        frame::PixelFormat::Rgba32 => convert_rgba(&image),
+    };
+    let buffer = image::RgbaImage::from_raw(size.width, size.height, data)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+/// Converts an RGB24 frame to BGRA. The rows are walked in fixed chunks so the
+/// channel shuffle and the bounds checks are resolved together.
+fn convert_rgb24(image: &PixelFrame) -> Vec<u8> {
     let size = image.size();
     let stride = image.stride();
     let data = image.data();
-    let mut bgra = Vec::with_capacity((size.width * size.height * 4) as usize);
+    let width = size.width as usize;
+    let mut out = vec![0u8; usize::try_from(size.area()).unwrap_or(0) * 4];
     for row in 0..size.height as usize {
         let start = row * stride;
-        for column in 0..size.width as usize {
-            let at = start + column * 3;
-            bgra.extend_from_slice(&[data[at + 2], data[at + 1], data[at], u8::MAX]);
+        let source = &data[start..start + width * 3];
+        let destination = &mut out[row * width * 4..(row + 1) * width * 4];
+        for (pixel, target) in source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(destination.as_chunks_mut::<4>().0.iter_mut())
+        {
+            *target = [pixel[2], pixel[1], pixel[0], 255];
         }
     }
-    let buffer = image::RgbaImage::from_raw(size.width, size.height, bgra)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+    out
+}
+
+/// Converts an RGBA32 frame to BGRA.
+fn convert_rgba(image: &PixelFrame) -> Vec<u8> {
+    let mut out = image.data().to_vec();
+    for pixel in out.as_chunks_mut::<4>().0.iter_mut() {
+        pixel.swap(0, 2);
+    }
+    out
 }
 
 /// The actions the window's keys ask for. `key` is the printed character, and
@@ -770,7 +802,7 @@ impl Player {
         if let Some(core) = self.core.as_mut() {
             match core.tick(wall) {
                 Ok(Some(frame)) => {
-                    if let Some(image) = render_image(&frame.image) {
+                    if let Some(image) = render_image(frame.image) {
                         self.frame = Some(image);
                         self.frames = self.frames.saturating_add(1);
                     }
@@ -795,7 +827,7 @@ impl Player {
                 let (bands, wave) = core.analysis();
                 match visual.render(self.target, bands, &wave, self.visual_tick) {
                     Ok(frame) => {
-                        if let Some(image) = render_image(&frame) {
+                        if let Some(image) = render_image(frame) {
                             self.frame = Some(image);
                             self.frames = self.frames.saturating_add(1);
                         }
@@ -1629,5 +1661,134 @@ mod tests {
             stats_line(300, 4, Size::new(1280, 720)),
             "stats: frames=300 drops=4 target=1280x720"
         );
+    }
+
+    fn frame_bytes(format: frame::PixelFormat, bytes: Vec<u8>) -> PixelFrame {
+        match PixelFrame::new(Size::new(2, 1), format, bytes) {
+            Ok(frame) => frame,
+            Err(error) => panic!("the test frame is well formed: {error}"),
+        }
+    }
+
+    fn rendered_bytes(image: &RenderImage) -> Vec<u8> {
+        image.as_bytes(0).unwrap_or_default().to_vec()
+    }
+
+    #[test]
+    fn an_rgb24_frame_is_converted_to_bgra() {
+        let frame = frame_bytes(frame::PixelFormat::Rgb24, vec![10, 20, 30, 40, 50, 60]);
+        let Some(image) = render_image(frame) else {
+            panic!("a render image")
+        };
+        assert_eq!(rendered_bytes(&image), vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn a_bgra_frame_reaches_the_render_image_in_its_own_order() {
+        let frame = frame_bytes(frame::PixelFormat::Bgra32, vec![30, 20, 10, 40, 60, 50, 40, 70]);
+        let Some(image) = render_image(frame) else {
+            panic!("a render image")
+        };
+        assert_eq!(rendered_bytes(&image), vec![30, 20, 10, 40, 60, 50, 40, 70]);
+    }
+
+    #[test]
+    fn an_rgba_frame_is_swapped_to_bgra() {
+        let frame = frame_bytes(frame::PixelFormat::Rgba32, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        let Some(image) = render_image(frame) else {
+            panic!("a render image")
+        };
+        assert_eq!(rendered_bytes(&image), vec![30, 20, 10, 40, 70, 60, 50, 80]);
+    }
+
+    /// A synthetic RGB24 frame of `size`, for the visualisation conversion
+    /// measurement without decoding anything.
+    fn synthetic(size: Size) -> PixelFrame {
+        let len = usize::try_from(size.area()).unwrap_or(usize::MAX) * 3;
+        let mut data = vec![0u8; len];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = u8::try_from(index % 251).unwrap_or(0);
+        }
+        match PixelFrame::new(size, frame::PixelFormat::Rgb24, data) {
+            Ok(frame) => frame,
+            Err(error) => panic!("the {size:?} frame is well formed: {error}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+    fn measure_the_visualisation_conversion_at_4k() {
+        const FRAMES: u32 = 30;
+        for size in [Size::new(1280, 720), Size::new(1920, 1080), Size::new(3840, 2160)] {
+            let picture = synthetic(size);
+            let started = Instant::now();
+            let mut best = Duration::MAX;
+            for _ in 0..FRAMES {
+                let tick = Instant::now();
+                let out = convert_rgb24(&picture);
+                best = best.min(tick.elapsed());
+                drop(out);
+            }
+            println!(
+                "rgb24->bgra {}x{} ({} px): {} us/frame, best {} us",
+                size.width,
+                size.height,
+                size.area(),
+                (started.elapsed() / FRAMES).as_micros(),
+                best.as_micros(),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a wall-clock measurement; run with --ignored --nocapture"]
+    fn measure_the_window_delivery_at_4k() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/fixtures/testsrc/1080p30.mp4");
+        for size in [Size::new(1280, 720), Size::new(1920, 1080), Size::new(3840, 2160)] {
+            let mut media = match media::Media::open(&fixture) {
+                Ok(media) => media,
+                Err(error) => panic!("the fixture opens: {error}"),
+            };
+            if let Err(error) = media.start_format(size, false, frame::PixelFormat::Bgra32) {
+                panic!("the decode thread starts: {error}");
+            }
+            let mut frames = 0u32;
+            let mut wrapped = Duration::ZERO;
+            let mut current: Option<Arc<RenderImage>> = None;
+            let started = Instant::now();
+            loop {
+                match media.video(Duration::from_millis(100)) {
+                    media::Poll::Ready(frame) => {
+                        assert_eq!(
+                            frame.image.format(),
+                            frame::PixelFormat::Bgra32,
+                            "the window asks the decoder for BGRA"
+                        );
+                        let tick = Instant::now();
+                        current = render_image(frame.image);
+                        wrapped = wrapped.saturating_add(tick.elapsed());
+                        frames = frames.saturating_add(1);
+                    }
+                    media::Poll::Empty => {
+                        if media.finished() {
+                            break;
+                        }
+                    }
+                    media::Poll::Failed(error) => panic!("decode failed: {error}"),
+                }
+            }
+            let total = started.elapsed();
+            let count = frames.max(1);
+            println!(
+                "deliver {}x{} ({} px): {} frames, {} us/frame total, {} us/frame wrap",
+                size.width,
+                size.height,
+                size.area(),
+                frames,
+                (total / count).as_micros(),
+                (wrapped / count).as_micros(),
+            );
+            drop(current);
+        }
     }
 }

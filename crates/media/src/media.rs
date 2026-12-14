@@ -18,7 +18,7 @@ use std::time::Duration;
 use ffmpeg::Packet;
 use ffmpeg::format::context::Input;
 use ffmpeg_next as ffmpeg;
-use frame::{Frame, Rotation, Size};
+use frame::{Frame, PixelFormat, Rotation, Size};
 
 use crate::audio::{AudioChunk, AudioFilter, AudioTrack};
 use crate::error::MediaError;
@@ -186,17 +186,29 @@ impl Media {
         self.cover.take()
     }
 
-    /// Starts decoding at `target`, the layout's exact pixel rectangle.
+    /// Starts decoding at `target`, the layout's exact pixel rectangle, in
+    /// RGB24 (the terminal's byte order).
     ///
     /// `with_audio` is false when the player has no device: the thread then
     /// drops the audio track entirely, because decoding samples nobody will
     /// play only fills a queue that nothing drains.
     pub fn start(&mut self, target: Size, with_audio: bool) -> Result<(), MediaError> {
+        self.start_format(target, with_audio, PixelFormat::Rgb24)
+    }
+
+    /// Starts decoding at `target` in `format`, the byte order the surface
+    /// uploads. A window asks for BGRA so its frames reach the renderer without
+    /// a conversion pass (ADR 0013).
+    pub fn start_format(&mut self, target: Size, with_audio: bool, format: PixelFormat) -> Result<(), MediaError> {
         if self.started {
             return Ok(());
         }
         self.commands
-            .send(Command::Start { target, with_audio })
+            .send(Command::Start {
+                target,
+                with_audio,
+                format,
+            })
             .map_err(|_| MediaError::Worker {
                 message: "the decode thread stopped before playback began".to_owned(),
             })?;
@@ -345,9 +357,16 @@ impl ReadError {
 }
 
 enum Command {
-    Start { target: Size, with_audio: bool },
+    Start {
+        target: Size,
+        with_audio: bool,
+        format: PixelFormat,
+    },
     Target(Size),
-    Seek { generation: u64, position_nanos: u64 },
+    Seek {
+        generation: u64,
+        position_nanos: u64,
+    },
     Stop,
 }
 
@@ -474,10 +493,15 @@ fn drive(
     // Decoding cannot start before the layout supplies a target.
     let target = loop {
         match commands.recv() {
-            Ok(Command::Start { target, with_audio }) => {
+            Ok(Command::Start {
+                target,
+                with_audio,
+                format,
+            }) => {
                 if !with_audio {
                     state.audio = None;
                 }
+                filters.video.set_format(format);
                 break target;
             }
             Ok(Command::Stop) | Err(_) => return Ok(()),

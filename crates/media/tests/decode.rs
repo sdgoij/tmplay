@@ -23,6 +23,14 @@ fn open(name: &str, target: Size) -> Media {
     media
 }
 
+fn open_in(name: &str, target: Size, format: PixelFormat) -> Media {
+    let mut media = Media::open(fixture(name)).expect("the fixture opens");
+    media
+        .start_format(target, false, format)
+        .expect("the decode thread starts");
+    media
+}
+
 fn next(media: &Media, index: usize) -> VideoFrame {
     match media.video(Duration::from_secs(5)) {
         Poll::Ready(frame) => frame,
@@ -39,6 +47,39 @@ fn settle(media: &Media) {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("the decode did not finish");
+}
+
+#[test]
+fn a_bgra_playback_matches_the_rgb24_pixels_in_the_window_byte_order() {
+    let target = Size::new(80, 45);
+    let rgb = open("testsrc/testsrc.mp4", target);
+    let bgra = open_in("testsrc/testsrc.mp4", target, PixelFormat::Bgra32);
+
+    for index in 0..10 {
+        let rgb_frame = next(&rgb, index);
+        let bgra_frame = next(&bgra, index);
+        assert_eq!(bgra_frame.image.size(), target);
+        assert_eq!(bgra_frame.image.format(), PixelFormat::Bgra32);
+        assert_eq!(bgra_frame.pts_nanos, rgb_frame.pts_nanos);
+
+        let first = rgb_frame.image.pixel(0, 0).expect("a first pixel");
+        assert_eq!(
+            &bgra_frame.image.data()[..4],
+            &[first[2], first[1], first[0], 255],
+            "frame {index} is stored blue-green-red-alpha"
+        );
+        for y in 0..target.height {
+            for x in 0..target.width {
+                assert_eq!(
+                    bgra_frame.image.pixel(x, y),
+                    rgb_frame.image.pixel(x, y),
+                    "frame {index} pixel {x},{y}"
+                );
+            }
+        }
+    }
+    settle(&rgb);
+    settle(&bgra);
 }
 
 #[test]

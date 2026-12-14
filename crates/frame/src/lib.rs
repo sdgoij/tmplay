@@ -229,13 +229,26 @@ pub fn cap_pixels(size: Size, max_pixels: u64) -> Size {
 pub enum PixelFormat {
     Rgb24,
     Rgba32,
+    /// Four bytes per pixel in blue-green-red-alpha order, the byte order
+    /// surfaces like GPUI's `RenderImage` upload directly.
+    Bgra32,
 }
 
 impl PixelFormat {
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgb24 => 3,
-            Self::Rgba32 => 4,
+            Self::Rgba32 | Self::Bgra32 => 4,
+        }
+    }
+
+    /// A pixel given as RGBA, laid out in this format's byte order. The RGB24
+    /// layout ignores the alpha byte when written.
+    const fn encode(self, rgba: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Rgb24 => rgba,
+            Self::Rgba32 => rgba,
+            Self::Bgra32 => [rgba[2], rgba[1], rgba[0], rgba[3]],
         }
     }
 }
@@ -263,7 +276,8 @@ impl Frame {
     }
 
     /// Builds a frame where every pixel is `color`. RGB24 ignores the alpha
-    /// byte; RGBA32 keeps it.
+    /// byte; RGBA32 keeps it and BGRA32 lays the same color out in its own
+    /// byte order.
     pub fn filled(size: Size, format: PixelFormat, color: [u8; 4]) -> Result<Self, FrameError> {
         let len = expected_len(size, format);
         if len == usize::MAX {
@@ -273,9 +287,10 @@ impl Frame {
             });
         }
         let bpp = format.bytes_per_pixel();
+        let encoded = format.encode(color);
         let mut data = Vec::with_capacity(len);
         for _ in 0..(len / bpp) {
-            data.extend_from_slice(&color[..bpp]);
+            data.extend_from_slice(&encoded[..bpp]);
         }
         Self::new(size, format, data)
     }
@@ -290,6 +305,12 @@ impl Frame {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// Consumes the frame and returns its tightly packed bytes. A surface that
+    /// uploads the same format takes ownership instead of copying.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
     }
 
     pub fn stride(&self) -> usize {
@@ -323,7 +344,7 @@ impl Frame {
                     Rotation::Clockwise270 => (self.size.width - 1 - y, x),
                 };
                 if let Some(pixel) = self.pixel(source_x, source_y) {
-                    data.extend_from_slice(&pixel[..bpp]);
+                    data.extend_from_slice(&self.format.encode(pixel)[..bpp]);
                 }
             }
         }
@@ -342,6 +363,7 @@ impl Frame {
         match self.format {
             PixelFormat::Rgb24 => Some([bytes[0], bytes[1], bytes[2], 255]),
             PixelFormat::Rgba32 => Some([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            PixelFormat::Bgra32 => Some([bytes[2], bytes[1], bytes[0], bytes[3]]),
         }
     }
 
@@ -622,6 +644,37 @@ mod tests {
         assert_eq!(frame.pixel(0, 0), Some([10, 20, 30, 255]));
         assert_eq!(frame.pixel(1, 0), Some([40, 50, 60, 255]));
         assert_eq!(frame.pixel(2, 0), None);
+    }
+
+    #[test]
+    fn a_bgra_frame_stores_blue_green_red_alpha() {
+        let frame = Frame::filled(Size::new(2, 1), PixelFormat::Bgra32, [10, 20, 30, 40]).expect("a filled frame");
+        assert_eq!(frame.data(), &[30, 20, 10, 40, 30, 20, 10, 40]);
+        assert_eq!(frame.pixel(0, 0), Some([10, 20, 30, 40]));
+    }
+
+    #[test]
+    fn a_bgra_frame_rotates_without_swapping_its_channels() {
+        // Two pixels stacked vertically: the quarter turn lands them side by
+        // side, bottom first, each still in BGRA order.
+        let frame = Frame::new(
+            Size::new(1, 2),
+            PixelFormat::Bgra32,
+            vec![30, 20, 10, 40, 60, 50, 40, 70],
+        )
+        .expect("a frame");
+        let rotated = frame.rotated(Rotation::Clockwise90).expect("a rotation");
+        assert_eq!(rotated.format(), PixelFormat::Bgra32);
+        assert_eq!(rotated.size(), Size::new(2, 1));
+        assert_eq!(rotated.data(), &[60, 50, 40, 70, 30, 20, 10, 40]);
+        assert_eq!(rotated.pixel(0, 0), Some([40, 50, 60, 70]));
+        assert_eq!(rotated.pixel(1, 0), Some([10, 20, 30, 40]));
+    }
+
+    #[test]
+    fn a_frame_hands_out_its_own_bytes() {
+        let frame = rgb(Size::new(2, 1), vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(frame.into_data(), vec![10, 20, 30, 40, 50, 60]);
     }
 
     #[test]

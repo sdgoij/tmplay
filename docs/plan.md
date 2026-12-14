@@ -2,7 +2,9 @@
 
 Status: M0–M10 complete. M10's packages are landed in `crates/playback` (the
 shared core, ADR 011) and `crates/gpui_player` (the GPUI window, ADR 010); the
-one deferred item is the reusable texture ring, pending a 4K measurement.
+deferred 4K frame copy was measured and removed at the decoder by decoding into
+the window's byte order (ADR 013), so the reusable texture ring stays unnecessary
+on GPUI 0.3.
 `crates/frame`, `crates/kitty`, `crates/terminal`,
 `crates/media`, `crates/audio`, `crates/player`, `crates/tmplay` and the
 dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
@@ -1026,9 +1028,11 @@ is `crates/playback` (ADR 011): the loop left the binary so both surfaces run
 the same core. The per-package sections below keep their design notes and the
 exit each was held to.
 
-One item is deferred: the reusable texture ring, pending a 4K measurement
-(§M10.8). The window copies one frame per shown frame into a `RenderImage`
-today.
+One item was deferred — the reusable texture ring — and the 4K measurement it
+waited on said the RGB24 to BGRA conversion dominated. GPUI 0.3 exposes no
+texture-update API, so the copy was removed at the decoder instead: the window's
+frames are decoded BGRA and handed to `RenderImage` unchanged (ADR 013,
+`docs/perf.md`).
 
 #### What is missing
 
@@ -1317,10 +1321,12 @@ is requested.
 
 - The tick stays 4 ms, but it notifies the view only when the shown frame or
   the OSD changed, so an idle window is not repainting 250 times a second.
-- One conversion per shown frame: RGB24 → BGRA into the `RenderImage` the view
-  draws. The reusable texture ring is deferred: it needs a custom element and
-  is only worth its risk when a 4K measurement says the copy dominates. The
-  measurement goes in `docs/perf.md` either way.
+- One conversion per shown frame is gone for video: the decoder scales into the
+  window's BGRA byte order and the owned buffer becomes the `RenderImage`
+  without a copy (ADR 013). The audio visualisation still draws RGB24 and its
+  conversion is row-chunked. The 4K measurement in `docs/perf.md` said the old
+  per-frame copy dominated, and showed the reusable texture ring needs a GPUI
+  texture-update API that 0.3 does not have.
 - `--stats` adds an overlay with frames shown, frames dropped, the decode
   target and the tick rate, and prints the terminal's summary line on close.
 
@@ -1329,7 +1335,9 @@ the development host; `--stats` shows counters that match the terminal's for
 the same file; a 4K measurement is recorded before the ring is proposed.
 
 Status: the `--stats` overlay and the close summary are in the window. The 4K
-texture-ring measurement has not been run, so the reusable ring stays deferred.
+measurement is in `docs/perf.md`, and the frame copy it found is gone: video
+frames decode BGRA and reach `RenderImage` without a copy (ADR 013). The
+reusable texture ring is not needed without a GPUI texture-update API.
 
 #### M10.9 — errors, CLI parity and documentation
 
@@ -1379,7 +1387,7 @@ link the prefix, like `media`'s cases do.
 | Keys never reach the view | an explicit focus handle, focused on open, with a case that asserts the keystroke path |
 | CI and WSLg have no usable device | the `Sink` port with a fake; the degrade path keeps video playing; the real device is a host-gated suite |
 | Fullscreen differs per compositor | call the platform's toggle, keep chrome decisions behind `is_fullscreen()` and `Decorations`, test the manual matrix |
-| A 4K copy per frame costs more than the decode | measure first (`docs/perf.md`); the ring is a follow-up only if the numbers ask for it |
+| A 4K copy per frame costs more than the decode | measured in `docs/perf.md`; the decoder now scales into the window's BGRA order and hands the buffer over uncopied (ADR 013) |
 | Integer geometry erodes in the OSD | per-mille arithmetic in `u64`, one cast at `px(...)`, no float operators |
 | A second window or a second instance | one window per process, as the terminal has one session; a second launch is a second process |
 

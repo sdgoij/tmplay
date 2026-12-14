@@ -111,7 +111,11 @@ impl Core {
         };
         let feed = Feed::new(sink, muted, self.info.video.is_none());
 
-        self.media.start(target, feed.enabled())?;
+        // A window uploads BGRA, so the decoder scales straight into that byte
+        // order and the owned buffer becomes the render image without a copy
+        // (ADR 0013). The terminal has its own loop and keeps RGB24.
+        self.media
+            .start_format(target, feed.enabled(), frame::PixelFormat::Bgra32)?;
         self.feed = Some(feed);
         // Audio and picture share an item start: hold the decoded audio until
         // the first video frame is ready, or the first frame would arrive a
@@ -766,6 +770,20 @@ mod tests {
             assert!(Instant::now() < deadline, "the ring never received audio");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_window_core_decodes_in_the_renderers_bgra_order() {
+        let mut core = open(AV);
+        core.start(TARGET, None, false).expect("the decode thread starts");
+
+        let frame = wait_for_frame(&mut core, Duration::ZERO);
+
+        assert_eq!(
+            frame.image.format(),
+            frame::PixelFormat::Bgra32,
+            "the window core asks the decoder for BGRA (ADR 0013)"
+        );
     }
 
     #[test]

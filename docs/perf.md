@@ -301,3 +301,60 @@ Caveat: the fixture is 160x90, so the measured decode is small and most of the
 12 ms is swscale plus zlib at 800x480. This records the AV1 path's cost, not
 the cost of a full-resolution AV1 file; a camera-sized AV1 benchmark would need
 a larger committed fixture.
+
+## 2026-12-14 — window frame delivery at 4K
+
+M10.8 deferred a reusable texture ring until a 4K measurement said the RGB24 to
+BGRA conversion dominated. The measurement below says it did: at 3840x2160 the
+conversion and its allocations took 17.6 ms of a 32.1 ms decode-to-image path.
+GPUI 0.3 has no API to update a texture in place (ADR 013), so the copy was
+removed at the decoder instead: `media` scales into the surface's byte order and
+the window's `RenderImage` takes the owned buffer without copying.
+
+Host: AMD Ryzen 9 7950X, Windows 11 (10.0.26300), rustc 1.100.1, release
+profile. Fixture: the committed `crates/media/fixtures/testsrc/1080p30.mp4`
+(1920x1080, 30 fps, 150 frames), decoded and scaled to each target. Each figure
+is the mean per frame over 150 frames (`deliver`) or 30 frames (`rgb24->bgra`),
+with the best single frame in parentheses.
+
+```sh
+cargo test -p gpui-player --release --lib -- --ignored --nocapture \
+  measure_the_window_delivery_at_4k
+cargo test -p gpui-player --release --lib -- --ignored --nocapture \
+  measure_the_visualisation_conversion_at_4k
+```
+
+Before (RGB24 decode, then a per-frame conversion to BGRA in the window):
+
+| Target | Delivery total | Conversion |
+|---|---|---|
+| 1280x720 | 9.10 ms | 1.65 ms |
+| 1920x1080 | 5.55 ms | 3.31 ms |
+| 3840x2160 | 32.13 ms | 17.59 ms |
+
+After (`media` scales BGRA for the window; `RenderImage` takes the buffer):
+
+| Target | Delivery total | Wrap and release |
+|---|---|---|
+| 1280x720 | 6.68 ms | 0.001 ms |
+| 1920x1080 | 3.92 ms | 0.003 ms |
+| 3840x2160 | 24.60 ms | 1.02 ms |
+
+The wrap is allocation-free; the 1.02 ms at 4K is mostly releasing the previous
+`RenderImage`'s 33 MB buffer when the new image replaces it. The remaining
+24.60 ms is swscale plus `copy_rows` into the owned buffer, which now writes and
+copies four bytes per pixel instead of three. That is why the total falls by
+7.5 ms rather than the full 17.6 ms the conversion cost: the 4K path now holds a
+30 fps stream (33.3 ms interval) with about 8.7 ms of headroom instead of 1.2 ms.
+
+The audio visualisation still draws RGB24. Its converter now walks each row in
+`as_chunks` blocks instead of writing a pixel at a time:
+
+| Target | Before | After |
+|---|---|---|
+| 1280x720 | 1.23 ms (1.03 ms) | 0.74 ms (0.56 ms) |
+| 1920x1080 | 4.09 ms (2.37 ms) | 2.10 ms (1.28 ms) |
+| 3840x2160 | 21.84 ms (17.42 ms) | 8.61 ms (7.39 ms) |
+
+The before figures include the old `RenderImage` wrap and its release; the after
+column is the conversion alone, because the wrap allocates nothing.
