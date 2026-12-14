@@ -1,11 +1,13 @@
 //! The pure-Rust media backend (ADR 0014).
 //!
-//! Symphonia demuxes the container, `rusty_h264` and Symphonia decode the
-//! video and audio packets, `yuv`/`pic-scale` convert and resize pictures, and
-//! `rubato` resamples audio to the device rate. No C toolchain or FFmpeg
-//! library is involved.
+//! Symphonia demuxes the container, `rusty_h264` and `fabric_av1` decode the
+//! video packets, Symphonia decodes audio, `yuv`/`pic-scale` convert and resize
+//! pictures, and `rubato` resamples audio to the device rate. Container
+//! metadata that Symphonia drops (Matroska colour, MP4 rotation) is read
+//! directly. No C toolchain or FFmpeg library is involved.
 
 mod audio;
+mod metadata;
 mod video;
 
 use std::fs::File;
@@ -14,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
-use frame::Rotation;
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -43,7 +44,9 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
     let video = match &video_choice {
         Some((id, params, time_base)) => {
             let rate = probe_video_rate(format.as_mut(), *id, *time_base)?;
-            Some(VideoTrack::new(*id, params, *time_base, rate)?)
+            let rotation = metadata::mp4_rotation(path, *id);
+            let hdr = metadata::hdr(metadata::mkv_colour(path, *id));
+            Some(VideoTrack::new(*id, params, *time_base, rate, rotation, hdr)?)
         }
         None => None,
     };
@@ -63,14 +66,20 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         duration: container_duration(format.as_ref()),
         video: video.as_ref().map(|track| {
             let coded = track.coded_size();
+            let rotation = track.rotation();
+            let (width, height) = if rotation.swaps_dimensions() {
+                (coded.height, coded.width)
+            } else {
+                (coded.width, coded.height)
+            };
             VideoInfo {
-                width: coded.width,
-                height: coded.height,
+                width,
+                height,
                 frame_rate: track.rate(),
-                rotation: Rotation::None,
+                rotation,
                 codec: track.codec(),
                 bit_depth: track.bit_depth(),
-                hdr: None,
+                hdr: track.hdr(),
             }
         }),
         audio: audio.as_ref().map(|track| AudioInfo {

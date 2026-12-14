@@ -28,14 +28,17 @@ the crate into a backend-agnostic core and two engines:
   behind `#[cfg(feature = "ffmpeg")]`. `build.rs` emits the dav1d link directive
   only for this feature.
 - **Pure-Rust backend** (`pure/`): Symphonia demuxes the container (MP4/MOV,
-  MKV/WebM, OGG, WAV, AIFF, FLAC, MP3), `rusty_h264` decodes 8-bit 4:2:0 H.264,
-  `yuv` converts planes to RGB24/RGBA32/BGRA32, `pic-scale` resizes to the
-  layout target, and `rubato` resamples decoded audio to 48 kHz f32 stereo.
-  Symphonia's AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler;
-  Ogg/MP4 Opus decodes through `opus-decoder` with pre-skip and packet trims.
-  Attached cover art is read with `lofty` and decoded with `image`. B-pictures
-  are reordered by POC in a small display-order buffer before presentation
-  timestamps are assigned.
+  MKV/WebM, OGG, WAV, AIFF, FLAC, MP3), `rusty_h264` decodes 8-bit 4:2:0 H.264
+  and `fabric_av1` (safe, zero-dependency) decodes 8/10-bit 4:2:0 AV1, `yuv`
+  converts planes to RGB24/RGBA32/BGRA32 (8-bit `yuv420_to_*`, 10-bit
+  `i010_to_*`, 12-bit `i012_to_*`), `pic-scale` resizes to the layout target,
+  and `rubato` resamples decoded audio to 48 kHz f32 stereo. `pure::metadata`
+  reads the MP4 `tkhd` display rotation and Matroska `Colour` HDR/bit-depth
+  records Symphonia drops. Symphonia's AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM
+  decoders feed that resampler; Ogg/MP4 Opus decodes through `opus-decoder`
+  with pre-skip and packet trims. Attached cover art is read with `lofty` and
+  decoded with `image`. H.264 B-pictures are reordered by POC in a small
+  display-order buffer before presentation timestamps are assigned.
 
 Feature forwarding keeps the choice at the binary:
 
@@ -65,14 +68,24 @@ Proven and tested through the existing `Media` API:
   `media/tests/audio_only.rs` pass under both backends on the same committed
   fixtures.
 
+### Phase 2 part 1 scope (this change)
+
+- AV1 8- and 10-bit 4:2:0 through `fabric_av1` instead of `rav1d`, including
+  `av1C` bit-depth parsing and decoder reset on seek; 10-bit pictures convert
+  through `yuv`'s `i010_to_*` functions (the 12-bit `i012_to_*` path is ready
+  for deeper sources).
+- Display rotation from the MP4 `tkhd` matrix, and HDR/bit-depth metadata from
+  Matroska `Colour` and the container's `av1C` record; `VideoInfo` reports the
+  rotation-swapped display size.
+- `media/tests/av1.rs` and the rotated-fixture case in `media/tests/decode.rs`
+  now run under both backends.
+
 Deferred to later phases:
 
-1. **Phase 2**: AV1 (`rav1d`), HEVC, VP9, rotation from the MP4 display matrix
-   and MKV Colour, 10/12-bit and HDR reporting, seek to real keyframes,
-   `ctts` composition timestamps.
+1. **Phase 2 (remaining)**: HEVC, VP9, seek to real keyframes and `ctts`
+   composition timestamps; the pure-vs-FFmpeg table in `docs/perf.md`.
 2. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
-   builds the pure backend without FFmpeg, release archives, and the
-   `docs/perf.md` pure-vs-FFmpeg table.
+   builds the pure backend without FFmpeg, and release archives.
 
 ## Consequences
 
@@ -83,19 +96,20 @@ Deferred to later phases:
 - The default FFmpeg build, crate dependency ring and all existing tests are
   unchanged. `media` still owns the only FFmpeg reference; no crate above it
   sees a backend type.
-- The pure build now matches FFmpeg on the audio-only fixture matrix and
-  cover art, but AV1/HEVC/VP9 and rotation still return `CodecUnavailable` or
-  are gated in tests until Phase 2. The pure build is also slightly slower on
-  H.264 and holds a few frames for B-frame reordering.
+- The pure build now matches FFmpeg on the audio-only fixture matrix, cover
+  art, the AV1 fixtures and MP4 rotation, but HEVC and VP9 still return
+  `CodecUnavailable` and `ctts`/VFR timestamps remain for the rest of Phase 2.
+  The pure build is also slightly slower on H.264 and holds a few frames for
+  B-frame reordering; AV1 decodes without reordering.
 - Symphonia's isomp4 reader drops its pending atom at EOF, so a seek after EOF
   reopens the reader; this is contained in `pure/mod.rs`.
 - Pure MP4 timestamps are assigned from the probed constant frame rate and
   display order (Symphonia 0.6.1's isomp4 reader ignores `ctts`). Variable
   frame-rate files need `ctts` parsing in Phase 2.
-- Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause, `yuv` and
-  `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and `opus-decoder`
-  MIT/Apache-2.0, `lofty` MIT/Apache-2.0; all are already permitted by
-  `deny.toml`.
+- Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause,
+  `fabric_av1` MIT/Apache-2.0, `yuv` and `pic-scale`
+  BSD-3-Clause/Apache-2.0, `rubato` and `opus-decoder` MIT/Apache-2.0,
+  `lofty` MIT/Apache-2.0; all are already permitted by `deny.toml`.
 
 ## Alternatives considered
 
@@ -105,6 +119,6 @@ Deferred to later phases:
 | Spawn `ffmpeg`/`ffprobe` child processes behind the pure feature | Reintroduces the sidecar binary ADR 003 rejects and changes timing/pre-roll semantics |
 | Use `rusty_h264`'s default features | Defaults include `asm` (nasm) and a global allocator installed process-wide; `default-features = false, features = ["std"]` keeps the build toolchain-free |
 | Use Symphonia's `exp-video-codecs` decoder trait | It is experimental and has no H.264 decoder; Symphonia is used for demuxing/audio and the video decoders stay explicit |
-| Use `rav1d` immediately for AV1 | Its public surface is currently a C ABI (`unsafe`), while the workspace denies `unsafe_code`; it belongs in Phase 2 behind a reviewed safe wrapper or a pure-Rust API |
+| Use `rav1d` immediately for AV1 | Its public surface is a C ABI (`unsafe`), while the workspace denies `unsafe_code`; `fabric_av1` is a safe, zero-dependency pure-Rust decoder that covers the committed 8/10-bit fixtures |
 | Split `Media` into two public player types | Violates ADR 002 (one home per type) and leaks the backend choice into `playback` and the surfaces; the shared core keeps one `Media` |
 | Drop the FFmpeg backend | FFmpeg still covers the long tail of containers, codecs and hardware-accelerated paths while the pure matrix grows |

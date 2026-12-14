@@ -1,7 +1,4 @@
-//! The committed AV1 fixtures through the linked decoder.
-
-// AV1 reaches the pure backend in Phase 2 of ADR 0014.
-#![cfg(feature = "ffmpeg")]
+//! The committed AV1 fixtures.
 //!
 //! The fixtures are generated once from synthetic sources by the commands in
 //! their `README.md`; no test runs a media binary. Before ADR 009's dav1d,

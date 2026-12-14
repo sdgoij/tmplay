@@ -1448,12 +1448,21 @@ encoder delay, and Opus pre-skip/packet trims land on 48 kHz stereo.
 - `media/tests/audio_only.rs` now runs against both backends: WAV/FLAC/MP3/Opus,
   the MP3 encoder-delay start offset, and JPEG/PNG cover fixtures.
 
-#### Phase 2 — video parity and detail
+#### Phase 2 — video parity and detail (part 1 landed)
 
-- AV1 through `rav1d` (or a pure-Rust API/wrapper that keeps `unsafe` out of
-  the workspace crates), HEVC and VP9.
-- Read rotation from the MP4 `tkhd` display matrix and MKV Colour, 10/12-bit
-  and HDR reporting, real keyframe seek tables and `ctts`/VFR timestamps.
+Landed:
+
+- AV1 8/10-bit 4:2:0 through safe `fabric_av1` (instead of `rav1d`), with
+  `av1C` bit-depth parsing, decoder re-init on seek and 10-bit `yuv`
+  conversion (`i010_to_*`); `media/tests/av1.rs` runs under both backends.
+- Rotation from the MP4 `tkhd` display matrix and MKV `Colour` HDR/bit-depth
+  metadata; `VideoInfo` reports swapped display geometry and
+  `media/tests/decode.rs`'s rotation case runs under both backends.
+
+Remaining:
+
+- HEVC and VP9.
+- Real keyframe seek tables and `ctts`/VFR timestamps.
 - Run the full video/AV1/measurement suite under `pure-rust` and record a
   pure-vs-FFmpeg table in `docs/perf.md`.
 

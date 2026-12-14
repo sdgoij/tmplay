@@ -105,7 +105,7 @@ pub fn codecs() -> [Codec; 9] {
     [
         ("h264", true),
         ("hevc", false),
-        ("av1", false),
+        ("av1", true),
         ("vp9", false),
         ("aac", true),
         ("opus", true),
@@ -179,7 +179,6 @@ mod tests {
         // these cannot run the integration tests either.
         assert!(available("h264"), "the H.264 decoder is missing");
         assert!(available("aac"), "the AAC decoder is missing");
-        #[cfg(feature = "ffmpeg")]
         assert!(available("av1"), "the AV1 decoder is missing");
     }
 }
