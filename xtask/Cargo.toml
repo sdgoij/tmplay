@@ -11,6 +11,7 @@ description = "Build automation for tmplay: the static FFmpeg prefix, releases a
 anyhow.workspace = true
 clap.workspace = true
 sha2.workspace = true
+tmplay-icon.workspace = true
 
 # Developer tooling only. It does not inherit the workspace's `unwrap`/`expect`
 # ratchet, which exists for the player's runtime paths; xtask's invariants are

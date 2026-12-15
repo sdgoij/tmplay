@@ -157,6 +157,79 @@ fn cross(a: (i64, i64), b: (i64, i64), p: (i64, i64)) -> i64 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
+/// Encodes the icon as a PNG at `size`, using stored DEFLATE blocks so the
+/// crate needs no compression library. `iconutil` and Linux app menus read it.
+pub fn png(size: usize) -> Vec<u8> {
+    let pixels = rgba(size);
+    let row = size * 4;
+    let mut raw = Vec::with_capacity(size * (1 + row));
+    for y in 0..size {
+        raw.push(0); // filter: None
+        raw.extend_from_slice(&pixels[y * row..(y + 1) * row]);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let dimension = u32::try_from(size).unwrap_or(0);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&dimension.to_be_bytes());
+    ihdr.extend_from_slice(&dimension.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let checksum = crc32(&out[start..]);
+    out.extend_from_slice(&checksum.to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let blocks = raw.chunks(65_535);
+    let mut out = vec![0x78, 0x01]; // zlib deflate, 32 KiB window, no dict
+    let mut blocks = blocks.peekable();
+    if blocks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 255, 255]);
+    }
+    while let Some(block) = blocks.next() {
+        let last = blocks.peek().is_none();
+        out.push(u8::from(last));
+        let length = u16::try_from(block.len()).unwrap_or(0);
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&(!length).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
 /// Encodes the icon as a Windows ICO at each requested pixel size.
 ///
 /// Each image is an uncompressed 32-bit bottom-up DIB, which every Windows
@@ -290,6 +363,78 @@ mod tests {
         assert_eq!(icon[3], 0, "the top-left corner stays transparent");
         let middle = (8 * 16 + 8) * 4;
         assert_eq!(icon[middle + 3], 255, "the middle is opaque");
+    }
+
+    #[test]
+    fn the_png_is_a_valid_stored_rgba_image() {
+        let pixels = rgba(16);
+        let bytes = png(16);
+        let (width, height, raw) = decode_png(&bytes);
+        assert_eq!((width, height), (16, 16));
+
+        let mut expected = Vec::new();
+        for y in 0..16 {
+            expected.push(0);
+            let start = y * 16 * 4;
+            expected.extend_from_slice(&pixels[start..start + 16 * 4]);
+        }
+        assert_eq!(raw, expected);
+    }
+
+    #[test]
+    fn a_larger_png_splits_into_stored_deflate_blocks() {
+        let bytes = png(128);
+        let (width, height, raw) = decode_png(&bytes);
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(raw.len(), 128 * (1 + 128 * 4));
+    }
+
+    fn decode_png(png: &[u8]) -> (usize, usize, Vec<u8>) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+        let mut offset = 8;
+        let mut width = 0;
+        let mut height = 0;
+        let mut idat = Vec::new();
+        while offset < png.len() {
+            let length = u32::from_be_bytes(png[offset..offset + 4].try_into().expect("length")) as usize;
+            let kind = &png[offset + 4..offset + 8];
+            let data = &png[offset + 8..offset + 8 + length];
+            let checksum = u32::from_be_bytes(png[offset + 8 + length..offset + 12 + length].try_into().expect("crc"));
+            assert_eq!(checksum, crc32(&png[offset + 4..offset + 8 + length]), "chunk crc");
+            match kind {
+                b"IHDR" => {
+                    width = u32::from_be_bytes(data[0..4].try_into().expect("width")) as usize;
+                    height = u32::from_be_bytes(data[4..8].try_into().expect("height")) as usize;
+                    assert_eq!(data[8..], [8, 6, 0, 0, 0], "8-bit RGBA, no interlace");
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => break,
+                other => panic!("unexpected chunk {other:?}"),
+            }
+            offset += 12 + length;
+        }
+
+        assert_eq!(&idat[..2], &[0x78, 0x01], "zlib header");
+        let mut position = 2;
+        let mut raw = Vec::new();
+        loop {
+            let header = idat[position];
+            position += 1;
+            assert_eq!(header & 0xFE, 0, "a stored DEFLATE block");
+            let length = u16::from_le_bytes(idat[position..position + 2].try_into().expect("len")) as usize;
+            let inverse = u16::from_le_bytes(idat[position + 2..position + 4].try_into().expect("nlen"));
+            position += 4;
+            assert_eq!(inverse, !(length as u16), "the block length complement");
+            raw.extend_from_slice(&idat[position..position + length]);
+            position += length;
+            if header & 1 == 1 {
+                break;
+            }
+        }
+        let checksum = u32::from_be_bytes(idat[position..position + 4].try_into().expect("adler"));
+        assert_eq!(position + 4, idat.len(), "no trailing compressed bytes");
+        assert_eq!(checksum, adler32(&raw), "adler32");
+        (width, height, raw)
     }
 
     #[test]

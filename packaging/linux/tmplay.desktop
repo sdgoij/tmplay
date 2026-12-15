@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=tmplay
+GenericName=Media Player
+Comment=Play video and audio in a terminal or a window
+Exec=tmplay %U
+Icon=tmplay
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+Keywords=video;audio;media;player;terminal;
+StartupWMClass=tmplay
+MimeType=video/mp4;video/x-matroska;video/webm;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;

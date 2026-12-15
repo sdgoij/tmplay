@@ -248,7 +248,7 @@ writing one.
 | `docs/adr/` | Decisions that constrain future code |
 | `.agents/skills/` | Proven procedures, one area per skill |
 | `xtask/` | Build automation behind `cargo xtask`: the pinned static FFmpeg (`ffmpeg-source.pin`, `ffmpeg build|pack|publish|fetch`) with its vendored dav1d (`dav1d-source.pin`), `static`, `release`, `workflows` and `doctor`. Building the prefix needs a C toolchain plus `python3`, `meson`, `ninja` and `pkg-config` (and `nasm` for x86_64); `cargo xtask doctor` names what the host is missing. `.cargo/config.toml` aliases the command and names the prefix |
-| `packaging/` | Release notices for both archives: the FFmpeg licence terms and relinking statement (`NOTICE.md`) and the pure-Rust media crate notices (`NOTICE-pure.md`) |
+| `packaging/` | Release notices and Linux AppImage files: FFmpeg terms and relinking statement (`NOTICE.md`), pure-Rust crate notices (`NOTICE-pure.md`), and `linux/` (`AppRun`, `tmplay.desktop`) |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/icon` | The drawn app icon (RGBA pixels and the Windows ICO encoder), shared by the window and the Windows build script |
 | `crates/kitty` | The graphics-protocol encoder |

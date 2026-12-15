@@ -1,15 +1,29 @@
-//! Build and archive a release: one executable per target.
+//! Build and archive a release: one executable per target, packaged for its
+//! platform.
 //!
 //! The default archive links FFmpeg statically. `--pure` builds the pure-Rust
 //! backend instead (`--no-default-features --features pure-rust`, ADR 0014),
 //! with no FFmpeg prefix and its own notice, and names the archive `-pure` so
 //! both can be published from one tag.
+//!
+//! Windows stages a zip of the executable. macOS stages a `tmplay.app` bundle
+//! (Info.plist, `AppIcon.icns` from the drawn icon, and the executable) inside
+//! the tar.gz. Linux stages the tar.gz and, when `appimagetool` is available,
+//! a single-file AppImage built from the same tree and icon (ADR 0015).
 
 use crate::{ffmpeg, util};
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// What a target triple is packaged as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetOs {
+    Linux,
+    MacOs,
+    Windows,
+}
 
 pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()> {
     let root = util::root();
@@ -26,6 +40,7 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
             bail!("{target} cannot be built on {host_triple} (only the macOS architectures cross-compile)");
         }
     }
+    let target_os = target_os(&target);
 
     let version = workspace_version(&root)?;
     // The binary carries the crate version, not the tag, so a pre-release tag
@@ -45,7 +60,11 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
         ffmpeg::static_build(Some(&target))?;
     }
 
-    let exe_name = if cfg!(windows) { "tmplay.exe" } else { "tmplay" };
+    let exe_name = if target_os == TargetOs::Windows {
+        "tmplay.exe"
+    } else {
+        "tmplay"
+    };
     let exe = root.join("target").join(&target).join("release").join(exe_name);
     if !exe.is_file() {
         bail!("{} was not built", exe.display());
@@ -74,7 +93,12 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
     util::remove_dir(&stage)?;
     util::ensure_dir(&stage)?;
 
-    util::copy(&exe, &stage.join(exe_name))?;
+    if target_os == TargetOs::MacOs {
+        bundle_macos(&stage.join("tmplay.app"), &exe, &expected)?;
+    } else {
+        util::copy(&exe, &stage.join(exe_name))?;
+        util::make_executable(&stage.join(exe_name))?;
+    }
     for file in ["LICENSE.md", "README.md"] {
         util::copy(&root.join(file), &stage.join(file))?;
     }
@@ -94,7 +118,7 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
 
     // Windows' `bsdtar` writes a zip with `-a`; GNU tar cannot, and reads a
     // drive letter as a remote host, so `util::tar` gives platform paths.
-    let (archive, flag) = if cfg!(windows) {
+    let (archive, flag) = if target_os == TargetOs::Windows {
         (format!("{name}.zip"), "-a")
     } else {
         (format!("{name}.tar.gz"), "-czf")
@@ -113,6 +137,16 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
     util::run(&mut tar, "tar")?;
 
     println!("release: {archive}");
+
+    if target_os == TargetOs::Linux
+        && let Some(image) = build_appimage(&root, &dist, &name, &stage, &target, exe_name)?
+    {
+        let file = image
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| image.display().to_string());
+        println!("release: {file}");
+    }
     Ok(())
 }
 
@@ -124,6 +158,236 @@ fn archive_name(version: &str, target: &str, pure: bool) -> String {
     } else {
         format!("tmplay-{version}-{target}")
     }
+}
+
+fn target_os(target: &str) -> TargetOs {
+    if target.contains("apple-darwin") {
+        TargetOs::MacOs
+    } else if target.contains("windows") {
+        TargetOs::Windows
+    } else {
+        TargetOs::Linux
+    }
+}
+
+/// Assembles `tmplay.app`: the executable, the plist Launch Services reads and
+/// the `.icns` compiled from the drawn icon.
+fn bundle_macos(app: &Path, exe: &Path, version: &str) -> Result<()> {
+    let macos = app.join("Contents").join("MacOS");
+    let resources = app.join("Contents").join("Resources");
+    util::ensure_dir(&macos)?;
+    util::ensure_dir(&resources)?;
+    let bundled = macos.join("tmplay");
+    util::copy(exe, &bundled)?;
+    util::make_executable(&bundled)?;
+
+    let iconset = resources.join("AppIcon.iconset");
+    util::ensure_dir(&iconset)?;
+    for (file, size) in ICONSET {
+        let path = iconset.join(file);
+        fs::write(&path, tmplay_icon::png(size)).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let icns = resources.join("AppIcon.icns");
+    let mut iconutil = Command::new("iconutil");
+    iconutil.arg("-c").arg("icns").arg(&iconset).arg("-o").arg(&icns);
+    util::run(&mut iconutil, "iconutil")?;
+    util::remove_dir(&iconset)?;
+
+    let plist = app.join("Contents").join("Info.plist");
+    fs::write(&plist, info_plist(version)).with_context(|| format!("writing {}", plist.display()))?;
+
+    // Ad-hoc signing gives the bundle one identity for a local build. It is
+    // cosmetic without a Developer ID, so a refusal leaves the bundle as is.
+    if let Some(codesign) = util::find_on_path("codesign") {
+        let mut sign = Command::new(codesign);
+        sign.arg("--force").arg("--sign").arg("-").arg(app);
+        if let Ok(status) = sign.status()
+            && !status.success()
+        {
+            eprintln!("xtask: ad-hoc codesign failed ({status}); the bundle is unsigned");
+        }
+    }
+    Ok(())
+}
+
+/// The ten PNGs `iconutil` turns into an `.icns`, with the `@2x` pairs macOS
+/// picks for a Retina display.
+const ICONSET: [(&str, usize); 10] = [
+    ("icon_16x16.png", 16),
+    ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32),
+    ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128),
+    ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256),
+    ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512),
+    ("icon_512x512@2x.png", 1024),
+];
+
+fn info_plist(version: &str) -> String {
+    let display = xml_escape(version);
+    let build = xml_escape(&bundle_version(version));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Media</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.movie</string>
+                <string>public.audio</string>
+                <string>public.audiovisual-content</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleDisplayName</key>
+    <string>tmplay</string>
+    <key>CFBundleExecutable</key>
+    <string>tmplay</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.sdgoij.tmplay</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>tmplay</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{display}</string>
+    <key>CFBundleVersion</key>
+    <string>{build}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.video</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// CFBundleVersion is a period-separated list of integers; the display string
+/// keeps the prerelease suffix that CFBundleShortVersionString may hold.
+fn bundle_version(version: &str) -> String {
+    let numeric: String = version
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect();
+    let trimmed = numeric.trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Builds the Linux AppImage from the staged tree when `appimagetool` is
+/// available (`APPIMAGETOOL` or `PATH`). Without one the tar.gz is still the
+/// release, and the log says why the image is absent.
+fn build_appimage(
+    root: &Path,
+    dist: &Path,
+    name: &str,
+    stage: &Path,
+    target: &str,
+    binary_name: &str,
+) -> Result<Option<PathBuf>> {
+    let tool = util::env_nonempty("APPIMAGETOOL")
+        .map(PathBuf::from)
+        .or_else(|| util::find_on_path("appimagetool"));
+    let Some(tool) = tool else {
+        eprintln!("xtask: no appimagetool, so no AppImage (set APPIMAGETOOL to one)");
+        return Ok(None);
+    };
+
+    let appdir = dist.join(format!("{name}.AppDir"));
+    util::remove_dir(&appdir)?;
+    let bin_dir = appdir.join("usr").join("bin");
+    let applications = appdir.join("usr").join("share").join("applications");
+    let icons = appdir
+        .join("usr")
+        .join("share")
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps");
+    let doc = appdir.join("usr").join("share").join("doc").join(name);
+    for directory in [&bin_dir, &applications, &icons, &doc] {
+        util::ensure_dir(directory)?;
+    }
+
+    util::copy(&stage.join(binary_name), &bin_dir.join("tmplay"))?;
+    util::make_executable(&bin_dir.join("tmplay"))?;
+    let desktop = root.join("packaging").join("linux").join("tmplay.desktop");
+    util::copy(&desktop, &applications.join("tmplay.desktop"))?;
+    util::copy(&desktop, &appdir.join("tmplay.desktop"))?;
+    let icon = tmplay_icon::png(256);
+    for path in [appdir.join("tmplay.png"), icons.join("tmplay.png")] {
+        fs::write(&path, &icon).with_context(|| format!("writing {}", path.display()))?;
+    }
+    for file in ["LICENSE.md", "README.md", "NOTICE.md"] {
+        let source = stage.join(file);
+        if source.is_file() {
+            util::copy(&source, &doc.join(file))?;
+        }
+    }
+    for entry in fs::read_dir(stage).with_context(|| format!("reading {}", stage.display()))? {
+        let path = entry?.path();
+        let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if file.starts_with("LICENSE-FFmpeg-") {
+            util::copy(&path, &doc.join(file))?;
+        }
+    }
+    util::copy(
+        &root.join("packaging").join("linux").join("AppRun"),
+        &appdir.join("AppRun"),
+    )?;
+    util::make_executable(&appdir.join("AppRun"))?;
+
+    let image = dist.join(format!("{name}.AppImage"));
+    if image.exists() {
+        fs::remove_file(&image).with_context(|| format!("removing {}", image.display()))?;
+    }
+    let arch = target.split('-').next().unwrap_or("x86_64");
+    let mut command = Command::new(&tool);
+    command
+        .arg(&appdir)
+        .arg(&image)
+        .env("ARCH", arch)
+        // A hosted runner has no FUSE; the tool runs extracted.
+        .env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    let result = util::run(&mut command, "appimagetool");
+    util::remove_dir(&appdir)?;
+    result?;
+    Ok(Some(image))
 }
 
 fn build_pure(root: &Path, target: &str) -> Result<()> {
@@ -192,5 +456,54 @@ mod tests {
             archive_name("0.1.0", "x86_64-unknown-linux-gnu", true),
             "tmplay-0.1.0-x86_64-unknown-linux-gnu-pure"
         );
+    }
+
+    #[test]
+    fn each_target_names_its_packaging() {
+        assert_eq!(target_os("x86_64-unknown-linux-gnu"), TargetOs::Linux);
+        assert_eq!(target_os("aarch64-unknown-linux-gnu"), TargetOs::Linux);
+        assert_eq!(target_os("x86_64-apple-darwin"), TargetOs::MacOs);
+        assert_eq!(target_os("aarch64-apple-darwin"), TargetOs::MacOs);
+        assert_eq!(target_os("x86_64-pc-windows-msvc"), TargetOs::Windows);
+    }
+
+    #[test]
+    fn a_prerelease_bundle_version_keeps_only_the_numbers() {
+        assert_eq!(bundle_version("0.1.0-preview.1"), "0.1.0");
+        assert_eq!(bundle_version("1.2.3"), "1.2.3");
+        assert_eq!(bundle_version("2.0."), "2.0");
+        assert_eq!(bundle_version("preview"), "0");
+    }
+
+    #[test]
+    fn the_plist_names_the_bundle_the_icon_and_the_versions() {
+        let plist = info_plist("0.1.0-preview.1");
+        for expected in [
+            "<key>CFBundleExecutable</key>\n    <string>tmplay</string>",
+            "<key>CFBundleIconFile</key>\n    <string>AppIcon</string>",
+            "<key>CFBundleIdentifier</key>\n    <string>io.github.sdgoij.tmplay</string>",
+            "<key>CFBundlePackageType</key>\n    <string>APPL</string>",
+            "<key>CFBundleDocumentTypes</key>",
+            "<string>public.movie</string>",
+            "<key>CFBundleShortVersionString</key>\n    <string>0.1.0-preview.1</string>",
+            "<key>CFBundleVersion</key>\n    <string>0.1.0</string>",
+            "<key>LSMinimumSystemVersion</key>\n    <string>11.0</string>",
+        ] {
+            assert!(plist.contains(expected), "the plist is missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_entry_matches_the_icon_and_the_executable() {
+        let entry = include_str!("../../packaging/linux/tmplay.desktop");
+        for expected in [
+            "Exec=tmplay %U",
+            "Icon=tmplay",
+            "Terminal=false",
+            "StartupWMClass=tmplay",
+            "Categories=AudioVideo;",
+        ] {
+            assert!(entry.contains(expected), "the desktop entry is missing {expected:?}");
+        }
     }
 }

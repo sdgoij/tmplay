@@ -699,6 +699,9 @@ aarch64 archive is built natively on the arm runner. The static prefix is
 built once per pin and target, published as a prerelease, and fetched by the
 archive jobs, so CI rebuilds FFmpeg only when the pin moves. The gate and the
 full suite pass on every CI target, and `v0.1.0` packages the five archives.
+macOS archives hold a `tmplay.app` bundle with an `AppIcon.icns` drawn from
+`crates/icon`; Linux archives sit beside an AppImage built from the same tree
+and icon when `appimagetool` is available (ADR 015).
 
 ### M7 — audio-only playback and visualisations (done)
 
@@ -920,6 +923,7 @@ docs/
 packaging/
   NOTICE.md                release notices and FFmpeg terms
   NOTICE-pure.md           release notices for the pure-Rust backend
+  linux/                   AppRun and tmplay.desktop for the AppImage
 .agents/skills/            proven procedures
 ```
 

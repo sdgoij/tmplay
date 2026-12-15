@@ -483,6 +483,19 @@ jobs:
           sudo apt-get install -y nasm yasm libasound2-dev \
             build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
             libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      # `appimagetool` turns the staged tree into the single-file AppImage
+      # (ADR 0015). It is itself an AppImage, so the release step runs it
+      # extracted because a hosted runner has no FUSE.
+      - name: Install appimagetool
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          arch=$(uname -m)
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage" \
+            -o "$RUNNER_TEMP/appimagetool"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
       # Windows needs the MSVC/SDK environment, GNU make and nasm when it has to
       # build the prefix. The archive then has no DLLs at all. v1 is the newest
       # major; its Node 20 runtime is upstream's to update.
@@ -597,6 +610,17 @@ jobs:
           sudo apt-get install -y pkg-config libasound2-dev \
             build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
             libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      # The pure archive gets the same single-file AppImage as the FFmpeg one.
+      - name: Install appimagetool
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          arch=$(uname -m)
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage" \
+            -o "$RUNNER_TEMP/appimagetool"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
       - name: Set up the MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
