@@ -3,7 +3,8 @@
 //! Symphonia demuxes the container, `rusty_h264`, `rust_h265`, `fabric_av1`
 //! and `rusty_vp9` decode the video packets (H.264, HEVC, AV1 and VP9),
 //! Symphonia decodes most audio, `opus-decoder` handles Opus,
-//! `filmcraft-ac3` decodes AC-3/E-AC-3 and is downmixed to stereo,
+//! `oxideav-ac3` decodes AC-3/E-AC-3 (including E-AC-3 adaptive hybrid
+//! transform) and downmixes it to stereo,
 //! `yuv`/`pic-scale` convert and resize pictures, and `rubato` resamples audio
 //! to the device rate. Container metadata that Symphonia drops (Matroska
 //! colour, MP4 rotation) is read directly. No C toolchain or FFmpeg library is
@@ -21,7 +22,6 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Duration;
 
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_AC3, CODEC_ID_EAC3};
 use symphonia::core::codecs::video::well_known::CODEC_ID_VP9;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -74,32 +74,13 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         None => None,
     };
     let audio = match &audio_choice {
-        Some((id, params, time_base, delay)) => {
-            let mut supported = true;
-            if matches!(params.codec, CODEC_ID_AC3 | CODEC_ID_EAC3) {
-                supported = probe_ac3_supported(format.as_mut(), *id)?;
-                if !supported && video.is_none() {
-                    return Err(MediaError::codec_unavailable(audio::audio_codec_name(params.codec)));
-                }
-                // Reopen so playback starts at the beginning with the container's
-                // original packet timestamps; seeking to zero drops Matroska's
-                // negative encoder-delay timestamp on the first packet.
-                format = open_format(path)?;
-            }
-            if !supported {
-                // A video file with an audio profile this build cannot decode
-                // still plays silently rather than refusing to open at all.
-                None
-            } else {
-                match AudioTrack::new(*id, params, *time_base, *delay) {
-                    Ok(track) => Some(track),
-                    // A video file with an audio codec this build cannot decode still
-                    // plays silently rather than refusing to open at all.
-                    Err(MediaError::CodecUnavailable { .. }) if video.is_some() => None,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
+        Some((id, params, time_base, delay)) => match AudioTrack::new(*id, params, *time_base, *delay) {
+            Ok(track) => Some(track),
+            // A video file with an audio codec this build cannot decode still
+            // plays silently rather than refusing to open at all.
+            Err(MediaError::CodecUnavailable { .. }) if video.is_some() => None,
+            Err(error) => return Err(error),
+        },
         None => None,
     };
     // Only an audio-only file can show the artwork; a real video has its own
@@ -209,25 +190,6 @@ fn audio_track(
         .or_else(|| tracks.iter().find(matching))?;
     let params = track.codec_params.as_ref()?.audio()?.clone();
     Some((track.id, params, track.time_base.unwrap_or_default(), track.delay))
-}
-
-/// Reads the first AC-3/E-AC-3 packet to check for a tool `filmcraft-ac3`
-/// refuses (E-AC-3 adaptive hybrid transform). The caller reopens the reader
-/// afterwards so playback starts at the beginning.
-fn probe_ac3_supported(format: &mut dyn FormatReader, track_id: u32) -> Result<bool, MediaError> {
-    loop {
-        match format.next_packet() {
-            Ok(Some(packet)) if packet.track_id == track_id => return Ok(audio::ac3_supported(&packet.data)),
-            Ok(Some(_)) => continue,
-            Ok(None) => return Ok(true),
-            Err(error) => {
-                return Err(MediaError::Decode {
-                    codec: "demuxer".to_owned(),
-                    message: error.to_string(),
-                });
-            }
-        }
-    }
 }
 
 /// What the first video packet reveals before playback starts: the frame rate

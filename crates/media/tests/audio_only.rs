@@ -181,6 +181,37 @@ fn an_eac3_5_1_mkv_mixes_to_stereo() {
 }
 
 #[test]
+fn an_eac3_aht_mkv_decodes_with_sound() {
+    // Encoded with the oxideav-ac3 adaptive hybrid transform encoder; the
+    // pure backend must decode AHT rather than skipping the track.
+    let mut media = Media::open(fixture("tone-eac3-aht.mkv")).expect("the AHT E-AC-3 fixture opens");
+    let info = media.info();
+
+    assert!(info.video.is_none(), "the AHT E-AC-3 MKV grew a video stream");
+    let audio = info.audio.expect("an audio stream");
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.rate, 48_000);
+    assert_eq!(audio.channels, 6);
+    let duration = info.duration.expect("a container duration");
+    assert!(
+        duration >= Duration::from_millis(900) && duration <= Duration::from_millis(1100),
+        "{duration:?}"
+    );
+
+    media.start(Size::new(80, 45), true).expect("the decode thread starts");
+    let drained = drain_all(&media);
+
+    assert_eq!(drained.samples % 2, 0, "stereo samples come in pairs");
+    let frames = drained.samples / 2;
+    assert!((45_600..=50_400).contains(&frames), "{frames} frames of audio");
+    assert!(
+        drained.peak > 0.001,
+        "the decoded AHT audio is silent: peak {}",
+        drained.peak
+    );
+}
+
+#[test]
 fn an_ac3_stereo_mkv_plays_as_stereo() {
     let mut media = Media::open(fixture("tone-ac3.mkv")).expect("the AC-3 fixture opens");
     let info = media.info();

@@ -23,7 +23,8 @@ The backend depends on these crates, pinned in the workspace's `Cargo.lock`:
 | `pic-scale` | resizing to the layout target | BSD-3-Clause OR Apache-2.0 |
 | `rubato` | audio resampling to 48 kHz | MIT OR Apache-2.0 |
 | `opus-decoder` | Opus decoding | MIT OR Apache-2.0 |
-| `filmcraft-ac3` | AC-3/E-AC-3 decoding | MIT OR Apache-2.0 |
+| `oxideav-ac3` | AC-3/E-AC-3 decoding including adaptive hybrid transform | MIT |
+| `oxideav-core` | codec types used by `oxideav-ac3` | MIT |
 | `lofty` | embedded cover and tag reading | MIT OR Apache-2.0 |
 | `image` | embedded JPEG/PNG cover decoding | MIT OR Apache-2.0 |
 

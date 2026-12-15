@@ -23,42 +23,15 @@ const MAX_FLUSH_CHUNKS: usize = 32;
 enum Decoder {
     Symphonia(Box<dyn AudioDecoder>),
     Opus(Box<opus_decoder::OpusDecoder>),
-    Ac3(Box<filmcraft_ac3::Decoder>),
+    Ac3(Box<dyn oxideav_core::Decoder>),
 }
 
 struct DecodedAudio {
+    pts: i64,
     frames: usize,
     sample_rate: u32,
     channels: usize,
     interleaved: Vec<f32>,
-}
-
-/// Whether the AC-3/E-AC-3 frames in `data` are a profile this decoder
-/// supports. `filmcraft-ac3` reports refused tools (E-AC-3 adaptive hybrid
-/// transform and enhanced coupling) only from `decode`; a video file skips
-/// such a track at open so the picture still plays.
-pub(crate) fn ac3_supported(data: &[u8]) -> bool {
-    let mut decoder = filmcraft_ac3::Decoder::new();
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let Ok(header) = filmcraft_ac3::parse_header(&data[offset..]) else {
-            return true;
-        };
-        let Some(end) = offset.checked_add(header.frame_bytes) else {
-            return true;
-        };
-        if header.frame_bytes == 0 || end > data.len() {
-            return true;
-        }
-        match decoder.decode(&data[offset..end]) {
-            Ok(_) => offset = end,
-            Err(filmcraft_ac3::Error::Unsupported(_)) => return false,
-            // A malformed or partial packet is left to the playback path to
-            // report; only an explicit unsupported tool makes us skip a track.
-            Err(_) => return true,
-        }
-    }
-    true
 }
 
 pub(crate) struct AudioTrack {
@@ -137,7 +110,24 @@ impl AudioTrack {
                     codec: codec.to_owned(),
                     message: "the stream did not name a channel layout".to_owned(),
                 })?;
-            (Decoder::Ac3(Box::new(filmcraft_ac3::Decoder::new())), rate, channels)
+            let codec_id = if params.codec == audio_known::CODEC_ID_EAC3 {
+                "eac3"
+            } else {
+                "ac3"
+            };
+            let mut decoder_params = oxideav_core::CodecParameters::audio(oxideav_core::CodecId::new(codec_id));
+            decoder_params.channels = Some(2);
+            decoder_params.sample_format = Some(oxideav_core::SampleFormat::F32);
+            let decoder = if params.codec == audio_known::CODEC_ID_EAC3 {
+                oxideav_ac3::decoder::make_eac3_decoder(&decoder_params)
+            } else {
+                oxideav_ac3::decoder::make_decoder(&decoder_params)
+            }
+            .map_err(|error| MediaError::Decoder {
+                codec: codec.to_owned(),
+                message: error.to_string(),
+            })?;
+            (Decoder::Ac3(decoder), rate, channels)
         } else {
             let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -213,12 +203,15 @@ impl AudioTrack {
     }
 
     pub(crate) fn send_packet(&mut self, packet: &Packet, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
-        let Some(decoded) = self.decode_packet(packet)? else {
-            return Ok(());
-        };
+        for decoded in self.decode_packet(packet)? {
+            self.push_decoded(decoded, queue)?;
+        }
+        Ok(())
+    }
 
+    fn push_decoded(&mut self, decoded: DecodedAudio, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
         if self.timeline_base.is_none() {
-            let raw = packet.pts.get();
+            let raw = decoded.pts;
             let pts = if raw < 0 {
                 rescale_nanos(
                     -raw,
@@ -245,38 +238,53 @@ impl AudioTrack {
         self.process_pending(queue, None)
     }
 
-    fn decode_packet(&mut self, packet: &Packet) -> Result<Option<DecodedAudio>, MediaError> {
+    fn decode_packet(&mut self, packet: &Packet) -> Result<Vec<DecodedAudio>, MediaError> {
+        let pts = packet.pts.get();
+        let codec = self.codec;
+        let source_rate = self.source_rate;
+        let time_base_numer = i64::from(self.time_base.numer.get());
+        let time_base_denom = i64::from(self.time_base.denom.get());
         match &mut self.decoder {
             Decoder::Symphonia(decoder) => {
                 let decoded = match decoder.decode(packet) {
                     Ok(decoded) => decoded,
-                    Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => return Ok(None),
-                    Err(SymphoniaError::ResetRequired) => return Ok(None),
+                    Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => return Ok(Vec::new()),
+                    Err(SymphoniaError::ResetRequired) => return Ok(Vec::new()),
                     Err(error) => {
                         return Err(MediaError::Decode {
-                            codec: self.codec.to_owned(),
+                            codec: codec.to_owned(),
                             message: error.to_string(),
                         });
                     }
                 };
                 let frames = decoded.frames();
                 if frames == 0 {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let sample_rate = decoded.spec().rate();
                 let channel_count = decoded.spec().channels().count();
                 let mut interleaved = Vec::new();
                 decoded.copy_to_vec_interleaved::<f32>(&mut interleaved);
-                Ok(Some(DecodedAudio {
+                Ok(vec![DecodedAudio {
+                    pts,
                     frames,
                     sample_rate,
                     channels: channel_count,
                     interleaved,
-                }))
+                }])
             }
             Decoder::Ac3(decoder) => {
-                let data: &[u8] = &packet.data;
-                decode_ac3(data, decoder, self.source_rate, self.codec)
+                let oxide_packet = oxideav_core::Packet::new(
+                    0,
+                    oxideav_core::TimeBase::new(time_base_numer, time_base_denom),
+                    packet.data.to_vec(),
+                )
+                .with_pts(pts);
+                decoder.send_packet(&oxide_packet).map_err(|error| MediaError::Decode {
+                    codec: codec.to_owned(),
+                    message: error.to_string(),
+                })?;
+                drain_ac3(decoder.as_mut(), codec, source_rate, pts)
             }
             Decoder::Opus(decoder) => {
                 let channels = usize::from(self.source_channels);
@@ -285,11 +293,11 @@ impl AudioTrack {
                     decoder
                         .decode_float(&packet.data, &mut pcm, false)
                         .map_err(|error| MediaError::Decode {
-                            codec: self.codec.to_owned(),
+                            codec: codec.to_owned(),
                             message: error.to_string(),
                         })?;
                 if decoded == 0 {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let mut start = 0usize;
                 let pre = self.pre_skip_remaining.min(decoded);
@@ -302,15 +310,16 @@ impl AudioTrack {
                 let end = decoded.saturating_sub(trim_end).max(start);
                 let frames = end - start;
                 if frames == 0 {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let interleaved = pcm[start * channels..end * channels].to_vec();
-                Ok(Some(DecodedAudio {
+                Ok(vec![DecodedAudio {
+                    pts,
                     frames,
                     sample_rate: self.source_rate,
                     channels,
                     interleaved,
-                }))
+                }])
             }
         }
     }
@@ -318,6 +327,21 @@ impl AudioTrack {
     pub(crate) fn finish(&mut self, queue: &mut VecDeque<AudioChunk>) -> Result<(), MediaError> {
         if self.finished {
             return Ok(());
+        }
+        let codec = self.codec;
+        let source_rate = self.source_rate;
+        let flushed = match &mut self.decoder {
+            Decoder::Ac3(decoder) => {
+                decoder.flush().map_err(|error| MediaError::Decode {
+                    codec: codec.to_owned(),
+                    message: error.to_string(),
+                })?;
+                drain_ac3(decoder.as_mut(), codec, source_rate, 0)?
+            }
+            _ => Vec::new(),
+        };
+        for decoded in flushed {
+            self.push_decoded(decoded, queue)?;
         }
         self.finished = true;
         let Some(state) = self.resampler.as_mut() else {
@@ -357,7 +381,9 @@ impl AudioTrack {
         match &mut self.decoder {
             Decoder::Symphonia(decoder) => decoder.reset(),
             Decoder::Opus(decoder) => decoder.reset(),
-            Decoder::Ac3(decoder) => decoder.reset(),
+            Decoder::Ac3(decoder) => {
+                let _ = decoder.reset();
+            }
         }
         self.resampler = None;
         self.pending.clear();
@@ -545,170 +571,64 @@ fn push_stereo(pending: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
     }
 }
 
-fn decode_ac3(
-    data: &[u8],
-    decoder: &mut filmcraft_ac3::Decoder,
+fn drain_ac3(
+    decoder: &mut dyn oxideav_core::Decoder,
+    codec: &'static str,
     source_rate: u32,
-    codec: &str,
-) -> Result<Option<DecodedAudio>, MediaError> {
+    fallback_pts: i64,
+) -> Result<Vec<DecodedAudio>, MediaError> {
     let decode_error = |message: String| MediaError::Decode {
         codec: codec.to_owned(),
         message,
     };
-    let mut offset = 0usize;
-    let mut frames = 0usize;
-    let mut sample_rate = source_rate;
-    let mut interleaved = Vec::new();
-    while offset < data.len() {
-        let remaining = &data[offset..];
-        let header = filmcraft_ac3::parse_header(remaining).map_err(|error| decode_error(error.to_string()))?;
-        if header.frame_bytes == 0 {
-            return Err(decode_error("zero-length AC-3 syncframe".to_owned()));
-        }
-        if header.frame_bytes > remaining.len() {
-            return Err(decode_error(format!(
-                "truncated AC-3 syncframe: {} bytes claimed, {} available",
-                header.frame_bytes,
-                remaining.len()
-            )));
-        }
-        let frame = &remaining[..header.frame_bytes];
-        let decoded = match decoder.decode(frame) {
-            Ok(decoded) => decoded,
-            // A profile such as E-AC-3 adaptive hybrid transform that can appear
-            // mid-stream is skipped rather than aborting the picture as well.
-            Err(filmcraft_ac3::Error::Unsupported(_)) => {
-                offset += header.frame_bytes;
-                continue;
+    let mut out = Vec::new();
+    loop {
+        match decoder.receive_frame() {
+            Ok(oxideav_core::Frame::Audio(frame)) => {
+                let Some(plane) = frame.data.first() else {
+                    continue;
+                };
+                let (chunks, rest) = plane.as_chunks::<4>();
+                if !rest.is_empty() {
+                    return Err(decode_error(format!(
+                        "AC-3 frame has {} bytes, not a whole number of f32 samples",
+                        plane.len()
+                    )));
+                }
+                let mut interleaved = Vec::with_capacity(chunks.len());
+                for bytes in chunks {
+                    interleaved.push(f32::from_le_bytes(*bytes));
+                }
+                let frames = usize::try_from(frame.samples).unwrap_or(0);
+                if frames == 0 || interleaved.is_empty() {
+                    continue;
+                }
+                if interleaved.len() % frames != 0 {
+                    return Err(decode_error(format!(
+                        "AC-3 frame has {} samples for {} frames",
+                        interleaved.len(),
+                        frames
+                    )));
+                }
+                let channels = interleaved.len() / frames;
+                out.push(DecodedAudio {
+                    pts: frame.pts.unwrap_or(fallback_pts),
+                    frames,
+                    sample_rate: source_rate,
+                    channels,
+                    interleaved,
+                });
             }
+            Ok(oxideav_core::Frame::StreamParams(_)) => continue,
+            Ok(_) => continue,
+            Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
             Err(error) => return Err(decode_error(error.to_string())),
-        };
-        offset += header.frame_bytes;
-        sample_rate = decoded.header.sample_rate;
-        if decoded.channels.is_empty() {
-            // Dependent or non-primary E-AC-3 substreams carry no program
-            // channels in this decoder; the primary substream supplies the
-            // stereo output.
-            continue;
         }
-        let before = interleaved.len();
-        downmix_stereo(&decoded.header, &decoded.channels, &mut interleaved);
-        frames = frames.saturating_add((interleaved.len() - before) / 2);
     }
-    if frames == 0 {
-        return Ok(None);
-    }
-    Ok(Some(DecodedAudio {
-        frames,
-        sample_rate,
-        channels: 2,
-        interleaved,
-    }))
+    Ok(out)
 }
 
-/// Mixes planar WAV-order AC-3 channels to interleaved stereo f32.
-///
-/// Mixing to stereo inherently scales and adds samples; the workspace denies
-/// float arithmetic outside the audio analysis except where the operation is
-/// the point (ADR 004).
-#[allow(clippy::float_arithmetic)]
-fn downmix_stereo(header: &filmcraft_ac3::Header, channels: &[Vec<f32>], out: &mut Vec<f32>) {
-    const SURROUND_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let samples = header.samples();
-    let sample = |channel: usize, index: usize| -> f32 {
-        channels
-            .get(channel)
-            .and_then(|data| data.get(index))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    if header.acmod > 7 || channels.len() != header.channels() || channels.is_empty() {
-        if channels.len() == 1 {
-            for index in 0..samples {
-                let value = sample(0, index).clamp(-1.0, 1.0);
-                out.push(value);
-                out.push(value);
-            }
-        } else {
-            for index in 0..samples {
-                out.push(sample(0, index).clamp(-1.0, 1.0));
-                out.push(sample(1, index).clamp(-1.0, 1.0));
-            }
-        }
-        return;
-    }
-    let lfe = usize::from(header.lfeon);
-    let mut push = |left: f32, right: f32| {
-        out.push(left.clamp(-1.0, 1.0));
-        out.push(right.clamp(-1.0, 1.0));
-    };
-    match header.acmod {
-        // 1/0 mono: [C] (+ LFE).
-        1 => {
-            for index in 0..samples {
-                let centre = sample(0, index);
-                push(centre, centre);
-            }
-        }
-        // 1+1 dual mono or 2/0 stereo: [L, R] (+ LFE).
-        0 | 2 => {
-            for index in 0..samples {
-                push(sample(0, index), sample(1, index));
-            }
-        }
-        // 3/0: [L, R, C] (+ LFE).
-        3 => {
-            for index in 0..samples {
-                let centre = sample(2, index) * SURROUND_GAIN;
-                push(sample(0, index) + centre, sample(1, index) + centre);
-            }
-        }
-        // 2/1: [L, R, S] (+ LFE, placed before S in WAV order).
-        4 => {
-            let surround = 2 + lfe;
-            for index in 0..samples {
-                let side = sample(surround, index) * SURROUND_GAIN;
-                push(sample(0, index) + side, sample(1, index) + side);
-            }
-        }
-        // 3/1: [L, R, C, S] (+ LFE).
-        5 => {
-            let surround = 3 + lfe;
-            for index in 0..samples {
-                let centre = sample(2, index) * SURROUND_GAIN;
-                let side = sample(surround, index) * SURROUND_GAIN;
-                push(sample(0, index) + centre + side, sample(1, index) + centre + side);
-            }
-        }
-        // 2/2: [L, R, Ls, Rs] (+ LFE).
-        6 => {
-            let left_surround = 2 + lfe;
-            let right_surround = 3 + lfe;
-            for index in 0..samples {
-                push(
-                    sample(0, index) + SURROUND_GAIN * sample(left_surround, index),
-                    sample(1, index) + SURROUND_GAIN * sample(right_surround, index),
-                );
-            }
-        }
-        // 3/2: [L, R, C, Ls, Rs] (+ LFE); LFE is omitted from the standard
-        // stereo downmix.
-        7 => {
-            let left_surround = 3 + lfe;
-            let right_surround = 4 + lfe;
-            for index in 0..samples {
-                let centre = sample(2, index) * SURROUND_GAIN;
-                push(
-                    sample(0, index) + centre + SURROUND_GAIN * sample(left_surround, index),
-                    sample(1, index) + centre + SURROUND_GAIN * sample(right_surround, index),
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn audio_codec_name(id: AudioCodecId) -> &'static str {
+fn audio_codec_name(id: AudioCodecId) -> &'static str {
     if id == audio_known::CODEC_ID_AAC {
         "aac"
     } else if id == audio_known::CODEC_ID_MP3 {
@@ -759,70 +679,4 @@ fn frames_between(nanos: u64, target: u64) -> usize {
 fn chunk_nanos(frames: usize) -> u64 {
     let nanos = u128::try_from(frames).unwrap_or(u128::MAX) * 1_000_000_000 / u128::from(SAMPLE_RATE);
     u64::try_from(nanos).unwrap_or(u64::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// MSB-first bit writer for a synthetic E-AC-3 syncframe.
-    struct Bits {
-        bytes: Vec<u8>,
-        bit: usize,
-    }
-
-    impl Bits {
-        fn put(&mut self, bits: u32, value: u32) {
-            for shift in (0..bits).rev() {
-                if self.bit.is_multiple_of(8) {
-                    self.bytes.push(0);
-                }
-                let bit = u8::try_from((value >> shift) & 1).unwrap_or(0);
-                let index = self.bit % 8;
-                if let Some(byte) = self.bytes.last_mut() {
-                    *byte |= bit << (7 - index);
-                }
-                self.bit += 1;
-            }
-        }
-    }
-
-    fn eac3_frame(aht: bool) -> Vec<u8> {
-        let mut w = Bits {
-            bytes: Vec::new(),
-            bit: 0,
-        };
-        w.put(16, 0x0B77); // syncword
-        w.put(2, 0); // strmtyp: independent
-        w.put(3, 0); // substreamid
-        w.put(11, 63); // frmsiz: 64 words
-        w.put(2, 0); // fscod: 48 kHz
-        w.put(2, 3); // numblkscod: six blocks
-        w.put(3, 1); // acmod: mono, so no coupling to parse
-        w.put(1, 0); // lfeon
-        w.put(5, 16); // bsid: E-AC-3
-        w.put(5, 31); // dialnorm
-        w.put(1, 0); // compre
-        w.put(2, 0); // mixmdate, infomdate
-        w.put(1, 0); // addbsie
-        w.put(1, 1); // expstre
-        w.put(1, u32::from(aht)); // ahte
-        w.put(2, 0); // snroffststr
-        w.put(8, 0); // transproce ... spxattene
-        w.put(2, 1); // chexpstr[0] = D15
-        w.put(10, 0); // chexpstr[1..6] = reuse
-        w.put(5, 0); // convexpstr
-        if aht {
-            w.put(1, 1); // chahtinu
-        }
-        let mut bytes = w.bytes;
-        bytes.resize(128, 0);
-        bytes
-    }
-
-    #[test]
-    fn aht_is_detected_from_the_first_packet() {
-        assert!(ac3_supported(&eac3_frame(false)));
-        assert!(!ac3_supported(&eac3_frame(true)));
-    }
 }

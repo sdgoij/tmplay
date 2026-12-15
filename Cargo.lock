@@ -1760,15 +1760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filmcraft-ac3"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d17e68e57e0039be2264551c24f22b622079e43c4ec6d736626348220e98b79"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3430,11 +3421,12 @@ dependencies = [
  "fabric_av1",
  "ffmpeg-next",
  "ffmpeg-sys-next",
- "filmcraft-ac3",
  "frame",
  "image",
  "lofty",
  "opus-decoder",
+ "oxideav-ac3",
+ "oxideav-core",
  "pic-scale",
  "rubato",
  "rust_h265",
@@ -4258,6 +4250,26 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "oxideav-ac3"
+version = "0.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee9b9b189b44ee1934f1166cd69e6bd3be03af0430bb26e46c74395771f1a6d0"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
