@@ -413,7 +413,10 @@ fn run_probe(cli: &Cli) -> Result<(), Failure> {
 
     print!("{}", result.summary());
     media::init()?;
+    #[cfg(feature = "ffmpeg")]
     println!("ffmpeg: {}", media::version());
+    #[cfg(feature = "pure-rust")]
+    println!("media: {}", media::version());
 
     let codecs = media::codecs()
         .iter()

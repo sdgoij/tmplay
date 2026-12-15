@@ -911,21 +911,7 @@ pub fn static_build(target: Option<&str>) -> Result<()> {
         bail!("{} is missing the static FFmpeg prefix", prefix.display());
     }
 
-    let host = util::host_triple()?;
-    if target != host {
-        // Installing an already-installed target is a no-op.
-        let listed = Command::new("rustup")
-            .args(["target", "list", "--installed"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
-        if !listed.lines().any(|line| line.trim() == target) {
-            eprintln!("xtask: installing the {target} standard library");
-            let mut add = Command::new("rustup");
-            add.args(["target", "add", &target]);
-            util::run(&mut add, "rustup target add")?;
-        }
-    }
+    util::ensure_rust_target(&target)?;
 
     let mut build = Command::new(util::cargo());
     build
@@ -994,6 +980,31 @@ mod tests {
             }
         }
         assert!(checked > 0, "no job builds the prefix, so the scan proves nothing");
+    }
+
+    /// The pure-Rust jobs exist to prove the backend builds and archives with
+    /// no FFmpeg tools, prefix or fetch. If one of them starts installing the
+    /// FFmpeg toolchain or asking `xtask` for a prefix, the job stops proving
+    /// that a clean Rust checkout is enough.
+    #[test]
+    fn the_pure_jobs_stay_free_of_ffmpeg() {
+        let text = include_str!("../../.github/workflows/ci.yml");
+        let jobs = job_blocks(text);
+        let mut checked = 0;
+        for (job, body) in &jobs {
+            if job != "pure" && job != "archive_pure" {
+                continue;
+            }
+            checked += 1;
+            let lower = body.to_lowercase();
+            for forbidden in ["ffmpeg", "nasm", "yasm", "meson", "ninja"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "`ci.yml` job `{job}` mentions {forbidden}; it must not use the FFmpeg toolchain"
+                );
+            }
+        }
+        assert_eq!(checked, 2, "expected the `pure` and `archive_pure` jobs in ci.yml");
     }
 
     /// Every recipe that compiles or runs the workspace links the static prefix,

@@ -283,6 +283,60 @@ jobs:
       - name: Run the release suite, ignored cases included
         run: just test-long
 
+  # The pure-Rust backend (ADR 0014) with no FFmpeg tools, prefix or C codec
+  # build. The job runs on every push, pull request and tag beside the FFmpeg
+  # gate, and installs only what GPUI and cpal need to link a Rust binary. It
+  # must never fetch a prefix or install nasm, meson or ninja: its point is that
+  # a clean Rust checkout builds and tests tmplay with ordinary Rust tools.
+  pure:
+    name: Pure Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      # `cpal` links ALSA and GPUI links fontconfig, X11 and Wayland. The
+      # FFmpeg toolchain (nasm, yasm, meson, ninja) is deliberately absent.
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships the GNU hardlink helper under that name. Name the
+      # real linker explicitly so every cargo invocation in this job uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pure
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Run the pure-Rust gate
+        run: just gate-rust
+
   # Everything below is a release, and a release is a tag. `if` on every job
   # keeps a push to `main` from spending five more runners; a manual run builds
   # the archives without publishing them.
@@ -380,7 +434,7 @@ jobs:
 
   archive:
     name: Archive (${{ matrix.os }})
-    needs: [preflight, pin, ffmpeg, gate, long]
+    needs: [preflight, pin, ffmpeg, gate, long, pure]
     # `ffmpeg` is *skipped* whenever the pin already has its prefixes. A skipped
     # dependency skips everything that needs it, whatever the condition says,
     # unless the condition uses a status function -- `!cancelled()` lifts that
@@ -392,6 +446,7 @@ jobs:
       needs.preflight.result == 'success' &&
       needs.gate.result == 'success' &&
       needs.long.result == 'success' &&
+      needs.pure.result == 'success' &&
       (needs.ffmpeg.result == 'success' || needs.ffmpeg.result == 'skipped')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -500,9 +555,102 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The same archive from the pure-Rust backend: no FFmpeg fetch, tools or
+  # licence files, and a `...-pure` name so it sits beside the FFmpeg archive in
+  # the release. It waits for both test suites and the pure gate like `archive`.
+  archive_pure:
+    name: Pure archive (${{ matrix.os }})
+    needs: [preflight, gate, long, pure]
+    if: >-
+      !cancelled() &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') &&
+      needs.preflight.result == 'success' &&
+      needs.gate.result == 'success' &&
+      needs.long.result == 'success' &&
+      needs.pure.result == 'success'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      # The pure archive links no FFmpeg: only cpal's ALSA and GPUI's X11,
+      # Wayland and font packages are needed on Linux.
+      - name: Install the Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Set up the MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # rustc's MSVC lookup can fall back to the first `link.exe` on PATH, and
+      # Git for Windows ships the GNU hardlink helper under that name. Name the
+      # real linker explicitly so every cargo invocation in this job uses it.
+      - name: Point rustc at the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cl = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+          $link = Join-Path (Split-Path $cl) 'link.exe'
+          if (-not (Test-Path $link)) { throw "no MSVC link.exe beside $cl" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pure-${{ matrix.target }}
+      - name: Build and archive the pure-Rust backend
+        shell: bash
+        env:
+          # An empty value tells the task to expect the workspace version.
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: cargo xtask release --pure --target "${{ matrix.target }}" "$TAG"
+      # The archive promises no third-party libraries. `otool` is the check: a
+      # stray dylib is a Homebrew dependency the tarball would not carry.
+      - name: Check the macOS binary needs no third-party libraries
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          exe=target/${{ matrix.target }}/release/tmplay
+          if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/)'; then
+            echo "::error::the archive links a library outside macOS"
+            exit 1
+          fi
+          case ${{ matrix.target }} in
+            aarch64-*) want=arm64 ;;
+            *) want=x86_64 ;;
+          esac
+          got=$(lipo -archs "$exe")
+          if [ "$got" != "$want" ]; then
+            echo "::error::$exe is $got, not $want"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-pure-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish the archives
-    needs: archive
+    needs: [archive, archive_pure]
     # `ffmpeg` is skipped when every prefix is already published, and a skipped
     # dependency skips everything that needs it unless the condition uses a
     # status function. `!cancelled()` lifts that, and naming the archive's
@@ -510,7 +658,8 @@ jobs:
     if: >-
       !cancelled() &&
       startsWith(github.ref, 'refs/tags/v') &&
-      needs.archive.result == 'success'
+      needs.archive.result == 'success' &&
+      needs.archive_pure.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The only job that needs to write, and the only one that gets to.

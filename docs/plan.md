@@ -918,6 +918,7 @@ docs/
   adr/                     decisions that constrain future code
 packaging/
   NOTICE.md                release notices and FFmpeg terms
+  NOTICE-pure.md           release notices for the pure-Rust backend
 .agents/skills/            proven procedures
 ```
 
@@ -1479,10 +1480,18 @@ Landed:
   unsupported audio codec (DTS in `av/unsupported-audio.mkv`) opens video-only
   in the pure build instead of failing.
 
-#### Phase 3 — release and CI
+#### Phase 3 — release and CI (landed)
 
-- A CI job that builds and tests the pure backend with no FFmpeg tools or
-  prefix, release archives for the pure build, and licensing/notice updates.
+- `--probe` prints `media: pure-rust (no FFmpeg)` under the pure backend and
+  keeps `ffmpeg: libavformat ...` under the FFmpeg build; `codecs:` reports the
+  backend's table.
+- `just gate-rust` lints and tests the whole workspace through the pure backend
+  (`clippy-rust`/`test-rust --workspace`) and builds `tmplay`; the `pure` CI
+  matrix runs it on all four platforms with no FFmpeg tools, prefix or fetch.
+- `cargo xtask release --pure` / `just release-rust` builds the pure archive
+  `tmplay-<version>-<target>-pure`, with `packaging/NOTICE-pure.md` staged as
+  `NOTICE.md` and no FFmpeg/dav1d licence files; the `archive_pure` CI job
+  produces it for every target, and `publish` requires both archive jobs.
 
 #### Risks
 

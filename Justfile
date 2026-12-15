@@ -83,14 +83,14 @@ build-rust:
 
 # Lint the pure-Rust backend build with warnings as errors.
 clippy-rust:
-    {{cargo}} clippy -p media --all-targets --no-default-features --features pure-rust -- -D warnings
+    {{cargo}} clippy --workspace --all-targets --no-default-features --features pure-rust -- -D warnings
 
-# The media crate's suite through the pure-Rust backend.
+# The workspace suite through the pure-Rust backend.
 test-rust:
-    {{cargo}} test -p media --no-default-features --features pure-rust
+    {{cargo}} test --workspace --no-default-features --features pure-rust
 
 # Gate for the pure-Rust backend slice.
-gate-rust: fmt clippy-rust deny test-rust
+gate-rust: fmt clippy-rust deny test-rust build-rust
 
 # The real audio device smoke test. Needs an output device, so it is opt-in and
 # never part of the gate or `test-long`.
@@ -121,9 +121,15 @@ doc: _ffmpeg
 # Build an archive for a target. The tag must be `tmplay --version` or a
 # pre-release of it, such as `v0.1.0-preview.1`. The archive links the static
 # FFmpeg into the executable. `--target` names another triple, for example the
-# other macOS architecture.
+# other macOS architecture. `--pure` builds the pure-Rust backend instead and
+# names the archive `...-pure`.
 release *args:
     {{xtask}} release {{args}}
+
+# Build a pure-Rust backend archive for a target (ADR 0014); same tag rules as
+# `release`.
+release-rust *args:
+    {{xtask}} release --pure {{args}}
 
 # Build with FFmpeg linked statically for `target` (default: this host): a
 # standalone executable on Linux, Windows and macOS (no DLLs, no distro libav,

@@ -58,7 +58,7 @@ an FFmpeg/C toolchain (ADR 014):
 
 ```sh
 cargo build -p tmplay --no-default-features --features pure-rust
-just test-rust
+just gate-rust   # fmt, clippy, deny, tests and build with no FFmpeg
 ```
 
 It decodes H.264 (8-bit 4:2:0), AV1 (8/10-bit 4:2:0), HEVC (8/10-bit 4:2:0)
@@ -68,13 +68,15 @@ Matroska HDR metadata, and decodes AAC/MP3/FLAC/Vorbis/PCM/Opus/AC-3/E-AC-3
 audio (with stereo downmix for multichannel AC-3) and embedded cover art into
 the same pipeline. A video file with an unsupported audio codec plays silently
 in the pure build; the FFmpeg build remains the default and covers the full
-codec matrix.
+codec matrix. Releases attach a pure archive beside the FFmpeg one, named
+`tmplay-<version>-<target>-pure`, and CI tests this backend on every platform
+without installing FFmpeg tools or fetching a prefix.
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:
 
 ```sh
-just probe   # tmplay --probe: protocol, features, size, linked FFmpeg
+just probe   # tmplay --probe: protocol, features, size, media backend
 just demo    # animated colour bars, scan line and progress bar
 just gui crates/media/fixtures/av/av.mp4   # the same decoder in a GPUI window (ADR 010)
 just play crates/media/fixtures/av/av.mp4
@@ -111,7 +113,7 @@ to stderr after the screen is restored: frames shown, frames dropped, bytes
 written, and encode and write time.
 
 The probe prints the detected protocol, the confirmed features, the cell and
-pixel sizes, which query supplied them, the linked FFmpeg versions, which
+pixel sizes, which query supplied them, the media backend and its versions, which
 decoders are available, the audio output devices, the video area a picture
 would get, and whether tmux was detected. Run it
 directly in the terminal; a pipe is refused because there is no terminal to
@@ -232,6 +234,7 @@ just gui FILE    # play in a window instead of a terminal
 just test-long   # release, --include-ignored (needs a terminal host)
 just static-fetch           # install the published static FFmpeg prefix
 cargo xtask release v0.1.0  # build, check --version, write dist/
+just release-rust v0.1.0    # the same archive from the pure-Rust backend
 ```
 
 Building links one FFmpeg: the pinned static build (ADR 003). The workspace
@@ -318,11 +321,14 @@ object files and static libraries used for the build on request, so a modified
 FFmpeg can be relinked. Apple's system frameworks are still loaded
 dynamically; macOS provides no static libSystem.
 
-`cargo xtask release [--target <triple>]` packages the binary, `LICENSE.md`,
-`README.md` and the notices, and refuses to write an archive unless the tag is
-`tmplay --version` or a pre-release of it (`v0.1.0-preview.1` packages a
-`tmplay 0.1.0`). Static linkage is the only linkage, so every archive ships no
-libraries. `--target` names another triple, which is how one Intel runner
-writes both macOS archives; a cross-built archive is named after its target and
-its version is checked against `Cargo.toml`, since the binary cannot run on the
-builder.
+`cargo xtask release [--target <triple>] [--pure]` packages the binary,
+`LICENSE.md`, `README.md` and the notices, and refuses to write an archive
+unless the tag is `tmplay --version` or a pre-release of it (`v0.1.0-preview.1`
+packages a `tmplay 0.1.0`). Static linkage is the only linkage, so every archive
+ships no libraries. `--target` names another triple, which is how one Intel
+runner writes both macOS archives; a cross-built archive is named after its
+target and its version is checked against `Cargo.toml`, since the binary cannot
+run on the builder. `--pure` (or `just release-rust`) builds the pure-Rust
+backend with no FFmpeg prefix, carries
+[`packaging/NOTICE-pure.md`](packaging/NOTICE-pure.md) instead of the FFmpeg
+notice and licence files, and names the archive `...-<target>-pure`.

@@ -29,7 +29,13 @@ fn the_probe_names_the_codecs_the_audio_and_the_video_area() {
 
     assert!(status.success(), "probe failed: {output}");
     assert!(output.contains("protocol: kitty"), "no protocol: {output}");
+    #[cfg(feature = "ffmpeg")]
     assert!(output.contains("ffmpeg: libavformat"), "no FFmpeg line: {output}");
+    #[cfg(feature = "pure-rust")]
+    assert!(
+        output.contains("media: pure-rust (no FFmpeg)"),
+        "no pure-Rust backend line: {output}"
+    );
     assert!(output.contains("codecs: h264=yes"), "no codec list: {output}");
     assert!(output.contains("aac=yes"), "AAC missing: {output}");
     assert!(output.contains("audio:"), "no audio line: {output}");

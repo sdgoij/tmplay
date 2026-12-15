@@ -26,6 +26,9 @@ enum Task {
     Release {
         #[arg(long)]
         target: Option<String>,
+        /// Build the pure-Rust backend (no FFmpeg prefix or FFmpeg licences).
+        #[arg(long)]
+        pure: bool,
         /// The tag; the workspace version or a pre-release of it.
         tag: Option<String>,
     },
@@ -63,7 +66,7 @@ fn main() -> Result<()> {
     std::env::set_current_dir(util::root())?;
     match cli.task {
         Task::Static { target } => ffmpeg::static_build(target.as_deref()),
-        Task::Release { target, tag } => release::run(target, tag),
+        Task::Release { target, pure, tag } => release::run(target, tag, pure),
         Task::Ffmpeg { command } => match command {
             Ffmpeg::Resolve { target } => ffmpeg::resolve(target.as_deref()),
             Ffmpeg::Prefix { target } => ffmpeg::prefix(target.as_deref()),

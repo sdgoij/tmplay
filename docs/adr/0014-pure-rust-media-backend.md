@@ -1,6 +1,6 @@
 # ADR 014 — A pure-Rust media backend behind a build-time feature
 
-- Status: Accepted (Phases 0–2 landed; Phase 3 open)
+- Status: Accepted (Phases 0–3 landed)
 - Date: 2026-12-14
 - Related: ADR 003 (in-process FFmpeg), ADR 004 (audio master clock), ADR 009 (dav1d), ADR 013 (window byte order)
 
@@ -56,6 +56,7 @@ Feature forwarding keeps the choice at the binary:
 | `cargo build -p tmplay` | linked FFmpeg (unchanged) |
 | `cargo build -p tmplay --no-default-features --features pure-rust` | pure Rust, no FFmpeg, no C toolchain |
 | `just build-rust` / `just test-rust` / `just gate-rust` | the pure recipes |
+| `just release-rust` / `cargo xtask release --pure` | a pure archive named `...-pure` |
 
 `playback`, `gpui-player` and `tmplay` each gain `default = ["ffmpeg"]`,
 `ffmpeg` and `pure-rust` features forwarding to `media`; their `media`
@@ -131,10 +132,20 @@ Proven and tested through the existing `Media` API:
   backends in `media/tests/decode.rs`.
 
 The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
-Deferred to later phases:
 
-1. **Phase 3**: `--probe`/`codecs`/`version` wording per backend, a CI job that
-   builds the pure backend without FFmpeg, and release archives.
+### Phase 3 scope (this change)
+
+- `--probe` names the pure backend (`media: pure-rust (no FFmpeg)`) while the
+  FFmpeg build keeps its `ffmpeg: libavformat ...` line; `codecs:` reports the
+  pure codec table.
+- `just gate-rust` lints and tests the whole workspace through the pure backend
+  and builds `tmplay`, and the `pure` CI job runs it on all four platforms with
+  no FFmpeg tools, prefix or fetch.
+- `cargo xtask release --pure` (with `just release-rust`) builds the pure
+  archive named `tmplay-<version>-<target>-pure`, stages
+  `packaging/NOTICE-pure.md` as `NOTICE.md` with no FFmpeg or dav1d licence
+  files, and `archive_pure` produces it per target. `publish` uploads both the
+  FFmpeg and pure archives only when both archive jobs succeeded.
 
 ## Consequences
 
@@ -162,7 +173,9 @@ Deferred to later phases:
   MIT/Apache-2.0, `yuv` and `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and
   `opus-decoder` MIT/Apache-2.0, `filmcraft-ac3` MIT/Apache-2.0 (only
   dependency `thiserror`), `lofty` MIT/Apache-2.0; all are already
-  permitted by `deny.toml`.
+  permitted by `deny.toml`. A pure archive travels with
+  `packaging/NOTICE-pure.md` staged as `NOTICE.md`, naming those crates and
+  their licences instead of FFmpeg's and dav1d's.
 - Unsupported audio in a pure-build video file is skipped rather than failing
   the open; E-AC-3 Atmos dependent substreams are skipped while the primary
   substream plays. Downmix is fixed at stereo (LFE omitted, no user-selectable

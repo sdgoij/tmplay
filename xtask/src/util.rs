@@ -39,6 +39,26 @@ pub fn host_os() -> &'static str {
     env::consts::OS
 }
 
+/// Install the standard library for a cross target when rustup does not have
+/// it yet. A host target is a no-op.
+pub fn ensure_rust_target(target: &str) -> Result<()> {
+    if target == host_triple()? {
+        return Ok(());
+    }
+    let listed = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    if listed.lines().any(|line| line.trim() == target) {
+        return Ok(());
+    }
+    eprintln!("xtask: installing the {target} standard library");
+    let mut add = Command::new("rustup");
+    add.args(["target", "add", target]);
+    run(&mut add, "rustup target add")
+}
+
 /// The cargo that launched this task, or a `cargo` on `PATH`.
 pub fn cargo() -> PathBuf {
     env::var_os("CARGO").map_or_else(|| PathBuf::from("cargo"), PathBuf::from)
