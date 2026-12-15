@@ -134,6 +134,12 @@ there as before, while redirected output (`tmplay --version > out.txt`) keeps
 the redirected handle. The same icon is set on the X11 window; Wayland reads
 it from the desktop entry named `tmplay`.
 
+Launching tmplay with no file, by clicking the app bundle, AppImage entry or
+Windows executable, opens an empty window with a drop target instead of
+exiting. Dropping a media file, directory or playlist onto the window starts
+it. A media file opened through the app bundle's document types starts
+straight in the window.
+
 ## Where it will run
 
 The kitty graphics protocol is implemented by kitty, Ghostty, WezTerm, Konsole,

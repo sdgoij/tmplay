@@ -1379,7 +1379,9 @@ Status: the flag table, the window flag parity and the post-open exit code
 are landed; the README documents the flags the window takes and rejects. The
 app icon is drawn by `crates/icon`: GPUI gets it on X11, the Windows build
 embeds it as resource id 1, and the Windows binary is a GUI-subsystem
-executable that attaches to the parent console for terminal playback.
+executable that attaches to the parent console for terminal playback. A
+launch with no file opens an empty window that accepts dropped media paths
+instead of exiting before the window is shown.
 
 #### Tests
 

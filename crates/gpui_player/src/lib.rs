@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Size};
 use gpui::{
-    App, AsyncApp, Bounds, ClickEvent, Context, CursorStyle, Decorations, FocusHandle, ImageSource, KeyDownEvent,
-    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render, RenderImage, ResizeEdge,
-    ScrollDelta, ScrollEvent, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img,
-    prelude::*, px, rgba, size,
+    App, AsyncApp, Bounds, ClickEvent, Context, CursorStyle, Decorations, ExternalPaths, FocusHandle, ImageSource,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, Render,
+    RenderImage, ResizeEdge, ScrollDelta, ScrollEvent, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, img, prelude::*, px, rgba, size,
 };
 use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
 use player::status;
@@ -241,6 +241,32 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
 fn window_icon() -> Option<Arc<image::RgbaImage>> {
     let side = u32::try_from(tmplay_icon::SIZE).ok()?;
     image::RgbaImage::from_raw(side, side, tmplay_icon::rgba(tmplay_icon::SIZE)).map(Arc::new)
+}
+
+/// Expands dropped paths into the queue the window plays: a directory walks
+/// like the command line does, playlists expand, and files stand alone.
+fn expand_dropped(paths: &[PathBuf], shuffle: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    for path in paths {
+        match playback::queue::queue(
+            path,
+            playback::queue::Options {
+                depth: None,
+                shuffle: false,
+            },
+        ) {
+            Ok(queue) => {
+                files.extend(queue.files);
+                warnings.extend(queue.warnings);
+            }
+            Err(error) => warnings.push(error.to_string()),
+        }
+    }
+    if shuffle {
+        playback::shuffle(&mut files);
+    }
+    (files, warnings)
 }
 
 /// The window size for a picture: the largest rectangle with its aspect that
@@ -710,6 +736,32 @@ impl Player {
     /// missing file or codec is reported to the caller rather than in the tick
     /// loop.
     fn load(files: Vec<PathBuf>, options: Options, mut device: playback::Device) -> Result<Opened, Error> {
+        if files.is_empty() {
+            // A double-clicked app opens a window with a drop target rather
+            // than failing before it is shown.
+            let picture = Size::new(960, 540);
+            return Ok(Opened {
+                core: None,
+                files: Vec::new(),
+                index: 0,
+                looping: options.looping,
+                shuffle: options.shuffle,
+                muted: options.muted,
+                start: options.start,
+                device,
+                content: picture,
+                title: SharedString::from("tmplay"),
+                picture,
+                target: picture,
+                visual: None,
+                fps: options.fps,
+                viz: options.viz,
+                fit: options.fit,
+                max_pixels: options.max_pixels,
+                osd: options.osd,
+                stats: options.stats,
+            });
+        }
         let item = open_item(
             &files,
             0,
@@ -958,6 +1010,60 @@ impl Player {
         cx.notify();
     }
 
+    /// Replaces the queue with paths dropped on the window, including a
+    /// directory or playlist, and starts the first playable item.
+    fn open_dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (files, warnings) = expand_dropped(paths, self.shuffle);
+        for warning in warnings {
+            eprintln!("tmplay: {warning}");
+        }
+        if files.is_empty() {
+            let message = "no playable media in the dropped item".to_owned();
+            if self.core.is_some() {
+                self.notice = Some(message);
+            } else {
+                self.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(core) = self.core.take() {
+            self.device.restore(core.into_sink());
+        }
+        let plan = StartPlan {
+            content: Some(self.content),
+            fit: self.fit,
+            max_pixels: self.max_pixels,
+            muted: self.muted,
+            start: self.start.take(),
+            viz: self.viz,
+            fps: self.fps,
+        };
+        match open_item(&files, 0, plan, &mut self.device, Duration::ZERO) {
+            Ok(item) => {
+                self.files = files;
+                self.error = None;
+                self.notice = None;
+                self.install(item);
+                if let Some(sink) = self.error_sink.as_ref()
+                    && let Ok(mut slot) = sink.lock()
+                {
+                    *slot = None;
+                }
+                cx.notify();
+            }
+            Err(Error::Media(error)) => {
+                self.files.clear();
+                self.index = 0;
+                self.fail(error);
+                cx.notify();
+            }
+        }
+    }
+
     /// Moves to another item for an explicit key; a media error is shown in
     /// place of the picture and stops the window.
     fn navigate(&mut self, departure: Departure, cx: &mut Context<Self>) {
@@ -1046,6 +1152,34 @@ impl Render for Player {
                         .text_sm()
                         .text_color(gpui::white())
                         .child(SharedString::from(message.clone())),
+                )
+                .into_any_element(),
+            None if self.core.is_none() => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(gpui::rgb(0x101822))
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0x22d3ee))
+                        .child("tmplay"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(gpui::rgb(0xe8e8e8))
+                        .child("Drop a video or audio file here"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(gpui::rgb(0x9ca3af))
+                        .child("or run: tmplay <file>"),
                 )
                 .into_any_element(),
             None => match &self.frame {
@@ -1179,6 +1313,9 @@ impl Render for Player {
             .track_focus(&focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(&event.keystroke, window, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.open_dropped(paths.paths(), cx);
             }))
             .child(body);
 
@@ -1546,6 +1683,29 @@ mod tests {
     #[test]
     fn a_path_without_a_name_is_the_whole_title() {
         assert_eq!(title_for(Path::new("/")).as_ref(), "/");
+    }
+
+    #[test]
+    fn a_dropped_file_becomes_a_queue() {
+        let (files, warnings) = expand_dropped(&[PathBuf::from(AV)], false);
+        assert_eq!(files, vec![PathBuf::from(AV)]);
+        assert!(warnings.is_empty());
+
+        let (empty, warnings) = expand_dropped(&[], true);
+        assert!(empty.is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn an_empty_queue_opens_an_empty_player() {
+        let device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
+        let opened = match Player::load(Vec::new(), Options::default(), device) {
+            Ok(opened) => opened,
+            Err(error) => panic!("the empty window failed to load: {error}"),
+        };
+        assert!(opened.core.is_none());
+        assert!(opened.files.is_empty());
+        assert_eq!(opened.title.as_ref(), "tmplay");
     }
 
     #[test]

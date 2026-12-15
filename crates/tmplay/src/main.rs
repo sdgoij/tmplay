@@ -51,8 +51,7 @@ mod console;
 #[command(
     name = "tmplay",
     version,
-    about = "Play media in a terminal with the kitty graphics protocol",
-    group = clap::ArgGroup::new("mode").required(true).args(["demo", "probe", "file"])
+    about = "Play media in a terminal with the kitty graphics protocol"
 )]
 struct Cli {
     /// The media file, playlist, or directory to play.
@@ -404,7 +403,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
     if let Some(file) = cli.file.clone() {
         return run_file(&cli, &command_line_path(file));
     }
-    Err(Failure::new(2, "no file to play"))
+    // A launch from Finder, an AppImage menu entry or a double-click has no
+    // file argument: open the window with its drop target instead of exiting.
+    if cli.terminal || (at_a_terminal() && !cli.gui) {
+        return Err(Failure::new(2, "no file to play"));
+    }
+    if !a_window_is_possible() {
+        return Err(Failure::new(
+            1,
+            "no display for a window; pass a file to play in this terminal",
+        ));
+    }
+    run_gui(&cli, None)
 }
 
 fn run_probe(cli: &Cli) -> Result<(), Failure> {
@@ -612,7 +622,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         ));
     }
     if mode(cli.gui, cli.terminal, at_a_terminal(), window_possible) == Mode::Window {
-        return run_gui(cli, path);
+        return run_gui(cli, Some(path));
     }
     require_terminal()?;
     let fallback = terminal_size()?;
@@ -1618,19 +1628,26 @@ fn command_line_path(path: PathBuf) -> PathBuf {
     path
 }
 
-fn run_gui(cli: &Cli, path: &Path) -> Result<(), Failure> {
+fn run_gui(cli: &Cli, path: Option<&Path>) -> Result<(), Failure> {
     use gpui_player::Options as PlayerOptions;
     use playback::queue::Options as QueueOptions;
 
     // The window takes the same queue as the terminal, so a directory walks the
-    // same way and a playlist expands the same way.
-    let Queue { files, warnings } = queue(
-        path,
-        QueueOptions {
-            depth: cli.depth,
-            shuffle: cli.shuffle,
-        },
-    )?;
+    // same way and a playlist expands the same way. No path is the empty
+    // window that accepts dropped files.
+    let (files, warnings) = match path {
+        Some(path) => {
+            let Queue { files, warnings } = queue(
+                path,
+                QueueOptions {
+                    depth: cli.depth,
+                    shuffle: cli.shuffle,
+                },
+            )?;
+            (files, warnings)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
     for warning in warnings {
         eprintln!("tmplay: {warning}");
     }
@@ -1893,8 +1910,11 @@ mod tests {
     }
 
     #[test]
-    fn a_mode_is_required() {
-        assert!(Cli::try_parse_from(["tmplay"]).is_err());
+    fn no_file_opens_the_empty_window() {
+        let cli = Cli::try_parse_from(["tmplay"]).expect("an empty launch");
+        assert!(cli.file.is_none());
+        assert!(!cli.demo);
+        assert!(!cli.probe);
     }
 
     #[test]
