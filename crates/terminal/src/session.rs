@@ -77,18 +77,30 @@ mod console {
         mode | ENABLE_VIRTUAL_TERMINAL_INPUT
     }
 
-    /// Adds the VT-input bit and remembers the mode it found. Call it before
-    /// crossterm's raw mode, so the saved mode is the console's original one.
-    pub fn enable() -> io::Result<()> {
+    /// Remembers the mode the console had before raw mode. Call it before
+    /// crossterm changes the mode, so the saved mode is the console's original
+    /// one.
+    pub fn save() -> io::Result<()> {
         let console = ConsoleMode::from(Handle::new(HandleType::InputHandle)?);
         let mode = console.mode()?;
-        console.set_mode(with_vt_input(mode))?;
         // The first enable owns the saved mode; a nested enable keeps the
         // outer one, which is the mode a restore must return to.
         if SAVED.load(Ordering::Relaxed) == NONE {
             SAVED.store(mode, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Adds the VT-input bit to the current (already raw) mode.
+    ///
+    /// This runs after crossterm's raw mode on purpose. Some consoles report a
+    /// legacy mode with `ECHO_INPUT` set and `LINE_INPUT` clear; crossterm
+    /// clears both, while adding the VT bit to the original combination makes
+    /// `SetConsoleMode` fail with `ERROR_INVALID_PARAMETER` (os error 87).
+    pub fn add_vt_input() -> io::Result<()> {
+        let console = ConsoleMode::from(Handle::new(HandleType::InputHandle)?);
+        let mode = console.mode()?;
+        console.set_mode(with_vt_input(mode))
     }
 
     /// Puts the saved mode back, dropping the VT-input bit with it.
@@ -108,20 +120,35 @@ mod console {
 /// failure leaves neither half applied.
 #[cfg(windows)]
 fn enable_raw() -> Result<(), SessionError> {
-    // Set the bit first so the mode saved for the restore is the console's
-    // original one; crossterm's raw mode then clears line, echo and processed
-    // input and keeps the bit.
-    console::enable().map_err(SessionError::Io)?;
+    console::save().map_err(|error| context("save console mode", error))?;
     if let Err(error) = terminal::enable_raw_mode() {
         console::restore();
-        return Err(SessionError::Io(error));
+        return Err(SessionError::Io(context("enable raw mode", error)));
+    }
+    if let Err(error) = console::add_vt_input() {
+        if error.kind() == io::ErrorKind::InvalidInput || error.raw_os_error() == Some(87) {
+            // A console that refuses the VT-input bit can still play with
+            // crossterm's raw mode; the arrow keys will not arrive as CSI
+            // sequences, but character keys still work.
+            eprintln!("tmplay: this console refused virtual-terminal input ({error}); arrow keys may not work");
+            return Ok(());
+        }
+        let _ = terminal::disable_raw_mode();
+        console::restore();
+        return Err(SessionError::Io(context("enable VT input", error)));
     }
     Ok(())
 }
 
+/// Adds the step to an I/O error while keeping its kind, so a failure says
+/// which console call was refused.
+fn context(step: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{step}: {error}"))
+}
+
 #[cfg(not(windows))]
 fn enable_raw() -> Result<(), SessionError> {
-    terminal::enable_raw_mode().map_err(SessionError::Io)
+    terminal::enable_raw_mode().map_err(|error| SessionError::Io(context("enable raw mode", error)))
 }
 
 /// Raw mode without the alternate screen. The probe uses this because it only
@@ -192,7 +219,7 @@ impl Session {
         let mut stdout = io::stdout();
         if let Err(error) = stdout.write_all(bytes).and_then(|_| stdout.flush()) {
             drop(raw);
-            return Err(SessionError::Io(error));
+            return Err(SessionError::Io(context("enter screen", error)));
         }
         Ok(Self {
             raw,
@@ -231,7 +258,7 @@ impl Drop for Session {
 /// The current text-area size in cells. Pixel fields stay empty until the probe
 /// answers `CSI 14 t` or `CSI 16 t`.
 pub fn size() -> Result<TerminalSize, SessionError> {
-    let (columns, rows) = terminal::size().map_err(SessionError::Io)?;
+    let (columns, rows) = terminal::size().map_err(|error| context("terminal size", error))?;
     Ok(TerminalSize::cells(columns.into(), rows.into()))
 }
 
@@ -294,5 +321,12 @@ mod tests {
             with_vt_input(ENABLE_VIRTUAL_TERMINAL_INPUT),
             ENABLE_VIRTUAL_TERMINAL_INPUT
         );
+    }
+
+    #[test]
+    fn an_io_failure_keeps_its_step_and_kind() {
+        let error = context("enable raw mode", io::Error::new(io::ErrorKind::InvalidInput, "boom"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "enable raw mode: boom");
     }
 }
