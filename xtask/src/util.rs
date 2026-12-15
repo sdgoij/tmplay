@@ -116,9 +116,7 @@ pub fn with_msvc_tools(command: &mut Command) {
         return;
     }
     if let Some(environment) = msvc_environment() {
-        for (name, value) in environment {
-            command.env(name, value);
-        }
+        merge_environment(command, environment);
     }
     let Some(dir) = find_on_path("cl").and_then(|compiler| compiler.parent().map(Path::to_path_buf)) else {
         return;
@@ -128,6 +126,22 @@ pub fn with_msvc_tools(command: &mut Command) {
     entries.extend(env::split_paths(&existing).filter(|path| !path.as_os_str().is_empty()));
     if let Ok(path) = env::join_paths(entries) {
         command.env("PATH", path);
+    }
+}
+
+/// Applies the variables vcvars printed without overwriting one the caller set
+/// explicitly: cargo's `[env]` can leak into the xtask process and from there
+/// into vcvars' inherited `set` output.
+fn merge_environment(command: &mut Command, environment: &[(OsString, OsString)]) {
+    let explicit: Vec<OsString> = command
+        .get_envs()
+        .filter_map(|(name, value)| value.map(|_| name.to_os_string()))
+        .collect();
+    for (name, value) in environment {
+        if explicit.iter().any(|explicit| explicit.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        command.env(name, value);
     }
 }
 
@@ -300,5 +314,28 @@ mod tests {
             .collect();
         assert_eq!(names, ["INCLUDE", "LIB"]);
         assert_eq!(environment[1].1, OsString::from("C:\\SDK\\lib;D:\\other"));
+    }
+
+    #[test]
+    fn an_explicit_command_environment_wins_over_vcvars() {
+        let mut command = Command::new("cargo");
+        command.env("FFMPEG_DIR", "runner-temp/prefix");
+        merge_environment(
+            &mut command,
+            &[
+                (
+                    OsString::from("FFMPEG_DIR"),
+                    OsString::from("target/ffmpeg-static/prefix"),
+                ),
+                (OsString::from("INCLUDE"), OsString::from("C:\\SDK\\include")),
+            ],
+        );
+
+        let values: Vec<(String, String)> = command
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned())))
+            .collect();
+        assert!(values.contains(&("FFMPEG_DIR".to_owned(), "runner-temp/prefix".to_owned())));
+        assert!(values.contains(&("INCLUDE".to_owned(), "C:\\SDK\\include".to_owned())));
     }
 }

@@ -818,7 +818,7 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     let mut tar = Command::new(util::tar());
     tar.arg("-xzf").arg(&asset).arg("-C").arg(&unpack);
     util::run(&mut tar, "tar")?;
-    let staged = unpack.join("prefix");
+    let staged = staged_prefix_dir(&unpack, &target);
     if !ready(&staged) {
         bail!("{} did not contain lib/{}", id.asset, lib_name());
     }
@@ -832,6 +832,18 @@ pub fn fetch(target: Option<&str>) -> Result<()> {
     relink(&id, false)?;
     eprintln!("xtask: installed {} at {}", id.tag, prefix.display());
     Ok(())
+}
+
+/// The prefix directory inside a packed archive. A host build packs `prefix`;
+/// a cross build's cache lives in `prefix-<target>`, and `pack` archives that
+/// directory under its own name.
+fn staged_prefix_dir(unpack: &Path, target: &str) -> PathBuf {
+    let host = unpack.join("prefix");
+    if ready(&host) {
+        host
+    } else {
+        unpack.join(format!("prefix-{target}"))
+    }
 }
 
 /// Reports what the prefix needs on this host and which of it is missing.
@@ -950,6 +962,29 @@ mod tests {
 
         assert!(dav1d_ready(&dir, "aaa"), "the staged revision is current");
         assert!(!dav1d_ready(&dir, "bbb"), "another revision rebuilds");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cross_target_archive_unpacks_its_own_prefix_directory() {
+        let dir = env::temp_dir().join(format!("tmplay-fetch-unpack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = "aarch64-apple-darwin";
+        let staged = dir.join(format!("prefix-{target}"));
+        fs::create_dir_all(staged.join("lib")).expect("a lib directory");
+        fs::create_dir_all(staged.join("include").join("libavutil")).expect("an include directory");
+        fs::write(staged.join("lib").join(lib_name()), b"").expect("an archive");
+        fs::write(staged.join("include").join("libavutil").join("avutil.h"), b"").expect("a header");
+
+        assert_eq!(staged_prefix_dir(&dir, target), staged);
+
+        let host = dir.join("prefix");
+        fs::create_dir_all(host.join("lib")).expect("a lib directory");
+        fs::create_dir_all(host.join("include").join("libavutil")).expect("an include directory");
+        fs::write(host.join("lib").join(lib_name()), b"").expect("an archive");
+        fs::write(host.join("include").join("libavutil").join("avutil.h"), b"").expect("a header");
+        assert_eq!(staged_prefix_dir(&dir, target), host);
 
         let _ = fs::remove_dir_all(&dir);
     }

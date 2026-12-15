@@ -186,18 +186,36 @@ fn make_dmg(dist: &Path, stage: &Path, name: &str) -> Result<PathBuf> {
     add_applications_link(stage)?;
     let archive = archive_file_name(name, TargetOs::MacOs);
     let path = dist.join(&archive);
-    if path.exists() {
-        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    let mut failure = String::new();
+    for attempt in 1..=2 {
+        if path.exists() {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        let output = Command::new("hdiutil")
+            .args(["create", "-volname", "tmplay", "-srcfolder"])
+            .arg(stage)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&path)
+            .output()
+            .context("running hdiutil")?;
+        if output.status.success() {
+            util::remove_dir(stage)?;
+            return Ok(path);
+        }
+        failure = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        if attempt == 1 {
+            eprintln!(
+                "xtask: hdiutil failed ({}): {}; retrying",
+                output.status,
+                failure.trim()
+            );
+        }
     }
-    let mut hdiutil = Command::new("hdiutil");
-    hdiutil
-        .args(["create", "-quiet", "-volname", "tmplay", "-srcfolder"])
-        .arg(stage)
-        .args(["-ov", "-format", "UDZO"])
-        .arg(&path);
-    util::run(&mut hdiutil, "hdiutil")?;
-    util::remove_dir(stage)?;
-    Ok(path)
+    bail!("hdiutil failed: {}", failure.trim());
 }
 
 #[cfg(unix)]
