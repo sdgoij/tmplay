@@ -341,9 +341,11 @@ backend with no FFmpeg prefix, carries
 [`packaging/NOTICE-pure.md`](packaging/NOTICE-pure.md) instead of the FFmpeg
 notice and licence files, and names the archive `...-<target>-pure`.
 
-On Windows the archive is a zip of `tmplay.exe`. On macOS the tar.gz holds
-`tmplay.app`, with its `Info.plist`, media document types and `AppIcon.icns`
-compiled from the drawn icon by `iconutil` (ADR 015). On Linux the tar.gz sits
-beside `tmplay-<version>-<target>.AppImage` when `appimagetool` is available
-(`APPIMAGETOOL` or `PATH`); CI's Linux archive jobs download it, and the
-AppImage carries the same desktop entry and 256×256 PNG drawn from the icon.
+On Windows the archive is a zip of `tmplay.exe`. On macOS the release is
+`tmplay-<version>-<target>.dmg`, holding `tmplay.app` beside an `Applications`
+shortcut; the bundle carries its `Info.plist`, media document types and
+`AppIcon.icns` compiled from the drawn icon by `iconutil` (ADR 015). On Linux
+the tar.gz sits beside `tmplay-<version>-<target>.AppImage` when `appimagetool`
+is available (`APPIMAGETOOL` or `PATH`); CI's Linux archive jobs download it,
+and the AppImage carries the same desktop entry and 256×256 PNG drawn from the
+icon.

@@ -1,4 +1,4 @@
-# ADR 015 — macOS ships a `.app` bundle and Linux an AppImage
+# ADR 015 — macOS ships a `.app` bundle in a `.dmg` and Linux an AppImage
 
 - Status: Accepted
 - Date: 2026-12-15
@@ -21,14 +21,15 @@ copy or a binary asset.
 
 ## Decision
 
-1. **macOS archives contain `tmplay.app`.** `cargo xtask release` stages the
-   executable at `tmplay.app/Contents/MacOS/tmplay`, writes `Info.plist`
-   (identifier `io.github.sdgoij.tmplay`, media document types, `APPL`, minimum
-   macOS 11, `NSHighResolutionCapable`) and compiles `AppIcon.icns` from the ten
-   `.iconset` PNGs (16–1024 with `@2x` pairs) rendered by
-   `tmplay-icon::png` with `iconutil`. It ad-hoc signs the bundle when
-   `codesign` is available; a signing refusal is a warning, not a failure. The
-   existing `tmplay-<version>-<target>.tar.gz` wraps the bundle and notices.
+1. **macOS releases are a `tmplay-<version>-<target>.dmg`.** `cargo xtask
+   release` stages the executable at `tmplay.app/Contents/MacOS/tmplay`, writes
+   `Info.plist` (identifier `io.github.sdgoij.tmplay`, media document types,
+   `APPL`, minimum macOS 11, `NSHighResolutionCapable`) and compiles
+   `AppIcon.icns` from the ten `.iconset` PNGs (16–1024 with `@2x` pairs)
+   rendered by `tmplay-icon::png` with `iconutil`. It ad-hoc signs the bundle
+   when `codesign` is available; a signing refusal is a warning, not a failure.
+   `hdiutil create -format UDZO` wraps the bundle, the notices and an
+   `Applications` shortcut into the disk image and removes the staging tree.
 2. **Linux releases also build `tmplay-<version>-<target>.AppImage`.** The
    AppImage is assembled from the same staged tree: `usr/bin/tmplay`, the
    desktop entry in `packaging/linux/tmplay.desktop` (also at the AppDir root),
@@ -51,7 +52,7 @@ copy or a binary asset.
 Positive:
 
 - Finder shows a real app with its own icon and media file associations; a
-  user drags the bundle out of the tar or runs it in place.
+  user mounts the disk image and drags the bundle onto Applications.
 - A Linux user downloads one executable that carries the desktop entry and
   icon and runs without installing.
 - The same drawing feeds the Windows resource, the X11 icon, the macOS `.icns`
@@ -60,8 +61,9 @@ Positive:
 
 Negative:
 
-- `iconutil`, `codesign` and `appimagetool` are packaging-time tools; the
-  first two ship with macOS, and `appimagetool` is a downloaded tool in CI.
+- `iconutil`, `codesign`, `hdiutil` and `appimagetool` are packaging-time
+  tools; the first three ship with macOS, and `appimagetool` is a downloaded
+  tool in CI.
 - The AppImage is not built on a developer host without `appimagetool`; the
   tarball remains complete.
 - The bundle is ad-hoc signed only; Gatekeeper still requires a Developer ID
@@ -74,6 +76,6 @@ Negative:
 | Alternative | Why not |
 |---|---|
 | Commit an `.icns` and PNG icons | Binary assets with no readable source and a second copy of the drawing |
-| A macOS `.dmg` with an Applications shortcut | Useful, but the request is the `.app`; a tar of the bundle is the minimal change and the existing archive name stays |
+| A tar of the `.app` bundle | Not the macOS install gesture and it loses the drag-to-Applications shortcut; `hdiutil` is one call in the release task |
 | `linuxdeploy` | The AppDir is already staged; appimagetool alone is fewer moving parts |
 | Fail the release when `appimagetool` is missing | A contributor's host without the tool must still produce the tarball; CI provides it for tags |

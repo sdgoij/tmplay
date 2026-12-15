@@ -7,9 +7,10 @@
 //! both can be published from one tag.
 //!
 //! Windows stages a zip of the executable. macOS stages a `tmplay.app` bundle
-//! (Info.plist, `AppIcon.icns` from the drawn icon, and the executable) inside
-//! the tar.gz. Linux stages the tar.gz and, when `appimagetool` is available,
-//! a single-file AppImage built from the same tree and icon (ADR 0015).
+//! (Info.plist, `AppIcon.icns` from the drawn icon, and the executable) with an
+//! Applications shortcut in a `.dmg`. Linux stages the tar.gz and, when
+//! `appimagetool` is available, a single-file AppImage built from the same tree
+//! and icon (ADR 0015).
 
 use crate::{ffmpeg, util};
 use anyhow::{Context, Result, bail};
@@ -116,25 +117,16 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
         }
     }
 
-    // Windows' `bsdtar` writes a zip with `-a`; GNU tar cannot, and reads a
-    // drive letter as a remote host, so `util::tar` gives platform paths.
-    let (archive, flag) = if target_os == TargetOs::Windows {
-        (format!("{name}.zip"), "-a")
-    } else {
-        (format!("{name}.tar.gz"), "-czf")
+    let archive = match target_os {
+        TargetOs::Windows => archive_with_bsdtar(&dist, &name)?,
+        TargetOs::MacOs => {
+            let path = make_dmg(&dist, &stage, &name)?;
+            path.file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        }
+        TargetOs::Linux => archive_with_tar(&dist, &name)?,
     };
-    let path = dist.join(&archive);
-    if path.exists() {
-        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-    }
-    let mut tar = Command::new(util::tar());
-    if flag == "-a" {
-        tar.arg("-a").arg("-c").arg("-f").arg(&path);
-    } else {
-        tar.arg("-czf").arg(&path);
-    }
-    tar.arg("-C").arg(&dist).arg(&name);
-    util::run(&mut tar, "tar")?;
 
     println!("release: {archive}");
 
@@ -148,6 +140,75 @@ pub fn run(target: Option<String>, tag: Option<String>, pure: bool) -> Result<()
         println!("release: {file}");
     }
     Ok(())
+}
+
+/// The archive format for a target; the macOS disk image is made by
+/// `hdiutil`, not `tar`.
+fn archive_file_name(name: &str, target: TargetOs) -> String {
+    match target {
+        TargetOs::Windows => format!("{name}.zip"),
+        TargetOs::MacOs => format!("{name}.dmg"),
+        TargetOs::Linux => format!("{name}.tar.gz"),
+    }
+}
+
+/// Windows' `bsdtar` writes a zip with `-a`.
+fn archive_with_bsdtar(dist: &Path, name: &str) -> Result<String> {
+    let archive = archive_file_name(name, TargetOs::Windows);
+    let path = dist.join(&archive);
+    if path.exists() {
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    let mut tar = Command::new(util::tar());
+    tar.arg("-a").arg("-c").arg("-f").arg(&path);
+    tar.arg("-C").arg(dist).arg(name);
+    util::run(&mut tar, "tar")?;
+    Ok(archive)
+}
+
+/// GNU tar writes the Unix tarballs.
+fn archive_with_tar(dist: &Path, name: &str) -> Result<String> {
+    let archive = archive_file_name(name, TargetOs::Linux);
+    let path = dist.join(&archive);
+    if path.exists() {
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    let mut tar = Command::new(util::tar());
+    tar.arg("-czf").arg(&path);
+    tar.arg("-C").arg(dist).arg(name);
+    util::run(&mut tar, "tar")?;
+    Ok(archive)
+}
+
+/// Builds the macOS disk image from the staged bundle, adds the Applications
+/// shortcut a user drags onto, and removes the staging directory.
+fn make_dmg(dist: &Path, stage: &Path, name: &str) -> Result<PathBuf> {
+    add_applications_link(stage)?;
+    let archive = archive_file_name(name, TargetOs::MacOs);
+    let path = dist.join(&archive);
+    if path.exists() {
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    let mut hdiutil = Command::new("hdiutil");
+    hdiutil
+        .args(["create", "-quiet", "-volname", "tmplay", "-srcfolder"])
+        .arg(stage)
+        .args(["-ov", "-format", "UDZO"])
+        .arg(&path);
+    util::run(&mut hdiutil, "hdiutil")?;
+    util::remove_dir(stage)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn add_applications_link(stage: &Path) -> Result<()> {
+    std::os::unix::fs::symlink("/Applications", stage.join("Applications"))
+        .with_context(|| format!("linking Applications in {}", stage.display()))
+}
+
+#[cfg(not(unix))]
+fn add_applications_link(_stage: &Path) -> Result<()> {
+    bail!("a macOS disk image can only be built on a Unix host")
 }
 
 /// The staging directory and archive stem; the pure build carries a `-pure`
@@ -465,6 +526,16 @@ mod tests {
         assert_eq!(target_os("x86_64-apple-darwin"), TargetOs::MacOs);
         assert_eq!(target_os("aarch64-apple-darwin"), TargetOs::MacOs);
         assert_eq!(target_os("x86_64-pc-windows-msvc"), TargetOs::Windows);
+    }
+
+    #[test]
+    fn each_target_names_its_archive_format() {
+        assert_eq!(
+            archive_file_name("tmplay-0.1.0", TargetOs::Linux),
+            "tmplay-0.1.0.tar.gz"
+        );
+        assert_eq!(archive_file_name("tmplay-0.1.0", TargetOs::MacOs), "tmplay-0.1.0.dmg");
+        assert_eq!(archive_file_name("tmplay-0.1.0", TargetOs::Windows), "tmplay-0.1.0.zip");
     }
 
     #[test]
