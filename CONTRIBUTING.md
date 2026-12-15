@@ -250,6 +250,7 @@ writing one.
 | `xtask/` | Build automation behind `cargo xtask`: the pinned static FFmpeg (`ffmpeg-source.pin`, `ffmpeg build|pack|publish|fetch`) with its vendored dav1d (`dav1d-source.pin`), `static`, `release`, `workflows` and `doctor`. Building the prefix needs a C toolchain plus `python3`, `meson`, `ninja` and `pkg-config` (and `nasm` for x86_64); `cargo xtask doctor` names what the host is missing. `.cargo/config.toml` aliases the command and names the prefix |
 | `packaging/` | Release notices for both archives: the FFmpeg licence terms and relinking statement (`NOTICE.md`) and the pure-Rust media crate notices (`NOTICE-pure.md`) |
 | `crates/frame` | Integer geometry, pixel frames, scaling |
+| `crates/icon` | The drawn app icon (RGBA pixels and the Windows ICO encoder), shared by the window and the Windows build script |
 | `crates/kitty` | The graphics-protocol encoder |
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
 | `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures; either stream may be absent |

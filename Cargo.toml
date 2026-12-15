@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/frame",
+    "crates/icon",
     "crates/kitty",
     "crates/terminal",
     "crates/player",
@@ -42,6 +43,7 @@ publish = false
 # give them working code (ADR 001).
 [workspace.dependencies]
 frame = { path = "crates/frame" }
+tmplay-icon = { path = "crates/icon" }
 kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
@@ -77,6 +79,16 @@ crossterm_winapi = "0.9"
 # Dev-only: the end-to-end PTY harness and its error type.
 portable-pty = "0.9"
 anyhow = "1"
+
+# Windows resources: the executable icon embedded by `crates/tmplay/build.rs`.
+embed-resource = "3"
+
+# Windows console attachment for the GUI-subsystem binary.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 # `xtask` hashes the packed and downloaded FFmpeg prefix. `sha2` is
 # Apache-2.0/MIT and is the build automation's only dependency the player does

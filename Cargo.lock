@@ -2245,6 +2245,7 @@ dependencies = [
  "media",
  "playback",
  "player",
+ "tmplay-icon",
 ]
 
 [[package]]
@@ -6151,6 +6152,7 @@ version = "0.1.0"
 dependencies = [
  "audio",
  "clap",
+ "embed-resource",
  "frame",
  "gpui-player",
  "kitty",
@@ -6159,7 +6161,13 @@ dependencies = [
  "player",
  "terminal",
  "testkit",
+ "tmplay-icon",
+ "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "tmplay-icon"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"

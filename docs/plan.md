@@ -903,6 +903,7 @@ than relinking r1's objects.
 Cargo.toml                 workspace, ring, lints, profiles
 crates/
   frame/                   integer geometry, frames, scaling          (M0)
+  icon/                    drawn app icon and Windows ICO resource    (M10)
   kitty/                   graphics-protocol encoder                 (M0)
   terminal/                tty session, probes, input, reply parser  (M1, done)
   media/                   decoder port, FFmpeg demux/decode thread      (M3–M4, done)
@@ -1371,7 +1372,10 @@ file mid-queue shows the message and closes with the terminal's code; the
 README, ADRs and skill describe what is there.
 
 Status: the flag table, the window flag parity and the post-open exit code
-are landed; the README documents the flags the window takes and rejects.
+are landed; the README documents the flags the window takes and rejects. The
+app icon is drawn by `crates/icon`: GPUI gets it on X11, the Windows build
+embeds it as resource id 1, and the Windows binary is a GUI-subsystem
+executable that attaches to the parent console for terminal playback.
 
 #### Tests
 

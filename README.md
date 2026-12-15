@@ -26,6 +26,7 @@ implemented:
 | Crate | State | What it owns |
 |---|---|---|
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
+| `crates/icon` | implemented | The drawn app icon: integer geometry to RGBA pixels and the Windows ICO encoder |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
@@ -125,6 +126,13 @@ Windows PowerShell 5.1 mangles a quoted argument that ends in `\`: the
 backslash is consumed and a `"` reaches the program. tmplay drops one trailing
 `"` (a Windows file name cannot contain one), so a tab-completed directory
 path, which often ends with a separator, plays without editing.
+
+On Windows the executable is a GUI-subsystem application with the drawn icon
+embedded as its resource: double-clicking a file opens the window without a
+console window. Launched from a terminal it attaches to that console and plays
+there as before, while redirected output (`tmplay --version > out.txt`) keeps
+the redirected handle. The same icon is set on the X11 window; Wayland reads
+it from the desktop entry named `tmplay`.
 
 ## Where it will run
 

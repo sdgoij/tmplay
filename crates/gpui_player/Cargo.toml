@@ -23,6 +23,7 @@ image = "0.25"
 media = { workspace = true, default-features = false }
 playback = { workspace = true, default-features = false }
 player.workspace = true
+tmplay-icon.workspace = true
 
 [lints]
 workspace = true

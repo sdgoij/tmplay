@@ -184,6 +184,11 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
                     title: Some(title.clone()),
                     ..Default::default()
                 }),
+                // X11 takes the drawn icon directly; on Wayland the app id
+                // names the desktop entry, and the Windows executable carries
+                // the same drawing as its embedded icon resource.
+                icon: window_icon(),
+                app_id: Some("tmplay".to_owned()),
                 // A player's cadence is the stream's, whether or not it has
                 // focus; do not fall to GPUI's default 30 fps while inactive.
                 inactive_frame_interval: None,
@@ -229,6 +234,13 @@ pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
         return Err(error);
     }
     Ok(())
+}
+
+/// The drawn window icon as GPUI's image buffer; `None` only if the pixel
+/// count disagrees with the size, which the icon crate makes impossible.
+fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    let side = u32::try_from(tmplay_icon::SIZE).ok()?;
+    image::RgbaImage::from_raw(side, side, tmplay_icon::rgba(tmplay_icon::SIZE)).map(Arc::new)
 }
 
 /// The window size for a picture: the largest rectangle with its aspect that
@@ -1327,6 +1339,14 @@ mod tests {
 
     fn action(source: &'static str) -> Option<Action> {
         action_for(&keystroke(source))
+    }
+
+    #[test]
+    fn the_window_icon_is_drawn_at_the_icon_size() {
+        let Some(icon) = window_icon() else {
+            panic!("the drawn icon is not a valid image");
+        };
+        assert_eq!(icon.dimensions(), (tmplay_icon::SIZE as u32, tmplay_icon::SIZE as u32,));
     }
 
     #[test]

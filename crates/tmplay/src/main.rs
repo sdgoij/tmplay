@@ -6,6 +6,12 @@
 //! move between them. `--demo` renders the test
 //! pattern and `--probe` prints the terminal's answers; all three share the
 //! same session, capability query and renderer.
+//!
+//! On Windows the binary is a GUI-subsystem application so a double-click opens
+//! the window without a console; launched from a prompt it attaches to the
+//! parent console for the terminal path (`console::attach_parent`).
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -37,6 +43,9 @@ use terminal::capabilities::Protocol;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
 use terminal::probe::{MAX_PROBE_TIMEOUT, probe};
 use terminal::session::{Options as SessionOptions, RawMode, Session, install_panic_hook, size as terminal_size};
+
+#[cfg(windows)]
+mod console;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -374,6 +383,8 @@ fn fraction_nanos(fraction: &str) -> Result<u32, String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    console::attach_parent();
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {

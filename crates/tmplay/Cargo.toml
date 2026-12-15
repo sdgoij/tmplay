@@ -26,5 +26,12 @@ terminal.workspace = true
 [dev-dependencies]
 testkit.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource.workspace = true
+tmplay-icon.workspace = true
+
 [lints]
 workspace = true

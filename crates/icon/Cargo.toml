@@ -1,0 +1,13 @@
+[package]
+name = "tmplay-icon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The tmplay icon's pixels, drawn rather than shipped"
+
+[dependencies]
+
+[lints]
+workspace = true
