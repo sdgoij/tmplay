@@ -43,7 +43,10 @@ the crate into a backend-agnostic core and two engines:
   decodes through `filmcraft-ac3` with a WAV-order stereo downmix (mono/stereo
   copied, centre and surrounds at 0.707, LFE omitted) while skipping
   non-primary E-AC-3 dependent substreams. A video file whose audio codec this
-  build cannot decode opens video-only instead of failing. Attached cover
+  build cannot decode opens video-only instead of failing; AC-3/E-AC-3 streams
+  are probed at open so a profile such as E-AC-3 adaptive hybrid transform
+  skips the audio track the same way (an audio-only file still returns
+  `CodecUnavailable`). Attached cover
   art is read with `lofty` and decoded with `image`. H.264 B-pictures are
   reordered by POC in a small display-order buffer while carrying each packet's
   timestamp; HEVC parameter sets come from the `hvcC` record and VP9's bit depth
@@ -177,9 +180,10 @@ The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
   `packaging/NOTICE-pure.md` staged as `NOTICE.md`, naming those crates and
   their licences instead of FFmpeg's and dav1d's.
 - Unsupported audio in a pure-build video file is skipped rather than failing
-  the open; E-AC-3 Atmos dependent substreams are skipped while the primary
-  substream plays. Downmix is fixed at stereo (LFE omitted, no user-selectable
-  layout).
+  the open; E-AC-3 adaptive hybrid transform is detected from the first audio
+  packet and unsupported frames that appear mid-stream are skipped too. E-AC-3
+  Atmos dependent substreams are skipped while the primary substream plays.
+  Downmix is fixed at stereo (LFE omitted, no user-selectable layout).
 
 ## Alternatives considered
 

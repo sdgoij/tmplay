@@ -33,6 +33,34 @@ struct DecodedAudio {
     interleaved: Vec<f32>,
 }
 
+/// Whether the AC-3/E-AC-3 frames in `data` are a profile this decoder
+/// supports. `filmcraft-ac3` reports refused tools (E-AC-3 adaptive hybrid
+/// transform and enhanced coupling) only from `decode`; a video file skips
+/// such a track at open so the picture still plays.
+pub(crate) fn ac3_supported(data: &[u8]) -> bool {
+    let mut decoder = filmcraft_ac3::Decoder::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let Ok(header) = filmcraft_ac3::parse_header(&data[offset..]) else {
+            return true;
+        };
+        let Some(end) = offset.checked_add(header.frame_bytes) else {
+            return true;
+        };
+        if header.frame_bytes == 0 || end > data.len() {
+            return true;
+        }
+        match decoder.decode(&data[offset..end]) {
+            Ok(_) => offset = end,
+            Err(filmcraft_ac3::Error::Unsupported(_)) => return false,
+            // A malformed or partial packet is left to the playback path to
+            // report; only an explicit unsupported tool makes us skip a track.
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
 pub(crate) struct AudioTrack {
     pub track_id: u32,
     codec: &'static str,
@@ -545,7 +573,16 @@ fn decode_ac3(
             )));
         }
         let frame = &remaining[..header.frame_bytes];
-        let decoded = decoder.decode(frame).map_err(|error| decode_error(error.to_string()))?;
+        let decoded = match decoder.decode(frame) {
+            Ok(decoded) => decoded,
+            // A profile such as E-AC-3 adaptive hybrid transform that can appear
+            // mid-stream is skipped rather than aborting the picture as well.
+            Err(filmcraft_ac3::Error::Unsupported(_)) => {
+                offset += header.frame_bytes;
+                continue;
+            }
+            Err(error) => return Err(decode_error(error.to_string())),
+        };
         offset += header.frame_bytes;
         sample_rate = decoded.header.sample_rate;
         if decoded.channels.is_empty() {
@@ -671,7 +708,7 @@ fn downmix_stereo(header: &filmcraft_ac3::Header, channels: &[Vec<f32>], out: &m
     }
 }
 
-fn audio_codec_name(id: AudioCodecId) -> &'static str {
+pub(crate) fn audio_codec_name(id: AudioCodecId) -> &'static str {
     if id == audio_known::CODEC_ID_AAC {
         "aac"
     } else if id == audio_known::CODEC_ID_MP3 {
@@ -722,4 +759,70 @@ fn frames_between(nanos: u64, target: u64) -> usize {
 fn chunk_nanos(frames: usize) -> u64 {
     let nanos = u128::try_from(frames).unwrap_or(u128::MAX) * 1_000_000_000 / u128::from(SAMPLE_RATE);
     u64::try_from(nanos).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MSB-first bit writer for a synthetic E-AC-3 syncframe.
+    struct Bits {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+
+    impl Bits {
+        fn put(&mut self, bits: u32, value: u32) {
+            for shift in (0..bits).rev() {
+                if self.bit.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let bit = u8::try_from((value >> shift) & 1).unwrap_or(0);
+                let index = self.bit % 8;
+                if let Some(byte) = self.bytes.last_mut() {
+                    *byte |= bit << (7 - index);
+                }
+                self.bit += 1;
+            }
+        }
+    }
+
+    fn eac3_frame(aht: bool) -> Vec<u8> {
+        let mut w = Bits {
+            bytes: Vec::new(),
+            bit: 0,
+        };
+        w.put(16, 0x0B77); // syncword
+        w.put(2, 0); // strmtyp: independent
+        w.put(3, 0); // substreamid
+        w.put(11, 63); // frmsiz: 64 words
+        w.put(2, 0); // fscod: 48 kHz
+        w.put(2, 3); // numblkscod: six blocks
+        w.put(3, 1); // acmod: mono, so no coupling to parse
+        w.put(1, 0); // lfeon
+        w.put(5, 16); // bsid: E-AC-3
+        w.put(5, 31); // dialnorm
+        w.put(1, 0); // compre
+        w.put(2, 0); // mixmdate, infomdate
+        w.put(1, 0); // addbsie
+        w.put(1, 1); // expstre
+        w.put(1, u32::from(aht)); // ahte
+        w.put(2, 0); // snroffststr
+        w.put(8, 0); // transproce ... spxattene
+        w.put(2, 1); // chexpstr[0] = D15
+        w.put(10, 0); // chexpstr[1..6] = reuse
+        w.put(5, 0); // convexpstr
+        if aht {
+            w.put(1, 1); // chahtinu
+        }
+        let mut bytes = w.bytes;
+        bytes.resize(128, 0);
+        bytes
+    }
+
+    #[test]
+    fn aht_is_detected_from_the_first_packet() {
+        assert!(ac3_supported(&eac3_frame(false)));
+        assert!(!ac3_supported(&eac3_frame(true)));
+    }
 }

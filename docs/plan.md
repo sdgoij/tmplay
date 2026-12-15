@@ -1487,8 +1487,9 @@ Landed:
 - AC-3/E-AC-3 decode through `filmcraft-ac3` with stereo downmix (mono through
   5.1, LFE omitted, dependent E-AC-3 substreams skipped); `tone-ac3.mkv` and
   `tone-eac3.mkv` cover audio-only playback, and a video file with an
-  unsupported audio codec (DTS in `av/unsupported-audio.mkv`) opens video-only
-  in the pure build instead of failing.
+  unsupported audio codec (DTS in `av/unsupported-audio.mkv`) or an E-AC-3
+  adaptive hybrid transform profile opens video-only in the pure build instead
+  of failing.
 
 #### Phase 3 — release and CI (landed)
 
