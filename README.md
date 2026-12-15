@@ -20,7 +20,7 @@ rectangle.
 
 ## Status
 
-`0.1.0` is the first full release. Every crate the playback layers depend on is
+`0.2.0` is the current release. Every crate the playback layers depend on is
 implemented:
 
 | Crate | State | What it owns |
