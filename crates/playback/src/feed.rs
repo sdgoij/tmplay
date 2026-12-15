@@ -549,7 +549,12 @@ mod tests {
         let mut feed = Feed::new(Some(Box::new(sink)), false, true);
         let media = open();
 
-        pump(&mut feed, &media, &mut master, |feed| feed.buffered() > Duration::ZERO);
+        // The pure backend's FFT resampler ramps up from zero, so its first
+        // chunk can be below the analyser's floor; stop when a band answers
+        // rather than as soon as the ring holds anything.
+        pump(&mut feed, &media, &mut master, |feed| {
+            feed.analysis().0.iter().any(|&band| band > 0)
+        });
 
         let (bands, _) = feed.analysis();
         assert!(bands.iter().any(|&band| band > 0), "the sine reached the analyser");
