@@ -2,9 +2,9 @@
 //!
 //! Symphonia demuxes the container, `rusty_h264`, `rust_h265`, `fabric_av1`
 //! and `rusty_vp9` decode the video packets (H.264, HEVC, AV1 and VP9),
-//! Symphonia decodes most audio, `opus-decoder` handles Opus,
-//! `oxideav-ac3` decodes AC-3/E-AC-3 (including E-AC-3 adaptive hybrid
-//! transform) and downmixes it to stereo,
+//! Symphonia decodes most audio, `rusty_aac` decodes AAC (mono through 7.1),
+//! `opus-decoder` handles Opus, `oxideav-ac3` decodes AC-3/E-AC-3 (including
+//! E-AC-3 adaptive hybrid transform) and downmixes it to stereo,
 //! `yuv`/`pic-scale` convert and resize pictures, and `rubato` resamples audio
 //! to the device rate. Container metadata that Symphonia drops (Matroska
 //! colour, MP4 rotation) is read directly. No C toolchain or FFmpeg library is

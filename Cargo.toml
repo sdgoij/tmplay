@@ -160,6 +160,9 @@ opus-decoder = "0.1"
 # pure-Rust oxideav-core, bytemuck, serde_json and thiserror crates).
 oxideav-ac3 = "0.0.13"
 oxideav-core = "0.1"
+# Pure-Rust AAC decoder with multichannel and PCE layouts; Symphonia's AAC
+# decoder rejects more than two channels (Apache-2.0).
+rusty_aac = "2.3"
 lofty = "0.26"
 
 # Test-only.

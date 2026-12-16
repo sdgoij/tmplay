@@ -24,6 +24,10 @@ enum Decoder {
     Symphonia(Box<dyn AudioDecoder>),
     Opus(Box<opus_decoder::OpusDecoder>),
     Ac3(Box<dyn oxideav_core::Decoder>),
+    Aac {
+        decoder: Box<rusty_aac::AacDecoder>,
+        config: Option<Box<rusty_aac::config::StreamConfig>>,
+    },
 }
 
 struct DecodedAudio {
@@ -74,6 +78,7 @@ impl AudioTrack {
         let codec = audio_codec_name(params.codec);
         let is_opus = params.codec == audio_known::CODEC_ID_OPUS;
         let is_ac3 = params.codec == audio_known::CODEC_ID_AC3 || params.codec == audio_known::CODEC_ID_EAC3;
+        let is_aac = params.codec == audio_known::CODEC_ID_AAC;
         let (decoder, source_rate, channels) = if is_opus {
             let rate = params
                 .sample_rate
@@ -128,6 +133,19 @@ impl AudioTrack {
                 message: error.to_string(),
             })?;
             (Decoder::Ac3(decoder), rate, channels)
+        } else if is_aac {
+            let (config, rate, channels) = aac_config(params, codec)?;
+            let decoder = config.as_ref().map_or_else(rusty_aac::AacDecoder::new, |config| {
+                rusty_aac::AacDecoder::with_stream_config(config.clone())
+            });
+            (
+                Decoder::Aac {
+                    decoder: Box::new(decoder),
+                    config: config.map(Box::new),
+                },
+                rate,
+                channels,
+            )
         } else {
             let decoder = symphonia::default::get_codecs()
                 .make_audio_decoder(params, &AudioDecoderOptions::default())
@@ -286,6 +304,28 @@ impl AudioTrack {
                 })?;
                 drain_ac3(decoder.as_mut(), codec, source_rate, pts)
             }
+            Decoder::Aac { decoder, .. } => match decoder.decode(&packet.data, Some(pts)) {
+                Ok(audio) => {
+                    let mut interleaved = Vec::new();
+                    downmix_to_stereo(&audio.samples, usize::from(audio.channels), &mut interleaved);
+                    let frames = interleaved.len() / 2;
+                    if frames == 0 {
+                        return Ok(Vec::new());
+                    }
+                    Ok(vec![DecodedAudio {
+                        pts: audio.pts.unwrap_or(pts),
+                        frames,
+                        sample_rate: audio.sample_rate,
+                        channels: 2,
+                        interleaved,
+                    }])
+                }
+                Err(rusty_aac::Error::Again) | Err(rusty_aac::Error::Eof) => Ok(Vec::new()),
+                Err(error) => Err(MediaError::Decode {
+                    codec: codec.to_owned(),
+                    message: error.to_string(),
+                }),
+            },
             Decoder::Opus(decoder) => {
                 let channels = usize::from(self.source_channels);
                 let mut pcm = vec![0.0f32; opus_decoder::OpusDecoder::MAX_FRAME_SIZE_48K * channels];
@@ -383,6 +423,11 @@ impl AudioTrack {
             Decoder::Opus(decoder) => decoder.reset(),
             Decoder::Ac3(decoder) => {
                 let _ = decoder.reset();
+            }
+            Decoder::Aac { decoder, config } => {
+                **decoder = config.as_ref().map_or_else(rusty_aac::AacDecoder::new, |config| {
+                    rusty_aac::AacDecoder::with_stream_config((**config).clone())
+                });
             }
         }
         self.resampler = None;
@@ -568,6 +613,118 @@ fn push_stereo(pending: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
                 pending.push(frame[1]);
             }
         }
+    }
+}
+
+fn aac_config(
+    params: &AudioCodecParameters,
+    codec: &'static str,
+) -> Result<(Option<rusty_aac::config::StreamConfig>, u32, usize), MediaError> {
+    if let Some(bytes) = params.extra_data.as_deref().filter(|bytes| !bytes.is_empty()) {
+        return match rusty_aac::config::parse(bytes) {
+            Ok(config) => {
+                let rate = if config.sbr {
+                    config.ext_sample_rate
+                } else {
+                    config.sample_rate
+                };
+                let channels = config.channels();
+                if rate == 0 || channels == 0 {
+                    return Err(MediaError::Decoder {
+                        codec: codec.to_owned(),
+                        message: "the AAC configuration named no sample rate or channels".to_owned(),
+                    });
+                }
+                Ok((Some(config), rate, channels))
+            }
+            Err(rusty_aac::Error::Unsupported(_)) => Err(MediaError::codec_unavailable(codec)),
+            Err(error) => Err(MediaError::Decoder {
+                codec: codec.to_owned(),
+                message: error.to_string(),
+            }),
+        };
+    }
+    let rate = params
+        .sample_rate
+        .filter(|rate| *rate > 0)
+        .ok_or_else(|| MediaError::Decoder {
+            codec: codec.to_owned(),
+            message: "the stream did not name a sample rate".to_owned(),
+        })?;
+    let channels = params
+        .channels
+        .as_ref()
+        .map(|channels| channels.count())
+        .filter(|count| *count > 0)
+        .ok_or_else(|| MediaError::Decoder {
+            codec: codec.to_owned(),
+            message: "the stream did not name a channel layout".to_owned(),
+        })?;
+    let channel_config = match channels {
+        1..=6 => u8::try_from(channels).unwrap_or(2),
+        7 => 11,
+        8 => 7,
+        _ => return Err(MediaError::codec_unavailable(codec)),
+    };
+    Ok((
+        Some(rusty_aac::config::StreamConfig::lc(2, rate, channel_config)),
+        rate,
+        channels,
+    ))
+}
+
+/// Mixes interleaved decoded AAC samples to stereo. AAC output is in FFmpeg
+/// WAV order (FL, FR, FC, LFE, surrounds), so centre and surrounds are folded
+/// in at 0.707 and LFE is omitted.
+#[allow(clippy::float_arithmetic)]
+fn downmix_to_stereo(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+    const GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    if channels == 0 {
+        return;
+    }
+    if channels == 2 {
+        out.extend_from_slice(samples);
+        return;
+    }
+    for frame in samples.chunks_exact(channels) {
+        let (left, right) = match channels {
+            1 => (frame[0], frame[0]),
+            3 => {
+                let centre = frame[2] * GAIN;
+                (frame[0] + centre, frame[1] + centre)
+            }
+            4 => {
+                let centre = frame[2] * GAIN;
+                let back = frame[3] * GAIN;
+                (frame[0] + centre + back, frame[1] + centre + back)
+            }
+            5 => {
+                let centre = frame[2] * GAIN;
+                (frame[0] + centre + frame[3] * GAIN, frame[1] + centre + frame[4] * GAIN)
+            }
+            6 => {
+                let centre = frame[2] * GAIN;
+                (frame[0] + centre + frame[4] * GAIN, frame[1] + centre + frame[5] * GAIN)
+            }
+            7 => {
+                let centre = frame[2] * GAIN;
+                let back = frame[6] * 0.5;
+                (
+                    frame[0] + centre + frame[4] * GAIN + back,
+                    frame[1] + centre + frame[5] * GAIN + back,
+                )
+            }
+            8 => {
+                let centre = frame[2] * GAIN;
+                (
+                    frame[0] + centre + frame[4] * GAIN + frame[6] * GAIN,
+                    frame[1] + centre + frame[5] * GAIN + frame[7] * GAIN,
+                )
+            }
+            _ => (frame[0], frame.get(1).copied().unwrap_or(frame[0])),
+        };
+        out.push(left.clamp(-1.0, 1.0));
+        out.push(right.clamp(-1.0, 1.0));
     }
 }
 

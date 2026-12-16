@@ -25,6 +25,7 @@ pure-rust = [
     "dep:opus-decoder",
     "dep:oxideav-ac3",
     "dep:oxideav-core",
+    "dep:rusty_aac",
     "dep:lofty",
     "dep:image",
 ]
@@ -47,6 +48,7 @@ rubato = { workspace = true, optional = true }
 opus-decoder = { workspace = true, optional = true }
 oxideav-ac3 = { workspace = true, optional = true }
 oxideav-core = { workspace = true, optional = true }
+rusty_aac = { workspace = true, optional = true }
 lofty = { workspace = true, optional = true }
 # Attached pictures are decoded with the pure-Rust `image` crate rather than
 # FFmpeg's decoder: the static prefix is built `--disable-autodetect`, so it has

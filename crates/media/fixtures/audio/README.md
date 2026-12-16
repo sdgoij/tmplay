@@ -14,6 +14,8 @@ reports two channels, E-AC-3 reports six and must decode to stereo pairs at
 `tone-eac3-aht.mkv` is the same 5.1 E-AC-3 sine encoded with the oxideav-ac3
 adaptive hybrid transform encoder (384 kbps) and muxed to Matroska; it covers
 decoding E-AC-3 AHT rather than skipping or muting the track.
+`tone-aac51.m4a` is the same 5.1 sine encoded as AAC-LC (384 kbps) in M4A,
+covering multichannel AAC decoding and stereo downmix.
 
 They were generated once from FFmpeg's synthetic `sine` source and committed
 with the tests; no test looks for an `ffmpeg` executable.
@@ -37,6 +39,13 @@ ffmpeg -hide_banner -loglevel error \
 `tone-eac3-aht.mkv` was generated once from the same 5.1 sine through
 `oxideav-ac3`'s `eac3::make_encoder_with_aht` encoder and remuxed to Matroska
 with `ffmpeg -f eac3 -i tone-eac3-aht.eac3 -c copy tone-eac3-aht.mkv`.
+
+```
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" \
+  -af "pan=5.1(side)|FL=c0|FR=c0|FC=c0|LFE=c0|SL=c0|SR=c0,volume=0.1" \
+  -c:a aac -b:a 384k tone-aac51.m4a
+```
 
 `tone-cover.mp3` is the same MP3 with a 16x16 attached picture as its cover
 art. It exists to prove that the player treats an `attached_pic` video stream
@@ -67,6 +76,7 @@ SHA-256:
 
 ```
 0705fc1fda8ae1dfbf16bdc0b71df527f9fe79992872b76592c97e8d6f471043  tone-ac3.mkv
+cf5e3d33f173e39a1e1b80b2fa3774729b7a53a200bd87f494b31acc35b3bb3e  tone-aac51.m4a
 29145404c047bdaf817a04660540b09d847afc24be3c0b94d6090ca5dfd82d5b  tone-eac3-aht.mkv
 0d21141265a02a9614931ba93a617a721cbfa9e8306fe0ff87e2e7d13416ec4b  tone.flac
 b2cddd3281672c22e19c54d549d5f5d75e720fb65f037fb162f2564cfd4ad5cb  tone-eac3.mkv

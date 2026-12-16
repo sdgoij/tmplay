@@ -38,7 +38,8 @@ the crate into a backend-agnostic core and two engines:
   composition timing and `stss` sync samples, plus Matroska `Colour` HDR/bit-depth
   records Symphonia drops; `pure::mkv` reads the Matroska `Cues` index and opens
   a virtual cluster stream for seeking. Symphonia's
-  AAC/MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler; Ogg/MP4 Opus
+  MP3/FLAC/Vorbis/PCM/ALAC/ADPCM decoders feed that resampler; AAC decodes
+  through `rusty_aac` (mono through 7.1, downmixed to stereo), Ogg/MP4 Opus
   decodes through `opus-decoder` with pre-skip and packet trims, and AC-3/E-AC-3
   decodes through `oxideav-ac3` with built-in stereo downmix, including the
   E-AC-3 adaptive hybrid transform and enhanced coupling tools. A video file
@@ -171,8 +172,9 @@ The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
 - Licence surface: Symphonia is MPL-2.0, `rusty_h264` BSD-2-Clause,
   `rust_h265` MIT/Apache-2.0, `rusty_vp9` Apache-2.0, `fabric_av1`
   MIT/Apache-2.0, `yuv` and `pic-scale` BSD-3-Clause/Apache-2.0, `rubato` and
-  `opus-decoder` MIT/Apache-2.0, `oxideav-ac3` and `oxideav-core` MIT,
-  `lofty` MIT/Apache-2.0; all are already permitted by `deny.toml`. A pure
+  `opus-decoder` MIT/Apache-2.0, `rusty_aac` Apache-2.0, `oxideav-ac3` and
+  `oxideav-core` MIT, `lofty` MIT/Apache-2.0; all are already permitted by
+  `deny.toml`. A pure
   archive travels with `packaging/NOTICE-pure.md` staged as `NOTICE.md`, naming
   those crates and their licences instead of FFmpeg's and dav1d's.
 - Unsupported audio in a pure-build video file is skipped rather than failing
@@ -189,5 +191,6 @@ The pure-vs-FFmpeg measurement table landed in `docs/perf.md` (2026-12-14).
 | Use Symphonia's `exp-video-codecs` decoder trait | It is experimental and has no H.264 decoder; Symphonia is used for demuxing/audio and the video decoders stay explicit |
 | Use `rav1d` immediately for AV1 | Its public surface is a C ABI (`unsafe`), while the workspace denies `unsafe_code`; `fabric_av1` is a safe, zero-dependency pure-Rust decoder that covers the committed 8/10-bit fixtures |
 | Implement AC-3/E-AC-3 from scratch | `oxideav-ac3` is pure Rust, MIT-licensed and already covers AC-3/E-AC-3 including adaptive hybrid transform and enhanced coupling |
+| Use Symphonia's AAC decoder for every AAC stream | It rejects more than two channels (`aac: aac too complex`); `rusty_aac` is zero-dependency, Apache-2.0 and covers mono through 7.1 and PCE layouts |
 | Split `Media` into two public player types | Violates ADR 002 (one home per type) and leaks the backend choice into `playback` and the surfaces; the shared core keeps one `Media` |
 | Drop the FFmpeg backend | FFmpeg still covers the long tail of containers, codecs and hardware-accelerated paths while the pure matrix grows |

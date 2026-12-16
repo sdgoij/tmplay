@@ -953,6 +953,7 @@ crate that needs it.
 | `pic-scale` | pure-Rust resizing to the layout target (`pure-rust`) | BSD-3-Clause/Apache-2.0 |
 | `rubato` | pure-Rust audio resampling to 48 kHz (`pure-rust`) | MIT/Apache-2.0 |
 | `opus-decoder` | pure-Rust Opus decoder (`pure-rust`) | MIT/Apache-2.0 |
+| `rusty_aac` | pure-Rust AAC decoder with multichannel layouts (`pure-rust`) | Apache-2.0 |
 | `oxideav-ac3` | pure-Rust AC-3/E-AC-3 decoder and encoder including E-AC-3 AHT (`pure-rust`) | MIT |
 | `oxideav-core` | codec types for `oxideav-ac3` (`pure-rust`) | MIT |
 | `lofty` | embedded cover/tag reading (`pure-rust` and cover fallback) | MIT/Apache-2.0 |
@@ -1490,6 +1491,8 @@ Landed:
   and `tone-eac3.mkv` cover audio-only playback; a video file with an
   unsupported audio codec (DTS in `av/unsupported-audio.mkv`) opens video-only
   in the pure build instead of failing.
+- AAC decode through `rusty_aac` for mono through 7.1/PCE layouts with stereo
+  downmix; `tone-aac51.m4a` pins 5.1 AAC decoding in `media/tests/audio_only.rs`.
 
 #### Phase 3 — release and CI (landed)
 
