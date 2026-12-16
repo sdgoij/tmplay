@@ -4,9 +4,10 @@
 //! The public [`Media`] wrapper and the threading seam are backend-agnostic;
 //! `ffmpeg_backend` and `pure` are the two demux/decode engines behind it
 //! (ADR 0014). The player sees owned frames, owned audio chunks, and three
-//! states: an item, "not yet", or "failed". A bounded queue is the backpressure:
-//! a full video queue stalls the demuxer, and a full audio queue stalls it too,
-//! because audio is never dropped (ADR 004).
+//! states: an item, "not yet", or "failed". A bounded queue is the
+//! backpressure: a full audio queue stalls the demuxer (audio is never
+//! dropped, ADR 004), and a full video queue stalls it too once
+//! [`VIDEO_AHEAD`] decoded frames are also waiting.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,12 @@ use crate::types::{AudioChunk, VideoFrame};
 
 /// Three frames is a frame's worth of decode ahead plus one to drop into.
 pub(crate) const VIDEO_QUEUE: usize = 3;
+/// Decoded video frames the decode thread may buffer while the player's video
+/// queue is full, before it blocks and stops demuxing audio as well. Keeping a
+/// few frames here lets the decoder keep producing audio across a pending
+/// frame's wait instead of stalling the shared decode thread on the first full
+/// video queue.
+pub(crate) const VIDEO_AHEAD: usize = 4;
 /// Eight chunks is roughly 200 ms of audio decoded ahead of the device.
 pub(crate) const AUDIO_QUEUE: usize = 8;
 /// How often a blocked send re-checks the command channel.
@@ -402,6 +409,79 @@ pub(crate) enum Sent {
     Closed,
 }
 
+/// What flushing the decoded queues did.
+pub(crate) enum Flushed {
+    /// Every item that fits was sent.
+    Sent,
+    /// The player sent a command while a channel was full.
+    Command(Command),
+    /// The player dropped its receiver.
+    Closed,
+}
+
+/// Pushes decoded items to the player, audio first.
+///
+/// A video frame that does not fit in its channel is kept at the head of the
+/// queue and the call returns instead of blocking, as long as the queue is
+/// below [`VIDEO_AHEAD`]. Returning lets the decoder keep demuxing and
+/// delivering audio while the player holds a video frame; blocking here would
+/// stop audio production and the audio master clock with it. Once the queue
+/// reaches [`VIDEO_AHEAD`], the sender blocks on the channel so a paused player
+/// still bounds memory.
+pub(crate) fn send_queued(
+    queue: &mut Queues,
+    generation: u64,
+    commands: &Receiver<Command>,
+    video_tx: &SyncSender<Queued<VideoFrame>>,
+    audio_tx: &SyncSender<Queued<AudioChunk>>,
+) -> Flushed {
+    loop {
+        if let Some(chunk) = queue.audio.pop_front() {
+            let queued = Queued {
+                generation,
+                item: chunk,
+            };
+            match send_item(audio_tx, commands, queued) {
+                Sent::Item => continue,
+                Sent::Closed => return Flushed::Closed,
+                Sent::Command(command) => return Flushed::Command(command),
+            }
+        }
+        if queue.video.is_empty() {
+            return Flushed::Sent;
+        }
+        if queue.video.len() >= VIDEO_AHEAD {
+            let Some(frame) = queue.video.pop_front() else {
+                return Flushed::Sent;
+            };
+            let queued = Queued {
+                generation,
+                item: frame,
+            };
+            match send_item(video_tx, commands, queued) {
+                Sent::Item => continue,
+                Sent::Closed => return Flushed::Closed,
+                Sent::Command(command) => return Flushed::Command(command),
+            }
+        }
+        let Some(frame) = queue.video.pop_front() else {
+            return Flushed::Sent;
+        };
+        let queued = Queued {
+            generation,
+            item: frame,
+        };
+        match video_tx.try_send(queued) {
+            Ok(()) => continue,
+            Err(TrySendError::Full(queued)) => {
+                queue.video.push_front(queued.item);
+                return Flushed::Sent;
+            }
+            Err(TrySendError::Disconnected(_)) => return Flushed::Closed,
+        }
+    }
+}
+
 /// Pushes one item to a bounded queue while watching the command channel, so
 /// a full queue never hides a seek or a stop.
 pub(crate) fn send_item<T>(channel: &SyncSender<T>, commands: &Receiver<Command>, item: T) -> Sent {
@@ -422,5 +502,77 @@ pub(crate) fn send_item<T>(channel: &SyncSender<T>, commands: &Receiver<Command>
             }
             Err(TrySendError::Disconnected(_)) => return Sent::Closed,
         }
+    }
+}
+
+#[cfg(test)]
+// A test may `expect` with a message; production code may not.
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn video(pts_nanos: u64) -> VideoFrame {
+        let image = frame::Frame::new(Size::new(1, 1), PixelFormat::Rgb24, vec![0; 3]).expect("a one pixel frame");
+        VideoFrame { pts_nanos, image }
+    }
+
+    fn audio(pts_nanos: u64) -> AudioChunk {
+        AudioChunk {
+            pts_nanos,
+            samples: vec![0.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn audio_keeps_flowing_while_the_video_channel_is_full() {
+        let (video_tx, video_rx) = mpsc::sync_channel(1);
+        let (audio_tx, audio_rx) = mpsc::sync_channel(4);
+        let (_command_tx, command_rx) = mpsc::channel();
+        // The player's video queue is full, holding the frame the decoder
+        // cannot deliver yet.
+        video_tx
+            .send(Queued {
+                generation: 0,
+                item: video(0),
+            })
+            .expect("a prefill");
+        let mut queue = Queues::default();
+        queue.video.push_back(video(1));
+        queue.audio.push_back(audio(10));
+
+        let flushed = send_queued(&mut queue, 0, &command_rx, &video_tx, &audio_tx);
+
+        assert!(matches!(flushed, Flushed::Sent), "the flush returns while video waits");
+        assert_eq!(audio_rx.try_recv().expect("the audio chunk").item.pts_nanos, 10);
+        assert_eq!(queue.video.len(), 1, "the video frame stays at the head");
+        assert_eq!(queue.video.front().expect("the head").pts_nanos, 1);
+        assert_eq!(video_rx.try_recv().expect("the prefilled frame").item.pts_nanos, 0);
+    }
+
+    #[test]
+    fn a_full_video_queue_and_channel_block_but_still_take_a_command() {
+        let (video_tx, _video_rx) = mpsc::sync_channel(1);
+        let (audio_tx, _audio_rx) = mpsc::sync_channel(4);
+        let (command_tx, command_rx) = mpsc::channel();
+        video_tx
+            .send(Queued {
+                generation: 0,
+                item: video(0),
+            })
+            .expect("a prefill");
+        let mut queue = Queues::default();
+        for index in 0..VIDEO_AHEAD {
+            queue.video.push_back(video(index as u64 + 1));
+        }
+        command_tx.send(Command::Stop).expect("a stop command");
+
+        let flushed = send_queued(&mut queue, 0, &command_rx, &video_tx, &audio_tx);
+
+        assert!(matches!(flushed, Flushed::Command(Command::Stop)));
+        assert_eq!(
+            queue.video.len(),
+            VIDEO_AHEAD - 1,
+            "the blocked frame was taken for the command"
+        );
     }
 }

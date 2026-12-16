@@ -66,8 +66,8 @@ Positive:
 Negative:
 
 - The analyser is fed when samples are queued, so it leads the device by up to
-  the ring's 150 ms high-water mark. A visualiser is not a lip-sync surface;
-  the offset is accepted rather than hidden.
+  the ring's high-water mark. A visualiser is not a lip-sync surface; the
+  offset is accepted rather than hidden.
 - When the device is absent the queue is paced instead of drained, which is one
   more piece of state in the binary's audio feed.
 - A window that is shorter than 1024 samples is zero-padded at the start, so

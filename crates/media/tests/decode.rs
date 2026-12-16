@@ -255,6 +255,31 @@ fn a_video_with_unsupported_audio_still_opens() {
 }
 
 #[test]
+fn audio_flows_while_the_player_does_not_drain_video() {
+    // The decoder shares one thread for both tracks. A full video queue must
+    // not stop audio production: the player holds a pending frame while it
+    // waits on the audio clock, so stalling audio here freezes the clock.
+    let mut media = Media::open(fixture("av/av.mp4")).expect("the fixture opens");
+    media.start(Size::new(80, 45), true).expect("the decode thread starts");
+    let mut last = Duration::ZERO;
+    let mut empty = 0;
+    while last < Duration::from_millis(550) && empty < 10 {
+        match media.audio(Duration::from_millis(50)) {
+            Poll::Ready(chunk) => {
+                last = Duration::from_nanos(chunk.pts_nanos);
+                empty = 0;
+            }
+            Poll::Empty => empty += 1,
+            Poll::Failed(error) => panic!("the audio decode failed: {error}"),
+        }
+    }
+    assert!(
+        last >= Duration::from_millis(550),
+        "audio stopped at {last:?} while the video queue was not drained"
+    );
+}
+
+#[test]
 fn a_missing_file_is_an_open_error() {
     let path = fixture("nothing.mp4");
     let error = match Media::open(&path) {

@@ -15,7 +15,9 @@ use crate::audio::{AudioFilter, AudioTrack};
 use crate::cover;
 use crate::error::MediaError;
 use crate::input::{self, Streams};
-use crate::media::{AudioInfo, Command, Engine, MediaInfo, Opened, Queued, Queues, Sent, Step, VideoInfo, send_item};
+use crate::media::{
+    AudioInfo, Command, Engine, Flushed, MediaInfo, Opened, Queued, Queues, SEND_POLL, Step, VideoInfo, send_queued,
+};
 use crate::types::{AudioChunk, VideoFrame};
 use crate::video::{VideoFilter, VideoTrack};
 
@@ -263,8 +265,13 @@ fn drive(
                 Step::Seeked => continue 'playing,
                 Step::Stop => return Ok(()),
             }
-            if video_finished && audio_finished && produced == 0 {
+            if video_finished && audio_finished && produced == 0 && queue.video.is_empty() && queue.audio.is_empty() {
                 break;
+            }
+            // A frame that did not fit stays queued above; give the player a
+            // turn instead of spinning on the tail while its queue is full.
+            if !queue.video.is_empty() {
+                std::thread::sleep(SEND_POLL);
             }
         }
 
@@ -403,31 +410,9 @@ fn send_queue(
 ) -> Result<Step, MediaError> {
     // Audio goes first: a video frame is large enough that the audio queue
     // would otherwise wait behind it on every packet.
-    loop {
-        if let Some(chunk) = queue.audio.pop_front() {
-            let queued = Queued {
-                generation: state.generation,
-                item: chunk,
-            };
-            match send_item(audio_tx, commands, queued) {
-                Sent::Item => {}
-                Sent::Closed => return Ok(Step::Stop),
-                Sent::Command(command) => return handle(state, filters, queue, command),
-            }
-            continue;
-        }
-        if let Some(frame) = queue.video.pop_front() {
-            let queued = Queued {
-                generation: state.generation,
-                item: frame,
-            };
-            match send_item(video_tx, commands, queued) {
-                Sent::Item => {}
-                Sent::Closed => return Ok(Step::Stop),
-                Sent::Command(command) => return handle(state, filters, queue, command),
-            }
-            continue;
-        }
-        return Ok(Step::Continue);
+    match send_queued(queue, state.generation, commands, video_tx, audio_tx) {
+        Flushed::Sent => Ok(Step::Continue),
+        Flushed::Closed => Ok(Step::Stop),
+        Flushed::Command(command) => handle(state, filters, queue, command),
     }
 }

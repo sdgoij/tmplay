@@ -22,7 +22,13 @@ use crate::master::Master;
 use crate::sink::Sink;
 
 /// Push audio until this much is queued ahead of the device.
-const AUDIO_HIGH: Duration = Duration::from_millis(150);
+///
+/// The margin is deliberately seconds-scale rather than one or two callback
+/// buffers: the decoder shares one thread between the audio and video tracks,
+/// so a slow video frame briefly stops audio production. A deeper ring absorbs
+/// that without letting the playhead stall, which would leave the picture
+/// waiting on a clock that cannot advance.
+const AUDIO_HIGH: Duration = Duration::from_millis(500);
 
 /// Hold back at most this much decoded audio for the first video frame. A
 /// longer hold means the decoder is not reaching video, so playback starts
@@ -562,14 +568,17 @@ mod tests {
 
     #[test]
     fn the_analyser_does_not_run_far_ahead_of_the_clock() {
+        let high = u64::try_from(AUDIO_HIGH.as_nanos()).expect("the high-water mark fits in u64");
         let horizon = analysis_horizon(Duration::ZERO);
         assert!(analysable(0, horizon));
-        assert!(analysable(100_000_000, horizon));
-        assert!(!analysable(200_000_000, horizon));
+        assert!(analysable(high, horizon));
+        assert!(!analysable(high + 1, horizon));
 
-        let later = analysis_horizon(Duration::from_millis(500));
-        assert!(analysable(600_000_000, later));
-        assert!(!analysable(700_000_000, later));
+        let offset = Duration::from_millis(500);
+        let later = analysis_horizon(offset);
+        let limit = u64::try_from((offset + AUDIO_HIGH).as_nanos()).expect("the horizon fits in u64");
+        assert!(analysable(limit, later));
+        assert!(!analysable(limit + 1, later));
     }
 
     #[test]

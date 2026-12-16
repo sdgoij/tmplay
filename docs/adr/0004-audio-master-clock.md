@@ -112,3 +112,13 @@ Negative:
   video frames and the nominal end still arrive; a seek with a healthy device
   returns to its playhead. Without the hand-over a file whose audio is even a
   few milliseconds short never reports ended and the queue stalls on it.
+- 2026-12-16: The playhead only advances when the callback consumes a queued
+  frame, so an audio underrun froze the clock. Because demux decode and both
+  tracks share one thread, blocking that thread on a full video queue stopped
+  audio production while the player held a pending frame, the ring dried and
+  the frame waited on a clock that could no longer advance: the picture froze
+  and the lag was permanent. `send_queued` now leaves a video frame queued and
+  keeps demuxing audio until `VIDEO_AHEAD` frames are waiting, and the feed
+  tops the ring to 500 ms instead of 150 ms (the ring itself still holds one
+  second). The clock semantics are unchanged: no audio is cut, stretched or
+  resampled.

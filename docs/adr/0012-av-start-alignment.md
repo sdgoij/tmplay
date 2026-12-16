@@ -14,7 +14,7 @@ began playing at once and the audio playhead — the master clock — was alread
 
 The decode thread is what makes this a scheduling problem rather than a timing
 tweak. `media` demuxes and decodes on one thread whose audio queue is bounded
-(eight chunks, about 200 ms). `Feed` tops up a 150 ms ring, and only a playing
+(eight chunks, about 200 ms). `Feed` tops up a 500 ms ring, and only a playing
 device drains it. The thread therefore cannot reach the first video frame
 faster than the device consumes audio, so merely delaying the *presentation* of
 the frame would leave the sound ahead of it.

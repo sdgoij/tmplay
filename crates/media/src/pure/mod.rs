@@ -19,6 +19,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
+use std::thread;
 use std::time::Duration;
 
 use symphonia::core::codecs::CodecParameters;
@@ -31,7 +32,9 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 use crate::error::MediaError;
-use crate::media::{AudioInfo, Command, Engine, MediaInfo, Opened, Queued, Queues, Sent, Step, VideoInfo, send_item};
+use crate::media::{
+    AudioInfo, Command, Engine, Flushed, MediaInfo, Opened, Queued, Queues, SEND_POLL, Step, VideoInfo, send_queued,
+};
 use crate::rate::FrameRate;
 use crate::types::{AudioChunk, VideoFrame};
 
@@ -365,6 +368,12 @@ impl Engine for PureEngine {
                 if queue.video.is_empty() && queue.audio.is_empty() {
                     break;
                 }
+                // A frame that did not fit stays queued above; give the player
+                // a turn instead of spinning on the tail while its queue is
+                // full.
+                if !queue.video.is_empty() {
+                    thread::sleep(SEND_POLL);
+                }
             }
 
             finished.store(true, Ordering::SeqCst);
@@ -513,32 +522,10 @@ impl PureEngine {
         video_tx: &SyncSender<Queued<VideoFrame>>,
         audio_tx: &SyncSender<Queued<AudioChunk>>,
     ) -> Result<Step, MediaError> {
-        loop {
-            if let Some(chunk) = queue.audio.pop_front() {
-                let queued = Queued {
-                    generation: self.generation,
-                    item: chunk,
-                };
-                match send_item(audio_tx, commands, queued) {
-                    Sent::Item => {}
-                    Sent::Closed => return Ok(Step::Stop),
-                    Sent::Command(command) => return self.handle(command, queue),
-                }
-                continue;
-            }
-            if let Some(frame) = queue.video.pop_front() {
-                let queued = Queued {
-                    generation: self.generation,
-                    item: frame,
-                };
-                match send_item(video_tx, commands, queued) {
-                    Sent::Item => {}
-                    Sent::Closed => return Ok(Step::Stop),
-                    Sent::Command(command) => return self.handle(command, queue),
-                }
-                continue;
-            }
-            return Ok(Step::Continue);
+        match send_queued(queue, self.generation, commands, video_tx, audio_tx) {
+            Flushed::Sent => Ok(Step::Continue),
+            Flushed::Closed => Ok(Step::Stop),
+            Flushed::Command(command) => self.handle(command, queue),
         }
     }
 }
