@@ -103,7 +103,9 @@ as one stream instead of being expanded. `?` shows the key help.
 depth, HDR transfer, frame rate and rotation, the audio stream, the decode
 target, frames shown and dropped, the queued audio buffer, and the output and
 renderer counters for the surface (protocol, size, encode and write time in the
-terminal; window layout and tick in the window).
+terminal; window layout and tick in the window). In the terminal the panel
+takes rows below the picture so playback keeps running; in the window it floats
+over the picture.
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
 `--max-pixels`, `--viz spectrum|scope|starfield|cover` and

@@ -14,7 +14,7 @@ use frame::{Frame as PixelFrame, Grid, PixelFormat, Size};
 use terminal::TerminalSize;
 
 use crate::layout::{Layout, LayoutOptions};
-use crate::renderer::{CLEAR_SCREEN, Surface, count, write_overlay, write_status};
+use crate::renderer::{CLEAR_SCREEN, Surface, append_panel, count, write_overlay, write_status};
 use crate::stats::RenderStats;
 
 /// Half a character cell is one pixel, so the decoder's rectangle has the
@@ -46,6 +46,8 @@ pub struct HalfBlockRenderer<W: Write> {
     encode: Duration,
     write: Duration,
     frames: u64,
+    /// The panel rows last drawn, so `clear` and `overlay` can erase them.
+    panel_layout: Option<Layout>,
 }
 
 impl<W: Write> HalfBlockRenderer<W> {
@@ -59,7 +61,33 @@ impl<W: Write> HalfBlockRenderer<W> {
             encode: Duration::ZERO,
             write: Duration::ZERO,
             frames: 0,
+            panel_layout: None,
         }
+    }
+
+    /// Writes the panel rows and remembers their layout so `clear` erases them.
+    pub fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        let mut out = String::new();
+        if let Some(old) = self.panel_layout
+            && old != *layout
+        {
+            append_panel(&mut out, &old, &[]);
+        }
+        if layout.panel_rows > 0 {
+            self.panel_layout = Some(*layout);
+            append_panel(&mut out, layout, lines);
+        } else {
+            self.panel_layout = None;
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let writing = Instant::now();
+        self.writer.write_all(out.as_bytes())?;
+        self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
+        self.bytes = self.bytes.saturating_add(count(out.len()));
+        Ok(())
     }
 }
 
@@ -197,20 +225,24 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
 
     fn clear(&mut self) -> io::Result<()> {
         self.previous = None;
-        let Some((origin, cells)) = self.shown.take() else {
-            return Ok(());
-        };
-
         let out = &mut self.buffer;
         out.clear();
-        out.push_str("\x1b[0m");
-        for line in 0..cells.rows {
-            let _ = write!(out, "\x1b[{};{}H", origin.rows + 1 + line, origin.columns + 1);
-            for _ in 0..cells.columns {
-                out.push(' ');
+        if let Some((origin, cells)) = self.shown.take() {
+            out.push_str("\x1b[0m");
+            for line in 0..cells.rows {
+                let _ = write!(out, "\x1b[{};{}H", origin.rows + 1 + line, origin.columns + 1);
+                for _ in 0..cells.columns {
+                    out.push(' ');
+                }
             }
+            out.push_str("\x1b[0m");
         }
-        out.push_str("\x1b[0m");
+        if let Some(layout) = self.panel_layout.take() {
+            append_panel(out, &layout, &[]);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
 
         let writing = Instant::now();
         self.writer.write_all(out.as_bytes())?;
@@ -223,6 +255,7 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
     fn reset(&mut self) -> io::Result<()> {
         self.previous = None;
         self.shown = None;
+        self.panel_layout = None;
         let writing = Instant::now();
         self.writer.write_all(CLEAR_SCREEN)?;
         self.writer.flush()?;
@@ -232,9 +265,21 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
     }
 
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        if let Some(panel_layout) = self.panel_layout.take() {
+            let mut out = String::new();
+            append_panel(&mut out, &panel_layout, &[]);
+            if !out.is_empty() {
+                self.writer.write_all(out.as_bytes())?;
+                self.writer.flush()?;
+            }
+        }
         self.shown = None;
         self.previous = None;
         write_overlay(&mut self.writer, layout, lines)
+    }
+
+    fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        HalfBlockRenderer::panel(self, layout, lines)
     }
 
     fn stats(&self) -> RenderStats {
@@ -328,6 +373,38 @@ mod tests {
             70, 80, 90, 100, 110, 120, // row 3: the bottom halves
         ];
         PixelFrame::new(Size::new(2, 4), PixelFormat::Rgb24, data).expect("a frame")
+    }
+
+    #[test]
+    fn a_panel_draws_in_the_reserved_rows_and_survives_a_frame() {
+        let layout = layout(
+            TerminalSize::cells(2, 4),
+            Size::new(16, 9),
+            LayoutOptions::new(false, Scale::Stretch).with_panel_rows(2),
+        )
+        .expect("a half-block layout");
+        let sink = Recorder::default();
+        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        renderer.render(&frame(), &layout).expect("a frame");
+        sink.clear();
+
+        renderer.panel(&layout, &["hi", "there"]).expect("a panel");
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert!(text.contains("\x1b[3;1H\x1b[2Khi"), "{text:?}");
+        assert!(text.contains("\x1b[4;1H\x1b[2Kth"), "the panel is truncated: {text:?}");
+
+        // The frame writes only its own cells; the panel rows are untouched.
+        sink.clear();
+        renderer.render(&frame(), &layout).expect("the same frame");
+        assert!(sink.len() == 0, "the panel rows are not repainted by frames");
+
+        sink.clear();
+        renderer.clear().expect("a clear");
+        let text = String::from_utf8_lossy(&sink.bytes()).into_owned();
+        assert!(
+            text.contains("\x1b[3;1H\x1b[2K"),
+            "clear erases the panel rows: {text:?}"
+        );
     }
 
     #[test]

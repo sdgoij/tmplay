@@ -14,6 +14,7 @@ use kitty::{Compression, Encoder, Format, Frame, ImageId, Placement, PlacementId
 
 use crate::layout::Layout;
 use crate::stats::RenderStats;
+use crate::status::sanitise;
 
 /// How a frame's pixels are put on the wire.
 ///
@@ -43,6 +44,9 @@ pub trait Surface {
     /// Erases the video area and writes `lines` centred in it. An empty slice
     /// just erases, which is how the help panel closes.
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
+    /// Writes `lines` into the rows reserved by the layout's panel, replacing
+    /// any previous panel text. An empty slice clears those rows.
+    fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()>;
     /// Changes the payload encoding, if the surface has one. The half-block
     /// renderer has none and ignores it.
     fn set_compression(&mut self, _compression: Compression) {}
@@ -74,6 +78,8 @@ pub struct KittyRenderer<W: Write> {
     wrapped: Vec<u8>,
     /// The cursor-move sequence, formatted once per geometry.
     cursor: String,
+    /// The panel rows last drawn, so `clear` can erase them too.
+    panel_layout: Option<Layout>,
 }
 
 impl<W: Write> KittyRenderer<W> {
@@ -100,6 +106,7 @@ impl<W: Write> KittyRenderer<W> {
             png: Vec::new(),
             wrapped: Vec::new(),
             cursor: String::new(),
+            panel_layout: None,
         })
     }
 
@@ -196,25 +203,61 @@ impl<W: Write> KittyRenderer<W> {
         self.encoding = encoding;
     }
 
-    /// Deletes the image and frees its data. Safe to call more than once.q
-    pub fn clear(&mut self) -> io::Result<()> {
-        if !self.shown {
+    /// Writes the panel rows and remembers their layout so `clear` erases them.
+    pub fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        let mut out = String::new();
+        if let Some(old) = self.panel_layout
+            && old != *layout
+        {
+            append_panel(&mut out, &old, &[]);
+        }
+        if layout.panel_rows > 0 {
+            self.panel_layout = Some(*layout);
+            append_panel(&mut out, layout, lines);
+        } else {
+            self.panel_layout = None;
+        }
+        if out.is_empty() {
             return Ok(());
         }
-        let bytes = self.encoder.delete(self.image, true, Quiet::SuppressAll);
         let writing = Instant::now();
-        let written = if self.tmux {
-            kitty::passthrough_into(&mut self.wrapped, &bytes);
-            self.writer.write_all(&self.wrapped)?;
-            self.wrapped.len()
-        } else {
-            self.writer.write_all(&bytes)?;
-            bytes.len()
-        };
+        self.writer.write_all(out.as_bytes())?;
+        self.writer.flush()?;
+        self.write = self.write.saturating_add(writing.elapsed());
+        self.bytes = self.bytes.saturating_add(count(out.len()));
+        Ok(())
+    }
+
+    /// Deletes the image and frees its data. Safe to call more than once.
+    pub fn clear(&mut self) -> io::Result<()> {
+        let mut panel_out = String::new();
+        if let Some(layout) = self.panel_layout.take() {
+            append_panel(&mut panel_out, &layout, &[]);
+        }
+        if !self.shown && panel_out.is_empty() {
+            return Ok(());
+        }
+        let writing = Instant::now();
+        let mut written = 0usize;
+        if self.shown {
+            let bytes = self.encoder.delete(self.image, true, Quiet::SuppressAll);
+            written = written.saturating_add(if self.tmux {
+                kitty::passthrough_into(&mut self.wrapped, &bytes);
+                self.writer.write_all(&self.wrapped)?;
+                self.wrapped.len()
+            } else {
+                self.writer.write_all(&bytes)?;
+                bytes.len()
+            });
+            self.shown = false;
+        }
+        if !panel_out.is_empty() {
+            self.writer.write_all(panel_out.as_bytes())?;
+            written = written.saturating_add(panel_out.len());
+        }
         self.writer.flush()?;
         self.write = self.write.saturating_add(writing.elapsed());
         self.bytes = self.bytes.saturating_add(count(written));
-        self.shown = false;
         Ok(())
     }
 
@@ -251,6 +294,10 @@ impl<W: Write> Surface for KittyRenderer<W> {
     fn overlay(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
         self.clear()?;
         write_overlay(&mut self.writer, layout, lines)
+    }
+
+    fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        KittyRenderer::panel(self, layout, lines)
     }
 
     fn set_compression(&mut self, compression: Compression) {
@@ -330,6 +377,23 @@ fn truncate(text: &str, columns: u32) -> &str {
     &text[..end]
 }
 
+/// Appends the escape run for the layout's reserved panel rows, each line on
+/// one row. An empty slice still clears the rows.
+pub(crate) fn append_panel(out: &mut String, layout: &Layout, lines: &[&str]) {
+    let Some((row, column)) = layout.panel_cursor() else {
+        return;
+    };
+    out.push_str("\x1b[0m");
+    for index in 0..layout.panel_rows {
+        let _ = write!(out, "\x1b[{};{}H\x1b[2K", row + index, column);
+        if let Some(line) = lines.get(index as usize) {
+            let text = sanitise(line);
+            out.push_str(truncate(&text, layout.terminal.columns));
+        }
+    }
+    out.push_str("\x1b[0m");
+}
+
 // A test may `expect` with a message; production code may not.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -395,6 +459,32 @@ mod tests {
         }
 
         assert_eq!(String::from_utf8_lossy(&writer), "\x1b[24;1H\x1b[2Khello");
+    }
+
+    #[test]
+    fn a_panel_is_written_into_the_reserved_rows_and_cleared() {
+        let layout = Layout::compute(
+            TerminalSize::cells(80, 24),
+            CellMetrics::new(10, 20),
+            Size::new(1920, 1080),
+            LayoutOptions::new(true, Scale::Fit).with_panel_rows(4),
+        )
+        .expect("a layout");
+        let mut writer = Vec::new();
+        {
+            let mut renderer = KittyRenderer::new(&mut writer, Compression::None, false).expect("a renderer");
+            renderer.panel(&layout, &["hello", "world"]).expect("a panel");
+            renderer.clear().expect("a clear");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        // 24 rows - 1 status - 4 panel leaves 19 video rows; the panel starts at row 20.
+        assert!(text.contains("\x1b[20;1H\x1b[2Khello"), "{text:?}");
+        assert!(text.contains("\x1b[21;1H\x1b[2Kworld"), "{text:?}");
+        assert!(
+            text.matches("\x1b[20;1H\x1b[2K").count() >= 2,
+            "clear erases the panel rows"
+        );
     }
 
     #[test]

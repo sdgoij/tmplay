@@ -977,8 +977,9 @@ struct Presentation {
 }
 
 impl Presentation {
-    fn relayout(&self, terminal: TerminalSize) -> Option<Layout> {
-        compute_layout(self.kind, terminal, self.cell, self.source, self.options)
+    fn relayout(&self, terminal: TerminalSize, panel_rows: u32) -> Option<Layout> {
+        let options = self.options.with_panel_rows(panel_rows);
+        compute_layout(self.kind, terminal, self.cell, self.source, options)
     }
 }
 
@@ -1225,10 +1226,8 @@ impl<'a> Player<'a> {
                         self.drops = self.drops.saturating_add(1);
                         timeout = Duration::ZERO;
                     } else {
-                        if !self.nerds {
-                            self.renderer.render(&frame.image, &self.presentation.layout)?;
-                            self.frames = self.frames.saturating_add(1);
-                        }
+                        self.renderer.render(&frame.image, &self.presentation.layout)?;
+                        self.frames = self.frames.saturating_add(1);
                         self.write_status()?;
                         self.last_shown = Some(due);
                         timeout = Duration::ZERO;
@@ -1293,7 +1292,7 @@ impl<'a> Player<'a> {
                     .info
                     .duration
                     .is_none_or(|duration| self.master.now(self.started.elapsed()) >= duration);
-            if (self.frames > 0 || self.nerds) && at_end && self.media.finished() && self.audio.drained() {
+            if self.frames > 0 && at_end && self.media.finished() && self.audio.drained() {
                 if self.restart_at_end {
                     self.seek_to = Some(Duration::ZERO);
                     next = self.started.elapsed();
@@ -1302,10 +1301,8 @@ impl<'a> Player<'a> {
                 break;
             }
 
-            if !self.nerds {
-                self.render_visual()?;
-                self.frames = self.frames.saturating_add(1);
-            }
+            self.render_visual()?;
+            self.frames = self.frames.saturating_add(1);
             self.visual_tick = self.visual_tick.wrapping_add(1);
             self.write_status()?;
 
@@ -1346,22 +1343,19 @@ impl<'a> Player<'a> {
 
         // A terminal with no room keeps the last usable picture; the next
         // resize will fit again.
-        let Some(layout) = self.presentation.relayout(terminal) else {
+        let panel_rows = if self.nerds {
+            u32::try_from(self.nerds_report().lines().len()).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        let Some(layout) = self.presentation.relayout(terminal, panel_rows) else {
             return Ok(());
         };
 
         // The status row moves with the geometry; `clear` would leave the old
         // one behind, so the whole screen is reset before the new layout is
         // drawn.
-        self.renderer.reset()?;
-        self.media.set_target(layout.image_pixels);
-        self.presentation.layout = layout;
-        self.renderer
-            .set_compression(self.cli.compress.compression(layout.image_pixels));
-        self.renderer.set_encoding(self.presentation.encoding);
-        self.pending = None;
-        self.last_shown = None;
-        self.write_status()?;
+        self.set_layout(layout)?;
         if self.help {
             self.renderer.overlay(&self.presentation.layout, HELP)?;
         } else if self.nerds {
@@ -1452,7 +1446,9 @@ impl<'a> Player<'a> {
     }
 
     fn open_help(&mut self) -> Result<(), Failure> {
-        self.nerds = false;
+        if self.nerds {
+            self.toggle_nerds()?;
+        }
         self.help = true;
         self.resume_after_help = !self.paused;
         if !self.paused {
@@ -1474,18 +1470,43 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    /// Opens or closes the stats-for-nerds overlay. The clock and sound keep
-    /// running; the picture is replaced by the panel until it closes.
+    /// Opens or closes the stats-for-nerds panel under the picture. Playback
+    /// keeps running; the picture is refitted into the rows above the panel.
     fn toggle_nerds(&mut self) -> Result<(), Failure> {
-        self.nerds = !self.nerds;
-        if self.nerds {
-            self.draw_nerds()?;
+        let open = !self.nerds;
+        let report = self.nerds_report();
+        let lines = report.lines();
+        let panel_rows = if open {
+            u32::try_from(lines.len()).unwrap_or(u32::MAX)
         } else {
-            self.renderer.overlay(&self.presentation.layout, &[])?;
-            self.pending = None;
-            self.last_shown = None;
-            self.write_status()?;
+            0
+        };
+        let terminal = self.presentation.layout.terminal;
+        let Some(layout) = self.presentation.relayout(terminal, panel_rows) else {
+            return Ok(());
+        };
+        self.nerds = open;
+        self.set_layout(layout)?;
+        if open {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            self.renderer.panel(&self.presentation.layout, &refs)?;
+            self.nerds_updated = self.started.elapsed();
         }
+        Ok(())
+    }
+
+    /// Installs a new geometry: resets the screen, retargets the decoder and
+    /// redraws the status row. Used by both resize and the panel toggle.
+    fn set_layout(&mut self, layout: Layout) -> Result<(), Failure> {
+        self.renderer.reset()?;
+        self.media.set_target(layout.image_pixels);
+        self.presentation.layout = layout;
+        self.renderer
+            .set_compression(self.cli.compress.compression(layout.image_pixels));
+        self.renderer.set_encoding(self.presentation.encoding);
+        self.pending = None;
+        self.last_shown = None;
+        self.write_status()?;
         Ok(())
     }
 
@@ -1493,7 +1514,7 @@ impl<'a> Player<'a> {
         let report = self.nerds_report();
         let lines = report.lines();
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        self.renderer.overlay(&self.presentation.layout, &refs)?;
+        self.renderer.panel(&self.presentation.layout, &refs)?;
         self.nerds_updated = self.started.elapsed();
         Ok(())
     }

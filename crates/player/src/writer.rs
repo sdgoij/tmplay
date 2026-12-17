@@ -62,6 +62,7 @@ struct FrameJob {
 enum Job {
     Frame(FrameJob),
     Status { layout: Layout, text: String },
+    Panel { layout: Layout, lines: Vec<String> },
     Overlay { layout: Layout, lines: Vec<String> },
     Clear,
     Reset,
@@ -181,6 +182,18 @@ impl Surface for ThreadedSurface {
         let layout = *layout;
         let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
         self.synchronise(|| Job::Overlay { layout, lines });
+        Ok(())
+    }
+
+    fn panel(&mut self, layout: &Layout, lines: &[&str]) -> io::Result<()> {
+        let layout = *layout;
+        let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+        let mut state = self.lock();
+        // A panel refresh supersedes an older one that has not been drawn yet.
+        state.queue.retain(|job| !matches!(job, Job::Panel { .. }));
+        state.queue.push_back(Job::Panel { layout, lines });
+        drop(state);
+        self.shared.ready.notify_one();
         Ok(())
     }
 
@@ -346,6 +359,11 @@ fn run(mut inner: Box<dyn Surface + Send>, shared: Arc<Shared>, control: Option<
             }
             Job::Status { layout, text } => {
                 let _ = inner.status(&layout, &text);
+                false
+            }
+            Job::Panel { layout, lines } => {
+                let references: Vec<&str> = lines.iter().map(String::as_str).collect();
+                let _ = inner.panel(&layout, &references);
                 false
             }
             Job::Overlay { layout, lines } => {
@@ -520,6 +538,11 @@ mod tests {
         }
 
         fn overlay(&mut self, _layout: &Layout, _lines: &[&str]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn panel(&mut self, _layout: &Layout, _lines: &[&str]) -> io::Result<()> {
+            self.log.lock().unwrap_or_else(|error| error.into_inner()).push("panel");
             Ok(())
         }
 
