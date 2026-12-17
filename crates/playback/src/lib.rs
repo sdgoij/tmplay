@@ -16,6 +16,7 @@ pub mod feed;
 pub mod master;
 pub mod queue;
 pub mod sink;
+pub mod streams;
 
 #[cfg(test)]
 pub(crate) mod testing;

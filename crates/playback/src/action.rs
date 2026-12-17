@@ -20,6 +20,7 @@ pub enum Action {
     NextVisual,
     ToggleScale,
     ToggleStatus,
+    ToggleStats,
     ToggleFullscreen,
     Help,
     Next,

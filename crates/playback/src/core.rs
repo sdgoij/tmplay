@@ -80,6 +80,11 @@ impl Core {
         &self.info
     }
 
+    /// The audio queued ahead of the device, including a preroll hold.
+    pub fn buffered(&self) -> Duration {
+        self.feed.as_ref().map_or(Duration::ZERO, Feed::buffered)
+    }
+
     /// Builds the feed and starts the decode thread. `sink` is the device the
     /// surface opened (it decided after seeing `info().audio`); `muted` is the
     /// starting state. A sink starts the audio track; without one the thread
@@ -919,6 +924,22 @@ mod tests {
         let mut video = open(AV);
         video.start(TARGET, None, false).expect("the decode thread starts");
         assert!(video.analysis().0.is_empty());
+    }
+
+    #[test]
+    fn the_audio_buffer_is_reported() {
+        let (_, _, sink) = FakeSink::new();
+        let mut core = open(TONE);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+
+        let deadline = Instant::now() + WAIT;
+        while core.buffered() == Duration::ZERO {
+            core.tick(Duration::ZERO).expect("the playback ticks");
+            assert!(Instant::now() < deadline, "no audio reached the sink");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(core.buffered() >= Duration::from_millis(1));
     }
 
     #[test]

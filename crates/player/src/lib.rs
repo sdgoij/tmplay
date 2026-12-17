@@ -10,6 +10,7 @@ pub mod halfblock;
 pub mod layout;
 pub mod pacer;
 pub mod renderer;
+pub mod report;
 pub mod stats;
 pub mod status;
 pub mod visual;

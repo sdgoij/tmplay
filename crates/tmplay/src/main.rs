@@ -24,6 +24,7 @@ use frame::{CellMetrics, Size};
 use kitty::Compression;
 use media::{FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
 use playback::queue::{Options, Queue, queue, shuffle};
+use playback::streams;
 use playback::{
     Action, Departure, Feed, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position, item_label,
     starts_new_cycle, stepped_volume,
@@ -33,6 +34,7 @@ use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{Layout, LayoutOptions, Scale};
 use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{ImageEncoding, KittyRenderer, Surface};
+use player::report::Report;
 use player::stats::Stats;
 use player::status::{Status, sanitise};
 use player::visual::{self, Visualizer};
@@ -602,6 +604,8 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 const INPUT_POLL: Duration = Duration::from_millis(50);
 /// How often the loop wakes while it waits for the next frame.
 const AUDIO_POLL: Duration = Duration::from_millis(10);
+/// How often the open stats overlay refreshes its lifetime counters.
+const NERDS_REFRESH: Duration = Duration::from_millis(250);
 /// How late a frame may be and still be shown. A slow first frame leaves the
 /// audio clock ahead of the video; within this bound the frame is presented (the
 /// video is behind but visible, as the window presents it), and past it the
@@ -955,6 +959,7 @@ const HELP: &[&str] = &[
     "left/right  seek 5 s",
     "< / >       previous / next",
     "v           next visual",
+    "i           stats for nerds",
     "?           close help",
 ];
 
@@ -1001,6 +1006,10 @@ struct Player<'a> {
     restart_at_end: bool,
     help: bool,
     resume_after_help: bool,
+    /// Whether the stats-for-nerds overlay covers the video area.
+    nerds: bool,
+    /// When the overlay last redrew, on the playback's wall origin.
+    nerds_updated: Duration,
     seek_to: Option<Duration>,
     pending: Option<VideoFrame>,
     last_shown: Option<Duration>,
@@ -1064,6 +1073,8 @@ impl<'a> Player<'a> {
             restart_at_end: false,
             help: false,
             resume_after_help: false,
+            nerds: false,
+            nerds_updated: Duration::ZERO,
             seek_to: None,
             pending: None,
             last_shown: None,
@@ -1138,6 +1149,9 @@ impl<'a> Player<'a> {
             if self.handle_input(timeout)? {
                 break;
             }
+            if self.nerds && self.started.elapsed().saturating_sub(self.nerds_updated) >= NERDS_REFRESH {
+                self.draw_nerds()?;
+            }
             if self.paused {
                 timeout = INPUT_POLL;
                 continue;
@@ -1211,8 +1225,10 @@ impl<'a> Player<'a> {
                         self.drops = self.drops.saturating_add(1);
                         timeout = Duration::ZERO;
                     } else {
-                        self.renderer.render(&frame.image, &self.presentation.layout)?;
-                        self.frames = self.frames.saturating_add(1);
+                        if !self.nerds {
+                            self.renderer.render(&frame.image, &self.presentation.layout)?;
+                            self.frames = self.frames.saturating_add(1);
+                        }
                         self.write_status()?;
                         self.last_shown = Some(due);
                         timeout = Duration::ZERO;
@@ -1258,6 +1274,9 @@ impl<'a> Player<'a> {
             if self.handle_input(timeout)? {
                 break;
             }
+            if self.nerds && self.started.elapsed().saturating_sub(self.nerds_updated) >= NERDS_REFRESH {
+                self.draw_nerds()?;
+            }
             if self.paused || self.started.elapsed() < next {
                 continue;
             }
@@ -1274,7 +1293,7 @@ impl<'a> Player<'a> {
                     .info
                     .duration
                     .is_none_or(|duration| self.master.now(self.started.elapsed()) >= duration);
-            if self.frames > 0 && at_end && self.media.finished() && self.audio.drained() {
+            if (self.frames > 0 || self.nerds) && at_end && self.media.finished() && self.audio.drained() {
                 if self.restart_at_end {
                     self.seek_to = Some(Duration::ZERO);
                     next = self.started.elapsed();
@@ -1283,8 +1302,10 @@ impl<'a> Player<'a> {
                 break;
             }
 
-            self.render_visual()?;
-            self.frames = self.frames.saturating_add(1);
+            if !self.nerds {
+                self.render_visual()?;
+                self.frames = self.frames.saturating_add(1);
+            }
             self.visual_tick = self.visual_tick.wrapping_add(1);
             self.write_status()?;
 
@@ -1343,6 +1364,8 @@ impl<'a> Player<'a> {
         self.write_status()?;
         if self.help {
             self.renderer.overlay(&self.presentation.layout, HELP)?;
+        } else if self.nerds {
+            self.draw_nerds()?;
         }
         Ok(())
     }
@@ -1429,6 +1452,7 @@ impl<'a> Player<'a> {
     }
 
     fn open_help(&mut self) -> Result<(), Failure> {
+        self.nerds = false;
         self.help = true;
         self.resume_after_help = !self.paused;
         if !self.paused {
@@ -1448,6 +1472,83 @@ impl<'a> Player<'a> {
         self.last_shown = None;
         self.write_status()?;
         Ok(())
+    }
+
+    /// Opens or closes the stats-for-nerds overlay. The clock and sound keep
+    /// running; the picture is replaced by the panel until it closes.
+    fn toggle_nerds(&mut self) -> Result<(), Failure> {
+        self.nerds = !self.nerds;
+        if self.nerds {
+            self.draw_nerds()?;
+        } else {
+            self.renderer.overlay(&self.presentation.layout, &[])?;
+            self.pending = None;
+            self.last_shown = None;
+            self.write_status()?;
+        }
+        Ok(())
+    }
+
+    fn draw_nerds(&mut self) -> Result<(), Failure> {
+        let report = self.nerds_report();
+        let lines = report.lines();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        self.renderer.overlay(&self.presentation.layout, &refs)?;
+        self.nerds_updated = self.started.elapsed();
+        Ok(())
+    }
+
+    fn nerds_report(&self) -> Report {
+        let info = &self.presentation.info;
+        let (protocol, compression) = match self.presentation.kind {
+            Kind::Kitty => (
+                "kitty",
+                encoding_label(
+                    self.presentation.encoding,
+                    self.cli.compress,
+                    self.presentation.layout.image_pixels,
+                ),
+            ),
+            Kind::HalfBlock => ("halfblock", "sgr"),
+        };
+        let render = self.renderer.stats();
+        let millis = |value: Duration| u64::try_from(value.as_millis()).unwrap_or(u64::MAX);
+        Report {
+            title: self.presentation.label.clone(),
+            queue: None,
+            elapsed: self.master.now(self.started.elapsed()),
+            duration: info.duration,
+            paused: self.paused,
+            muted: self.muted,
+            volume: self.volume,
+            video: info.video.as_ref().map(streams::video),
+            audio: info.audio.as_ref().map(streams::audio),
+            visual: self.visual.as_ref().map(|visual| visual.mode().name()),
+            buffered: info.audio.as_ref().map(|_| self.audio.buffered()),
+            target: self.presentation.layout.image_pixels,
+            frames: self.frames,
+            drops: self.drops,
+            backend: media::version(),
+            extra: vec![
+                (
+                    "output",
+                    format!(
+                        "{protocol}  {compression}  {}x{} cells",
+                        self.presentation.layout.terminal.columns, self.presentation.layout.terminal.rows
+                    ),
+                ),
+                (
+                    "render",
+                    format!(
+                        "written={}  bytes={}  encode={}ms  write={}ms",
+                        render.frames,
+                        render.bytes,
+                        millis(render.encode),
+                        millis(render.write)
+                    ),
+                ),
+            ],
+        }
     }
 
     fn write_status(&mut self) -> Result<(), Failure> {
@@ -1511,6 +1612,10 @@ impl<'a> Player<'a> {
                     return Ok(true);
                 }
                 Action::Help => self.close_help()?,
+                Action::ToggleStats => {
+                    self.close_help()?;
+                    self.toggle_nerds()?;
+                }
                 Action::ToggleMute => {
                     self.toggle_mute();
                     self.write_status()?;
@@ -1559,6 +1664,7 @@ impl<'a> Player<'a> {
                 self.write_status()?;
             }
             Action::Help => self.open_help()?,
+            Action::ToggleStats => self.toggle_nerds()?,
             Action::NextVisual => {
                 if let Some(visual) = &mut self.visual {
                     visual.next_mode();
@@ -1596,6 +1702,7 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
             Key::Char(' ') => result = Action::TogglePause,
             Key::Char('m') => result = Action::ToggleMute,
             Key::Char('v') => result = Action::NextVisual,
+            Key::Char('i') => result = Action::ToggleStats,
             Key::Char('?') => result = Action::Help,
             Key::Left => result = Action::Seek(-SEEK_STEP),
             Key::Right => result = Action::Seek(SEEK_STEP),
@@ -2013,6 +2120,7 @@ mod tests {
         assert_eq!(action(&mut parser, b" "), Action::TogglePause);
         assert_eq!(action(&mut parser, b"m"), Action::ToggleMute);
         assert_eq!(action(&mut parser, b"v"), Action::NextVisual);
+        assert_eq!(action(&mut parser, b"i"), Action::ToggleStats);
         assert_eq!(action(&mut parser, b"?"), Action::Help);
         assert_eq!(action(&mut parser, b"\x1b[D"), Action::Seek(-SEEK_STEP));
         assert_eq!(action(&mut parser, b"\x1b[C"), Action::Seek(SEEK_STEP));

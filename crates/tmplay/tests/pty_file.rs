@@ -402,6 +402,46 @@ fn the_help_panel_opens_and_closes() {
 }
 
 #[test]
+fn the_stats_for_nerds_overlay_opens_and_closes() {
+    let mut terminal = FakeTerminal::spawn(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &[AV_FIXTURE, "--mute", "--loop"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"> av.mp4 ", Duration::from_secs(10)),
+        "no status row: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"i").expect("the stats key");
+    assert!(
+        terminal.pump_until(b"stats for nerds", Duration::from_secs(10)),
+        "the stats overlay never appeared: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"aac 44100 Hz 2 ch", Duration::from_secs(10)),
+        "the audio row is missing: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"i").expect("the close key");
+    terminal.send(b" ").expect("the pause key");
+    assert!(
+        terminal.pump_until(b" paused ", Duration::from_secs(10)),
+        "no paused row: {}",
+        terminal.captured_text()
+    );
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the player");
+    assert!(status.success(), "playback failed after the stats overlay");
+}
+
+#[test]
 fn a_directory_queues_its_files_and_the_keys_move_between_them() {
     let directory = std::env::temp_dir().join(format!("tmplay-queue-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);

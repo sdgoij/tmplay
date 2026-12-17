@@ -99,6 +99,11 @@ own order: M3U/M3U8, PLS, XSPF and WPL entries resolve against the playlist's
 directory, `file://` URIs are decoded, and a network URL is reported and
 skipped. An HLS `.m3u8` (one carrying `#EXT-X-` tags) is handed to the decoder
 as one stream instead of being expanded. `?` shows the key help.
+`i` toggles the stats-for-nerds overlay: the item's codec, resolution, bit
+depth, HDR transfer, frame rate and rotation, the audio stream, the decode
+target, frames shown and dropped, the queued audio buffer, and the output and
+renderer counters for the surface (protocol, size, encode and write time in the
+terminal; window layout and tick in the window).
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
 `--max-pixels`, `--viz spectrum|scope|starfield|cover` and
@@ -212,13 +217,15 @@ so its picture is a 720×720 square.
 | `v` | cycle the audio visualisation (audio-only items) |
 | `f` | toggle fit / stretch |
 | `s` | toggle the OSD |
+| `i` | stats for nerds overlay |
 | `?` | help overlay (`Esc` closes it first) |
 | `<` / `>`, PageUp / PageDown | previous / next item |
 
 The window takes the terminal's flags where they make sense: `--start`,
 `--mute`, `--loop`, `--shuffle`, `--depth`, `--scale` (fit or stretch),
 `--viz`, `--fps`, `--max-pixels`, `--no-status` (the OSD starts hidden) and
-`--stats` (frame counters over the picture, and a summary on close). The
+`--stats` (the stats-for-nerds overlay starts visible, and a summary prints on
+close). The
 terminal-only `--protocol`, `--encode`, `--compress`, `--cell-size` and
 `--no-alt-screen` are rejected when combined with `--gui` rather than ignored.
 

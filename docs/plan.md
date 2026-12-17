@@ -51,6 +51,7 @@ While playing:
 | `s` | Toggle the status row |
 | `c` | Cycle compression off / fast / best |
 | `[`, `]` | Decrease / increase the frame-rate cap |
+| `i` | Stats for nerds overlay |
 | `?` | Help overlay |
 
 The status row is the last terminal row and is plain text, not an image:
@@ -1189,6 +1190,7 @@ The window's keys, where they differ from the terminal:
 | `f` | toggle fit / stretch |
 | `F`, double-click | toggle fullscreen |
 | `s` | toggle the OSD |
+| `i` | stats for nerds overlay |
 | `<`, `>`, PageUp, PageDown | previous / next item |
 | `?` | help overlay |
 

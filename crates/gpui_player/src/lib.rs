@@ -21,7 +21,9 @@ use gpui::{
     RenderImage, ResizeEdge, ScrollDelta, ScrollEvent, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds,
     WindowOptions, div, img, prelude::*, px, rgba, size,
 };
+use playback::streams;
 use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
+use player::report::Report;
 use player::status;
 use player::visual::{Mode, Visualizer};
 
@@ -60,6 +62,7 @@ const HELP: &[&str] = &[
     "f                  fit / stretch",
     "F / double-click   fullscreen",
     "s                  toggle OSD",
+    "i                  stats for nerds",
     "< / > / PgUp/PgDn  previous / next",
     "?                  close help",
 ];
@@ -426,6 +429,7 @@ fn action_for(keystroke: &Keystroke) -> Option<Action> {
         "m" => Some(Action::ToggleMute),
         "v" => Some(Action::NextVisual),
         "s" => Some(Action::ToggleStatus),
+        "i" => Some(Action::ToggleStats),
         "?" => Some(Action::Help),
         "f" if shift => Some(Action::ToggleFullscreen),
         "f" => Some(Action::ToggleScale),
@@ -584,6 +588,7 @@ impl Opened {
             error_sink: None,
             help: false,
             resume_after_help: false,
+            nerds: self.stats,
             last_input: Instant::now(),
             hover_edge: None,
             osd_shown: false,
@@ -713,6 +718,8 @@ struct Player {
     help: bool,
     /// The file the help overlay paused, so closing it resumes only that one.
     resume_after_help: bool,
+    /// Whether the stats-for-nerds overlay is open.
+    nerds: bool,
     /// When the last mouse or key input arrived; the OSD's idle clock.
     last_input: Instant,
     /// The resize edge the pointer is over, or `None`; it drives the cursor.
@@ -960,12 +967,16 @@ impl Player {
         true
     }
 
-    /// Routes a key: `Esc` closes the help first, then leaves fullscreen, then
-    /// closes the window; every other key goes through the action map.
+    /// Routes a key: `Esc` closes the help first, then the stats overlay, then
+    /// leaves fullscreen, then closes the window; every other key goes through
+    /// the action map.
     fn handle_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
         if keystroke.key == "escape" {
             if self.help {
                 self.set_help(false, cx);
+            } else if self.nerds {
+                self.nerds = false;
+                cx.notify();
             } else if window.is_fullscreen() {
                 window.toggle_fullscreen();
                 cx.notify();
@@ -989,6 +1000,7 @@ impl Player {
                 return;
             }
             Action::Help => self.set_help(!self.help, cx),
+            Action::ToggleStats => self.nerds = !self.nerds,
             // Cycle the audio-only visualisation; a video item has none.
             Action::NextVisual => {
                 if let Some(visual) = self.visual.as_mut() {
@@ -1261,25 +1273,12 @@ impl Render for Player {
             screen = screen.child(self.notice_banner(notice));
         }
 
-        // The `--stats` overlay sits at the top-left, over the picture, where it
-        // cannot be clipped: `screen` has an explicit content height.
-        if self.stats {
-            screen = screen.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .px_3()
-                    .py_2()
-                    .bg(rgba(0x000000cc))
-                    .text_sm()
-                    .text_color(gpui::rgb(0xf0f0f0))
-                    .child(SharedString::from(stats_line(
-                        self.frames,
-                        self.core.as_ref().map_or(0, Core::drops),
-                        self.target,
-                    ))),
-            );
+        // The stats-for-nerds panel sits at the top-left, over the picture,
+        // where it cannot be clipped: `screen` has an explicit content height.
+        if self.nerds
+            && let Some(core) = self.core.as_ref()
+        {
+            screen = screen.child(self.nerds_overlay(core));
         }
 
         // Show a resize cursor while the pointer is over a handle. `hover_edge`
@@ -1409,6 +1408,82 @@ impl Player {
             )
     }
 
+    /// Everything the stats-for-nerds overlay shows for the current item.
+    fn nerds_report(&self, core: &Core) -> Report {
+        let info = core.info();
+        Report {
+            title: self.title.to_string(),
+            queue: (self.files.len() > 1).then(|| (self.index + 1, self.files.len())),
+            elapsed: core.position(self.wall.elapsed()),
+            duration: info.duration,
+            paused: core.paused(),
+            muted: core.muted(),
+            volume: core.volume(),
+            video: info.video.as_ref().map(streams::video),
+            audio: info.audio.as_ref().map(streams::audio),
+            visual: self.visual.as_ref().map(|visual| visual.mode().name()),
+            buffered: info.audio.as_ref().map(|_| core.buffered()),
+            target: self.target,
+            frames: self.frames,
+            drops: core.drops(),
+            backend: media::version(),
+            extra: vec![(
+                "output",
+                format!(
+                    "window  {}  tick={} ms",
+                    if keeps_aspect(self.fit, self.visual.is_some()) {
+                        "fit"
+                    } else {
+                        "stretch"
+                    },
+                    TICK.as_millis()
+                ),
+            )],
+        }
+    }
+
+    /// The top-left stats-for-nerds panel `i` toggles and `--stats` opens.
+    fn nerds_overlay(&self, core: &Core) -> impl IntoElement {
+        let report = self.nerds_report(core);
+        let heading = report.heading();
+        let fields = report.fields();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .bg(rgba(0x000000cc))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(0xf0f0f0))
+                    .child(SharedString::from(heading)),
+            )
+            .children(fields.into_iter().map(|(key, value)| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .text_sm()
+                            .text_color(gpui::rgb(0x9ca3af))
+                            .child(SharedString::from(key)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(gpui::rgb(0xf0f0f0))
+                            .child(SharedString::from(value)),
+                    )
+            }))
+    }
+
     /// The full-window help panel `?` toggles: a dark sheet centred over the
     /// picture, listing this window's keys.
     fn help_overlay(&self) -> impl IntoElement {
@@ -1500,6 +1575,7 @@ mod tests {
             ("f", Action::ToggleScale),
             ("F", Action::ToggleFullscreen),
             ("s", Action::ToggleStatus),
+            ("i", Action::ToggleStats),
             ("?", Action::Help),
             ("left", Action::Seek(-SEEK_STEP)),
             ("right", Action::Seek(SEEK_STEP)),
