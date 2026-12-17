@@ -265,6 +265,11 @@ fn drive(
                 Step::Seeked => continue 'playing,
                 Step::Stop => return Ok(()),
             }
+            match apply_pending(&mut state, &mut filters, commands, &mut queue)? {
+                Step::Continue => {}
+                Step::Seeked => continue 'playing,
+                Step::Stop => return Ok(()),
+            }
             if video_finished && audio_finished && produced == 0 && queue.video.is_empty() && queue.audio.is_empty() {
                 break;
             }

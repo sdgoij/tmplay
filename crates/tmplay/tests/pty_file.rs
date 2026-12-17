@@ -430,6 +430,14 @@ fn the_stats_for_nerds_overlay_opens_and_closes() {
     );
 
     terminal.send(b"i").expect("the close key");
+    // Wait for the restored layout's status row before sending the next key:
+    // two keys in one read apply only the last action.
+    let after = terminal.captured().len();
+    assert!(
+        terminal.pump_until_after(after, b"800x450", Duration::from_secs(10)),
+        "the layout was not restored: {}",
+        terminal.captured_text()
+    );
     terminal.send(b" ").expect("the pause key");
     assert!(
         terminal.pump_until(b" paused ", Duration::from_secs(10)),
