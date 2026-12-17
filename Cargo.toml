@@ -47,9 +47,9 @@ tmplay-icon = { path = "crates/icon" }
 kitty = { path = "crates/kitty" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
-playback = { path = "crates/playback" }
-gpui-player = { path = "crates/gpui_player" }
-media = { path = "crates/media" }
+playback = { path = "crates/playback", default-features = false }
+gpui-player = { path = "crates/gpui_player", default-features = false }
+media = { path = "crates/media", default-features = false }
 audio = { path = "crates/audio" }
 testkit = { path = "crates/testkit" }
 

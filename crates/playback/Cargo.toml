@@ -15,7 +15,7 @@ pure-rust = ["media/pure-rust"]
 [dependencies]
 audio.workspace = true
 frame.workspace = true
-media = { workspace = true, default-features = false }
+media.workspace = true
 player.workspace = true
 
 [lints]

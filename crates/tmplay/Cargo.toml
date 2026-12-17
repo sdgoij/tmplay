@@ -16,11 +16,11 @@ pure-rust = ["media/pure-rust", "playback/pure-rust", "gpui-player/pure-rust"]
 clap.workspace = true
 audio.workspace = true
 frame.workspace = true
-gpui-player = { workspace = true, default-features = false }
+gpui-player.workspace = true
 kitty.workspace = true
-media = { workspace = true, default-features = false }
+media.workspace = true
 player.workspace = true
-playback = { workspace = true, default-features = false }
+playback.workspace = true
 terminal.workspace = true
 
 [dev-dependencies]

@@ -20,8 +20,8 @@ gpui = "0.3"
 # servers; the features resolve to nothing on the other platforms.
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image = "0.25"
-media = { workspace = true, default-features = false }
-playback = { workspace = true, default-features = false }
+media.workspace = true
+playback.workspace = true
 player.workspace = true
 tmplay-icon.workspace = true
 
