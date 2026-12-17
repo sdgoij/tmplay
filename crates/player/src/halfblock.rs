@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use frame::{Frame as PixelFrame, Grid, PixelFormat, Size};
 use terminal::TerminalSize;
+use terminal::color::{Depth, index16, index256};
 
 use crate::layout::{Layout, LayoutOptions};
 use crate::renderer::{CLEAR_SCREEN, Surface, append_panel, count, write_overlay, write_status};
@@ -32,8 +33,74 @@ pub fn layout(terminal: TerminalSize, source: Size, options: LayoutOptions) -> O
     Some(layout)
 }
 
+/// A pixel colour quantised for the terminal's colour depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    True([u8; 3]),
+    Palette(u8),
+}
+
+/// Writes the foreground part of an SGR for `ink`.
+fn write_foreground(out: &mut String, ink: Ink) {
+    match ink {
+        Ink::True([r, g, b]) => {
+            let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
+        }
+        Ink::Palette(index) if index >= 16 => {
+            let _ = write!(out, "\x1b[38;5;{index}m");
+        }
+        Ink::Palette(index) if index < 8 => {
+            let _ = write!(out, "\x1b[{}m", 30 + index);
+        }
+        Ink::Palette(index) => {
+            let _ = write!(out, "\x1b[{}m", 90 + index - 8);
+        }
+    }
+}
+
+/// Writes the background part of an SGR for `ink`.
+fn write_background(out: &mut String, ink: Ink) {
+    match ink {
+        Ink::True([r, g, b]) => {
+            let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
+        }
+        Ink::Palette(index) if index >= 16 => {
+            let _ = write!(out, "\x1b[48;5;{index}m");
+        }
+        Ink::Palette(index) if index < 8 => {
+            let _ = write!(out, "\x1b[{}m", 40 + index);
+        }
+        Ink::Palette(index) => {
+            let _ = write!(out, "\x1b[{}m", 100 + index - 8);
+        }
+    }
+}
+
+/// Writes one SGR that sets both colours for `top` and `bottom`.
+fn write_foreground_background(out: &mut String, top: Ink, bottom: Ink) {
+    match (top, bottom) {
+        (Ink::True([tr, tg, tb]), Ink::True([br, bg, bb])) => {
+            let _ = write!(out, "\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m");
+        }
+        (Ink::Palette(top), Ink::Palette(bottom)) if top >= 16 && bottom >= 16 => {
+            let _ = write!(out, "\x1b[38;5;{top};48;5;{bottom}m");
+        }
+        (Ink::Palette(top), Ink::Palette(bottom)) if top < 16 && bottom < 16 => {
+            let foreground = if top < 8 { 30 + top } else { 90 + top - 8 };
+            let background = if bottom < 8 { 40 + bottom } else { 100 + bottom - 8 };
+            let _ = write!(out, "\x1b[{foreground};{background}m");
+        }
+        (top, bottom) => {
+            write_foreground(out, top);
+            write_background(out, bottom);
+        }
+    }
+}
+
 pub struct HalfBlockRenderer<W: Write> {
     writer: W,
+    /// The colour depth the terminal's SGR parser accepts.
+    depth: Depth,
     /// The cells the last picture covered, so `clear` erases exactly those.
     shown: Option<(Grid, Grid)>,
     /// The pixels of the last frame at the same geometry. A cell whose two
@@ -51,9 +118,10 @@ pub struct HalfBlockRenderer<W: Write> {
 }
 
 impl<W: Write> HalfBlockRenderer<W> {
-    pub fn new(writer: W) -> Self {
+    pub fn new(writer: W, depth: Depth) -> Self {
         Self {
             writer,
+            depth,
             shown: None,
             previous: None,
             buffer: String::new(),
@@ -124,10 +192,11 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
         };
 
         let started = Instant::now();
+        let depth = self.depth;
         let out = &mut self.buffer;
         out.clear();
-        let mut foreground: Option<[u8; 3]> = None;
-        let mut background: Option<[u8; 3]> = None;
+        let mut foreground: Option<Ink> = None;
+        let mut background: Option<Ink> = None;
         // A first frame, or one after a clear or a resize, has nothing to
         // compare against and is drawn in full.
         let mut written = previous.is_none();
@@ -163,13 +232,13 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
                     skip = 0;
                 }
 
-                let top = cell(data, width, x, line * 2);
-                let bottom = cell(data, width, x, line * 2 + 1);
+                let top = ink(depth, cell(data, width, x, line * 2));
+                let bottom = ink(depth, cell(data, width, x, line * 2 + 1));
                 if top == bottom {
                     // One colour fills the cell, so a full block needs only the
                     // foreground and leaves the background untouched.
                     if foreground != Some(top) {
-                        let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
+                        write_foreground(out, top);
                         foreground = Some(top);
                     }
                     out.push('█');
@@ -180,19 +249,15 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
                     if background != Some(bottom) {
                         // Both halves changed: one CSI sets both colours and
                         // saves the second `CSI` introducer and terminators.
-                        let _ = write!(
-                            out,
-                            "\x1b[38;2;{};{};{};48;2;{};{};{}m",
-                            top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]
-                        );
+                        write_foreground_background(out, top, bottom);
                         foreground = Some(top);
                         background = Some(bottom);
                     } else {
-                        let _ = write!(out, "\x1b[38;2;{};{};{}m", top[0], top[1], top[2]);
+                        write_foreground(out, top);
                         foreground = Some(top);
                     }
                 } else if background != Some(bottom) {
-                    let _ = write!(out, "\x1b[48;2;{};{};{}m", bottom[0], bottom[1], bottom[2]);
+                    write_background(out, bottom);
                     background = Some(bottom);
                 }
                 out.push('▀');
@@ -292,6 +357,15 @@ impl<W: Write> Surface for HalfBlockRenderer<W> {
     }
 }
 
+/// Quantises one pixel for the renderer's colour depth.
+fn ink(depth: Depth, rgb: [u8; 3]) -> Ink {
+    match depth {
+        Depth::TrueColor => Ink::True(rgb),
+        Depth::Ansi256 => Ink::Palette(index256(rgb)),
+        Depth::Ansi16 => Ink::Palette(index16(rgb)),
+    }
+}
+
 /// Whether the cell's two pixels match the previous frame's.
 fn same_cell(previous: &[u8], current: &[u8], width: u32, x: u32, line: u32) -> bool {
     let stride = width as usize * 3;
@@ -384,7 +458,7 @@ mod tests {
         )
         .expect("a half-block layout");
         let sink = Recorder::default();
-        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        let mut renderer = HalfBlockRenderer::new(sink.clone(), Depth::TrueColor);
         renderer.render(&frame(), &layout).expect("a frame");
         sink.clear();
 
@@ -411,7 +485,7 @@ mod tests {
     fn an_unchanged_frame_is_not_repainted() {
         let layout = example();
         let sink = Recorder::default();
-        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        let mut renderer = HalfBlockRenderer::new(sink.clone(), Depth::TrueColor);
         renderer.render(&frame(), &layout).expect("a frame");
         let after_first = sink.len();
         assert!(after_first > 0);
@@ -424,7 +498,7 @@ mod tests {
     fn only_the_changed_cell_is_repainted() {
         let layout = example();
         let sink = Recorder::default();
-        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        let mut renderer = HalfBlockRenderer::new(sink.clone(), Depth::TrueColor);
         renderer.render(&frame(), &layout).expect("a frame");
         sink.clear();
 
@@ -446,7 +520,7 @@ mod tests {
     fn a_clear_forces_the_next_frame_to_be_drawn_in_full() {
         let layout = example();
         let sink = Recorder::default();
-        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        let mut renderer = HalfBlockRenderer::new(sink.clone(), Depth::TrueColor);
         renderer.render(&frame(), &layout).expect("a frame");
         renderer.clear().expect("a clear");
         sink.clear();
@@ -460,7 +534,7 @@ mod tests {
     fn a_reset_erases_the_screen_and_forces_a_full_repaint() {
         let layout = example();
         let sink = Recorder::default();
-        let mut renderer = HalfBlockRenderer::new(sink.clone());
+        let mut renderer = HalfBlockRenderer::new(sink.clone(), Depth::TrueColor);
         renderer.render(&frame(), &layout).expect("a frame");
         sink.clear();
 
@@ -487,7 +561,7 @@ mod tests {
         let layout = example();
         let mut writer = Vec::new();
         {
-            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::TrueColor);
             renderer.render(&frame(), &layout).expect("a frame");
         }
 
@@ -502,9 +576,70 @@ mod tests {
     }
 
     #[test]
+    fn the_256_palette_replaces_truecolor_sgr() {
+        let layout = example();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::Ansi256);
+            renderer.render(&frame(), &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\x1b[38;5;196;48;5;46m▀"), "{text:?}");
+        assert!(text.contains("\x1b[38;5;21;48;5;226m▀"), "{text:?}");
+        assert!(text.contains("\x1b[38;5;233;48;5;239m▀"), "{text:?}");
+        assert!(text.contains("\x1b[38;5;236;48;5;242m▀"), "{text:?}");
+        assert!(
+            !text.contains("38;2;") && !text.contains("48;2;"),
+            "no 24-bit SGR: {text:?}"
+        );
+        assert_eq!(text.matches('▀').count(), 4);
+    }
+
+    #[test]
+    fn the_16_palette_uses_basic_and_bright_sgr() {
+        let layout = example();
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::Ansi16);
+            renderer.render(&frame(), &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\x1b[91;102m▀"), "{text:?}");
+        assert!(text.contains("\x1b[34;103m▀"), "{text:?}");
+        assert!(text.contains("\x1b[30;100m▀"), "{text:?}");
+        assert!(
+            !text.contains("38;2;") && !text.contains("48;2;"),
+            "no 24-bit SGR: {text:?}"
+        );
+        assert!(
+            !text.contains("38;5;") && !text.contains("48;5;"),
+            "no 256-colour SGR: {text:?}"
+        );
+        assert_eq!(text.matches('▀').count(), 4);
+    }
+
+    #[test]
+    fn a_uniform_cell_uses_a_full_block_in_the_16_palette() {
+        let layout = example();
+        let data = [255u8, 0, 0].repeat(8);
+        let uniform = PixelFrame::new(Size::new(2, 4), PixelFormat::Rgb24, data).expect("a frame");
+        let mut writer = Vec::new();
+        {
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::Ansi16);
+            renderer.render(&uniform, &layout).expect("a frame");
+        }
+
+        let text = String::from_utf8_lossy(&writer);
+        assert!(text.contains("\x1b[91m█"), "{text:?}");
+        assert_eq!(text.matches('█').count(), 4);
+    }
+
+    #[test]
     fn a_frame_of_the_wrong_size_is_refused() {
         let layout = example();
-        let mut renderer = HalfBlockRenderer::new(Vec::new());
+        let mut renderer = HalfBlockRenderer::new(Vec::new(), Depth::TrueColor);
         let wrong = PixelFrame::filled(Size::new(2, 2), PixelFormat::Rgb24, [0, 0, 0, 255]).expect("a frame");
         let error = renderer.render(&wrong, &layout).expect_err("a size error");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -515,7 +650,7 @@ mod tests {
         let layout = example();
         let mut writer = Vec::new();
         {
-            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::TrueColor);
             renderer.render(&frame(), &layout).expect("a frame");
             renderer.clear().expect("a clear");
         }
@@ -534,7 +669,7 @@ mod tests {
         .expect("a layout");
         let mut writer = Vec::new();
         {
-            let mut renderer = HalfBlockRenderer::new(&mut writer);
+            let mut renderer = HalfBlockRenderer::new(&mut writer, Depth::TrueColor);
             renderer
                 .overlay(&layout, &["tmplay", "space pause"])
                 .expect("an overlay");
@@ -548,7 +683,7 @@ mod tests {
     #[test]
     fn the_renderer_counts_frames_and_blanks() {
         let layout = example();
-        let mut renderer = HalfBlockRenderer::new(Vec::new());
+        let mut renderer = HalfBlockRenderer::new(Vec::new(), Depth::TrueColor);
         assert_eq!(Surface::stats(&renderer).bytes, 0);
 
         renderer.render(&frame(), &layout).expect("a frame");

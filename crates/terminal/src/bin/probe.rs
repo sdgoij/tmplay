@@ -48,5 +48,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     if tmux {
         println!("tmux: yes; the graphics queries are wrapped for passthrough");
     }
+    println!("color: {}", terminal::Depth::detect());
     Ok(())
 }

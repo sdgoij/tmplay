@@ -446,14 +446,18 @@ with the alternate screen.
 
 ## Fallbacks
 
-The half-block renderer is the portability floor: it needs only truecolor SGR
+The half-block renderer is the portability floor: it needs no graphics protocol
 and works in Windows Terminal, Alacritty, GNOME Terminal and over any SSH
 connection.
 
 - The decoder scales directly to `columns × (rows * 2)` pixels (one pixel per
   half cell); there is no second rescale in the client.
 - Each cell prints `▀` (U+2580) with the top pixel as foreground and the bottom
-  pixel as background, using `CSI 38;2;r;g;b m` and `CSI 48;2;r;g;b m`.
+  pixel as background, using `CSI 38;2;r;g;b m` and `CSI 48;2;r;g;b m` on a
+  truecolor terminal. A terminal that does not advertise truecolor gets the
+  same blocks quantised to the 256-colour (`38;5;n`/`48;5;n`) or 16-colour
+  (`30`–`37`/`90`–`97`) palette, chosen by `--color auto`; a terminal that
+  ignores 24-bit SGR would otherwise draw the picture in its default colours.
 - Emit an SGR only when a colour changes, one cursor move per row, and one
   write per frame instead of a cursor move per cell.
 - The same status row, key map and cleanup apply.

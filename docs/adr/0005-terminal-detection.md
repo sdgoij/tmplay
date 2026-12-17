@@ -93,3 +93,11 @@ Negative:
   directly by `swscale`, so there is no second rescale in the client. The PTY
   suite drives the decision with `FakeTerminal::spawn_plain`, which answers the
   size queries and DA1 but no graphics query — the ConPTY-shaped case on Unix.
+- 2026-12-18: half blocks no longer assume 24-bit SGR. A terminal that ignores
+  `38;2`/`48;2` drew the blocks in its default colours (white on black), so
+  `terminal::color::Depth` selects truecolor when the environment advertises it
+  (`COLORTERM`, `TERM_PROGRAM`, `WT_SESSION`, `VTE_VERSION`, kitty/wezterm/
+  alacritty/foot `TERM` names), 256 colours on a `*256color` terminal, and 16
+  colours otherwise. `--color auto|truecolor|256|16` overrides it; the kitty
+  payload always carries truecolor and ignores the setting. `--probe` prints the
+  detected depth.

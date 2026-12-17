@@ -42,6 +42,7 @@ use player::writer::{ThreadedSurface, spawn_output};
 use terminal::Features;
 use terminal::TerminalSize;
 use terminal::capabilities::Protocol;
+use terminal::color::Depth;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
 use terminal::probe::{MAX_PROBE_TIMEOUT, probe};
 use terminal::session::{Options as SessionOptions, RawMode, Session, install_panic_hook, size as terminal_size};
@@ -168,6 +169,16 @@ struct Cli {
     )]
     protocol: ProtocolArg,
 
+    /// The SGR colour depth for the half-block renderer.
+    ///
+    /// `auto` uses 24-bit colour when the terminal advertises it, 256 colours
+    /// on a 256-colour terminal, and 16 colours otherwise. The kitty graphics
+    /// path always carries truecolor and ignores this.
+    ///
+    /// Terminal only.
+    #[arg(long, value_enum, default_value_t = ColorArg::Auto, conflicts_with = "gui")]
+    color: ColorArg,
+
     /// The starting visualisation for a file without video.
     ///
     /// Defaults to the embedded cover art when the file has it, and to the
@@ -239,6 +250,31 @@ fn encoding_label(encoding: ImageEncoding, compression: CompressionArg, pixels: 
     match encoding {
         ImageEncoding::Png => "png",
         ImageEncoding::Rgb => compression.label(pixels),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ColorArg {
+    /// Truecolor when advertised, otherwise 256 or 16 colours.
+    Auto,
+    /// 24-bit SGR (`38;2;r;g;b` / `48;2;r;g;b`).
+    Truecolor,
+    /// 256-colour SGR (`38;5;n` / `48;5;n`).
+    #[value(name = "256")]
+    Ansi256,
+    /// Basic 16-colour SGR (`30`-`37`/`90`-`97` and `40`-`47`/`100`-`107`).
+    #[value(name = "16")]
+    Ansi16,
+}
+
+impl ColorArg {
+    fn resolve(self) -> Depth {
+        match self {
+            Self::Auto => Depth::detect(),
+            Self::Truecolor => Depth::TrueColor,
+            Self::Ansi256 => Depth::Ansi256,
+            Self::Ansi16 => Depth::Ansi16,
+        }
     }
 }
 
@@ -480,6 +516,7 @@ fn run_probe(cli: &Cli) -> Result<(), Failure> {
     if tmux {
         println!("tmux: yes; the graphics queries are wrapped for passthrough");
     }
+    println!("color: {}", cli.color.resolve());
     io::stdout().flush()?;
     Ok(())
 }
@@ -503,6 +540,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
     tmux_note(tmux, cli.protocol, kind);
     let encoding = cli.encode.resolve(&probed.capabilities.features);
+    let depth = cli.color.resolve();
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -524,7 +562,13 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     })?;
     install_panic_hook();
 
-    let mut renderer = open_surface(kind, cli.compress.compression(layout.image_pixels), encoding, tmux)?;
+    let mut renderer = open_surface(
+        kind,
+        cli.compress.compression(layout.image_pixels),
+        encoding,
+        tmux,
+        depth,
+    )?;
     let protocol = match kind {
         Kind::Kitty => "kitty",
         Kind::HalfBlock => "halfblock",
@@ -675,6 +719,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
     tmux_note(tmux, cli.protocol, kind);
     let encoding = cli.encode.resolve(&probed.capabilities.features);
+    let depth = cli.color.resolve();
 
     let mut parser = InputParser::new();
     if parser.feed(&probed.input).into_iter().any(is_quit) {
@@ -712,6 +757,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             cli.compress.compression(presentation.layout.image_pixels),
             encoding,
             tmux,
+            depth,
         )?;
 
         loop {
@@ -914,6 +960,7 @@ fn open_surface(
     compression: Compression,
     encoding: ImageEncoding,
     tmux: bool,
+    depth: Depth,
 ) -> Result<Box<dyn Surface>, Failure> {
     // The kitty renderer writes through a drain thread, so encoding the next
     // frame overlaps writing the previous one. The half-block encode is cheap
@@ -927,7 +974,7 @@ fn open_surface(
             Box::new(ThreadedSurface::with_output(renderer, control, output)?)
         }
         Kind::HalfBlock => {
-            let renderer: Box<dyn Surface + Send> = Box::new(HalfBlockRenderer::new(io::stdout()));
+            let renderer: Box<dyn Surface + Send> = Box::new(HalfBlockRenderer::new(io::stdout(), depth));
             Box::new(ThreadedSurface::new(renderer)?)
         }
     };
@@ -2018,6 +2065,29 @@ mod tests {
         assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "kitty"]).is_ok());
         assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "none"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--protocol", "auto"]).is_err());
+    }
+
+    #[test]
+    fn the_color_depth_can_be_forced() {
+        let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--color", "256"]).expect("a forced colour depth");
+        assert_eq!(cli.color, ColorArg::Ansi256);
+        assert_eq!(cli.color.resolve(), Depth::Ansi256);
+        assert_eq!(
+            Cli::try_parse_from(["tmplay", "clip.mp4", "--color", "16"])
+                .expect("16 colours")
+                .color
+                .resolve(),
+            Depth::Ansi16
+        );
+        assert_eq!(
+            Cli::try_parse_from(["tmplay", "clip.mp4", "--color", "truecolor"])
+                .expect("truecolor")
+                .color
+                .resolve(),
+            Depth::TrueColor
+        );
+        assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--color", "88"]).is_err());
+        assert!(Cli::try_parse_from(["tmplay", "--gui", "--color", "16"]).is_err());
     }
 
     #[test]

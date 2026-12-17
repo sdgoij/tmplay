@@ -12,6 +12,7 @@
 //! parser classifies both.
 
 pub mod capabilities;
+pub mod color;
 pub mod input;
 pub mod probe;
 pub mod reply;
@@ -19,6 +20,7 @@ pub mod session;
 pub mod size;
 
 pub use capabilities::{Capabilities, Features, Protocol, SizeSource};
+pub use color::Depth;
 pub use input::{InputEvent, InputParser, InputReader, Key};
 pub use probe::{MAX_PROBE_TIMEOUT, ProbeError, ProbeResult, probe, probe_sequence};
 pub use reply::{KittyReply, Reply, ReplyParser};

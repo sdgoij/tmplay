@@ -17,6 +17,7 @@ use player::halfblock::{self, HalfBlockRenderer};
 use player::layout::{LayoutOptions, Scale};
 use player::{Surface, demo};
 use terminal::TerminalSize;
+use terminal::color::Depth;
 
 const CELL: CellMetrics = CellMetrics::new(10, 20);
 const SIZES: [(u32, u32); 4] = [(80, 24), (160, 48), (240, 72), (320, 100)];
@@ -90,7 +91,7 @@ fn halfblock_across_terminal_sizes() {
         let size = layout.image_pixels;
 
         // Full redraw: every pixel changes, so every cell is sent.
-        let mut renderer = HalfBlockRenderer::new(std::io::sink());
+        let mut renderer = HalfBlockRenderer::new(std::io::sink(), Depth::TrueColor);
         let mut elapsed = Duration::ZERO;
         let mut bytes = 0u64;
         for tick in 0..iterations {
@@ -105,7 +106,7 @@ fn halfblock_across_terminal_sizes() {
 
         // The demo moves a scan line and a progress bar over static bars, which
         // is what the delta path is for.
-        let mut renderer = HalfBlockRenderer::new(std::io::sink());
+        let mut renderer = HalfBlockRenderer::new(std::io::sink(), Depth::TrueColor);
         let mut elapsed = Duration::ZERO;
         let mut bytes = 0u64;
         for tick in 0..iterations {

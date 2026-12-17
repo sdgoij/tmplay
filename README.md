@@ -108,15 +108,19 @@ takes rows below the picture so playback keeps running; in the window it floats
 over the picture.
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
-`--max-pixels`, `--viz spectrum|scope|starfield|cover` and
-`--protocol auto|kitty|halfblock` are `tmplay --help` options. `--compress auto`
+`--max-pixels`, `--viz spectrum|scope|starfield|cover`,
+`--protocol auto|kitty|halfblock` and `--color auto|truecolor|256|16` are
+`tmplay --help` options. `--compress auto`
 deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
 (default one megapixel) caps the decoded picture and lets the terminal upscale
 it. `--encode auto` (the default) sends a PNG (`f=100`) when the probe confirms
 the terminal decodes one, and raw RGB24 otherwise; `rgb` and `png` force either.
 A PNG is usually fewer bytes and encodes faster on photographic content, and a
 terminal that does not implement `f=100` is detected by the feature query rather
-than guessed. A `--stats` run (for a file or `--demo`) prints one counters line
+than guessed. `--color auto` (the default) chooses 24-bit SGR for a terminal
+that advertises truecolor, the 256-colour palette on a 256-colour terminal,
+and the 16-colour palette otherwise; a forced value overrides the guess. The
+kitty path ignores it because its payload always carries truecolor. A `--stats` run (for a file or `--demo`) prints one counters line
 to stderr after the screen is restored: frames shown, frames dropped, bytes
 written, and encode and write time.
 
@@ -154,8 +158,11 @@ Warp, wayst, iTerm2, xterm.js, and a patched `st`. Inside tmux it needs
 `allow-passthrough on` (tmux 3.3+): the player wraps every graphics command for
 passthrough, and falls back to half blocks with a warning if the terminal's
 reply cannot get back through tmux. Windows Terminal, Alacritty and GNOME
-Terminal do not implement it; `--protocol auto` draws there with truecolor half
-blocks, and `--protocol halfblock` forces that renderer anywhere.
+Terminal do not implement it; `--protocol auto` draws there with half blocks,
+and `--protocol halfblock` forces that renderer anywhere. Half blocks use
+truecolor SGR when the terminal advertises it and quantise to the 256- or
+16-colour palette otherwise, so a terminal that ignores `38;2` still shows a
+colour picture instead of default-coloured blocks.
 
 Capability detection is a query, not a terminal-name guess: the player sends
 the specification's `a=q` query, feature queries, `CSI 14 t`/`CSI 16 t`/
@@ -228,8 +235,9 @@ The window takes the terminal's flags where they make sense: `--start`,
 `--viz`, `--fps`, `--max-pixels`, `--no-status` (the OSD starts hidden) and
 `--stats` (the stats-for-nerds overlay starts visible, and a summary prints on
 close). The
-terminal-only `--protocol`, `--encode`, `--compress`, `--cell-size` and
-`--no-alt-screen` are rejected when combined with `--gui` rather than ignored.
+terminal-only `--protocol`, `--encode`, `--compress`, `--color`, `--cell-size`
+and `--no-alt-screen` are rejected when combined with `--gui` rather than
+ignored.
 
 Sound comes from the same `audio::Output` the terminal uses: one device is
 opened for the queue and reused, its playhead is the master clock when it
