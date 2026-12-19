@@ -86,7 +86,8 @@ just play crates/media/fixtures/av/av.mp4
 just play crates/media/fixtures/audio/tone.flac   # an audio visualisation
 ```
 
-During playback, `q` or Escape quits, Space pauses, `m` mutes, `v` cycles the
+While something is playing, the display and system are kept awake; pausing
+releases the request. During playback, `q` or Escape quits, Space pauses, `m` mutes, `v` cycles the
 audio visualisation, the up and down arrows step the volume by five percent
 (a step unmutes, so the change is audible), the left and right arrows seek by
 five seconds, and `<` and `>` move to the previous or next file in the queue.

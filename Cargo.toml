@@ -85,6 +85,12 @@ anyhow = "1"
 # Windows resources: the executable icon embedded by `crates/tmplay/build.rs`.
 embed-resource = "3"
 
+# Keep the display and system awake while playback runs. MIT; covers
+# SetThreadExecutionState on Windows, IOPMAssertion on macOS and the
+# ScreenSaver/systemd-logind D-Bus inhibitors on Linux, avoiding hand-written
+# unsafe FFI in a workspace that denies it.
+keepawake = "0.6"
+
 # Windows console attachment for the GUI-subsystem binary.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

@@ -26,7 +26,7 @@ use media::{FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
 use playback::queue::{Options, Queue, queue, shuffle};
 use playback::streams;
 use playback::{
-    Action, Departure, Feed, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position, item_label,
+    Action, Awake, Departure, Feed, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position, item_label,
     starts_new_cycle, stepped_volume,
 };
 use player::demo;
@@ -560,91 +560,102 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     let mut layout = compute_layout(kind, terminal, cell, source, options)
         .ok_or_else(|| Failure::new(1, "the terminal is too small to draw a frame"))?;
 
-    let _session = Session::enter(SessionOptions {
-        alternate_screen: !cli.no_alt_screen,
-    })?;
-    install_panic_hook();
+    let mut awake = Awake::new();
+    awake.set_playing(true);
+    let stats = {
+        let _session = Session::enter(SessionOptions {
+            alternate_screen: !cli.no_alt_screen,
+        })?;
+        install_panic_hook();
 
-    let mut renderer = open_surface(
-        kind,
-        cli.compress.compression(layout.image_pixels),
-        encoding,
-        tmux,
-        depth,
-    )?;
-    let protocol = match kind {
-        Kind::Kitty => "kitty",
-        Kind::Sixel => "sixel",
-        Kind::HalfBlock => "halfblock",
-    };
+        let mut renderer = open_surface(
+            kind,
+            cli.compress.compression(layout.image_pixels),
+            encoding,
+            tmux,
+            depth,
+        )?;
+        let protocol = match kind {
+            Kind::Kitty => "kitty",
+            Kind::Sixel => "sixel",
+            Kind::HalfBlock => "halfblock",
+        };
 
-    let start = Instant::now();
-    let mut index = 0u64;
+        let start = Instant::now();
+        let mut index = 0u64;
 
-    loop {
-        let target = frame_time(index, cli.fps);
-        let remaining = target.saturating_sub(start.elapsed());
+        loop {
+            let target = frame_time(index, cli.fps);
+            let remaining = target.saturating_sub(start.elapsed());
 
-        let mut quit = false;
-        if let Some(bytes) = reader.recv_timeout(remaining) {
-            quit |= process(&mut parser, &bytes);
-        }
-        while let Some(bytes) = reader.try_recv() {
-            quit |= process(&mut parser, &bytes);
-        }
-        if quit {
-            break;
-        }
-        if start.elapsed() < target {
-            continue;
-        }
+            let mut quit = false;
+            if let Some(bytes) = reader.recv_timeout(remaining) {
+                quit |= process(&mut parser, &bytes);
+            }
+            while let Some(bytes) = reader.try_recv() {
+                quit |= process(&mut parser, &bytes);
+            }
+            if quit {
+                break;
+            }
+            if start.elapsed() < target {
+                continue;
+            }
 
-        if let Ok(current) = terminal_size()
-            && (current.columns != layout.terminal.columns || current.rows != layout.terminal.rows)
-        {
-            let resized = TerminalSize::cells(current.columns, current.rows);
-            if let Some(new_layout) = compute_layout(kind, resized, cell, source, options) {
-                renderer.clear()?;
-                layout = new_layout;
-                renderer.set_compression(cli.compress.compression(layout.image_pixels));
-                renderer.set_encoding(encoding);
+            if let Ok(current) = terminal_size()
+                && (current.columns != layout.terminal.columns || current.rows != layout.terminal.rows)
+            {
+                let resized = TerminalSize::cells(current.columns, current.rows);
+                if let Some(new_layout) = compute_layout(kind, resized, cell, source, options) {
+                    renderer.clear()?;
+                    layout = new_layout;
+                    renderer.set_compression(cli.compress.compression(layout.image_pixels));
+                    renderer.set_encoding(encoding);
+                }
+            }
+
+            let frame = demo::frame(layout.image_pixels, index)?;
+            renderer.render(&frame, &layout)?;
+
+            let compression = match kind {
+                Kind::Kitty => encoding_label(encoding, cli.compress, layout.image_pixels),
+                Kind::Sixel => "rgb",
+                Kind::HalfBlock => "sgr",
+            };
+            let status = Status {
+                label: "demo".to_owned(),
+                elapsed: target,
+                duration: None,
+                fps: cli.fps,
+                paused: false,
+                muted: false,
+                volume: 100,
+                protocol,
+                compression,
+                visual: None,
+                size: layout.image_pixels,
+            };
+            renderer.status(&layout, &status.line())?;
+
+            index = index.saturating_add(1);
+            if cli.frames.is_some_and(|limit| index >= limit) {
+                break;
             }
         }
 
-        let frame = demo::frame(layout.image_pixels, index)?;
-        renderer.render(&frame, &layout)?;
-
-        let compression = match kind {
-            Kind::Kitty => encoding_label(encoding, cli.compress, layout.image_pixels),
-            Kind::Sixel => "rgb",
-            Kind::HalfBlock => "sgr",
-        };
-        let status = Status {
-            label: "demo".to_owned(),
-            elapsed: target,
-            duration: None,
-            fps: cli.fps,
-            paused: false,
-            muted: false,
-            volume: 100,
-            protocol,
-            compression,
-            visual: None,
-            size: layout.image_pixels,
-        };
-        renderer.status(&layout, &status.line())?;
-
-        index = index.saturating_add(1);
-        if cli.frames.is_some_and(|limit| index >= limit) {
-            break;
-        }
+        renderer.clear()?;
+        cli.stats.then(|| {
+            let render = renderer.stats();
+            let coalesced = index.saturating_sub(render.frames);
+            Stats::with_render(render.frames, coalesced, render).line()
+        })
+    };
+    awake.set_playing(false);
+    if let Some(warning) = awake.take_warning() {
+        eprintln!("tmplay: {warning}");
     }
-
-    renderer.clear()?;
-    if cli.stats {
-        let render = renderer.stats();
-        let coalesced = index.saturating_sub(render.frames);
-        eprintln!("{}", Stats::with_render(render.frames, coalesced, render).line());
+    if let Some(stats) = stats {
+        eprintln!("{stats}");
     }
     Ok(())
 }
@@ -750,6 +761,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     let mut first_item = true;
     let mut frames = 0u64;
     let mut drops = 0u64;
+    let mut awake = Awake::new();
 
     let stats = {
         let _session = Session::enter(SessionOptions {
@@ -783,9 +795,12 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
                 &mut item.media,
                 audio,
                 presentation,
-                &reader,
-                &mut parser,
-                &mut *renderer,
+                Handles {
+                    reader: &reader,
+                    parser: &mut parser,
+                    renderer: &mut *renderer,
+                    awake: &mut awake,
+                },
             );
             player.seek_to = start.filter(|start| !start.is_zero());
             // A queue of one loops by seeking, which keeps the visualisation
@@ -794,9 +809,16 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
             player.restart_at_end = cli.r#loop && total == 1;
             let played = player.run();
             let departure = player.departure();
-            frames = frames.saturating_add(player.frames());
-            drops = drops.saturating_add(player.drops());
-            device.restore(player.into_sink());
+            let item_frames = player.frames();
+            let item_drops = player.drops();
+            let sink = player.into_sink();
+            awake.set_playing(false);
+            if let Some(warning) = awake.take_warning() {
+                warnings.push(warning);
+            }
+            frames = frames.saturating_add(item_frames);
+            drops = drops.saturating_add(item_drops);
+            device.restore(sink);
             let cleared = renderer.clear();
 
             match played {
@@ -1050,6 +1072,14 @@ impl Presentation {
     }
 }
 
+/// The reader, input parser, surface and wake handle one item borrows.
+struct Handles<'a> {
+    reader: &'a InputReader,
+    parser: &'a mut InputParser,
+    renderer: &'a mut dyn Surface,
+    awake: &'a mut Awake,
+}
+
 /// The file playback loop.
 struct Player<'a> {
     cli: &'a Cli,
@@ -1062,6 +1092,7 @@ struct Player<'a> {
     reader: &'a InputReader,
     parser: &'a mut InputParser,
     renderer: &'a mut dyn Surface,
+    awake: &'a mut Awake,
     paused: bool,
     muted: bool,
     /// The device gain in percent; the output keeps the authoritative copy.
@@ -1096,9 +1127,7 @@ impl<'a> Player<'a> {
         media: &'a mut Media,
         audio: Option<Box<dyn Sink>>,
         presentation: Presentation,
-        reader: &'a InputReader,
-        parser: &'a mut InputParser,
-        renderer: &'a mut dyn Surface,
+        handles: Handles<'a>,
     ) -> Self {
         let started = Instant::now();
         // A reused device's playhead counts from earlier items. Start this
@@ -1131,9 +1160,10 @@ impl<'a> Player<'a> {
             master,
             started,
             presentation,
-            reader,
-            parser,
-            renderer,
+            reader: handles.reader,
+            parser: handles.parser,
+            renderer: handles.renderer,
+            awake: handles.awake,
             paused: false,
             muted: cli.mute,
             volume,
@@ -1176,6 +1206,7 @@ impl<'a> Player<'a> {
     }
 
     fn run(&mut self) -> Result<Option<String>, Failure> {
+        self.awake.set_playing(true);
         if self.visual.is_some() {
             self.run_visual()
         } else {
@@ -1478,6 +1509,7 @@ impl<'a> Player<'a> {
 
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
+        self.awake.set_playing(!self.paused);
         if self.paused {
             self.master.pause(self.started.elapsed());
             if let Some(sink) = self.audio.sink() {

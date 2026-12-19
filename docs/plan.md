@@ -329,6 +329,11 @@ clock.now() = start_offset + (frames_consumed / sample_rate)   // audio
     queued.
 - If audio and video drift by more than 50 ms, the clock wins: video drops or
   repeats a frame; audio is never stretched, cut or resampled to catch up.
+- While playing, `playback::Awake` asks the OS to keep the display and system
+  awake (Windows `SetThreadExecutionState`, macOS `IOPMAssertion`, Linux
+  ScreenSaver and systemd-logind D-Bus inhibitors); pausing releases the hold
+  and quitting drops it. A host that refuses the request keeps playing with
+  one warning.
 - Tests own a `FakeClock`. No test sleeps to wait for a frame.
 
 ## Terminal lifecycle
@@ -963,6 +968,7 @@ crate that needs it.
 | `oxideav-core` | codec types for `oxideav-ac3` (`pure-rust`) | MIT |
 | `lofty` | embedded cover/tag reading (`pure-rust` and cover fallback) | MIT/Apache-2.0 |
 | `thiserror` | named error enums | MIT/Apache-2.0 |
+| `keepawake` | display and idle-sleep inhibition while playing | MIT |
 | `unicode-width` | OSD truncation by display width | MIT/Apache-2.0 |
 | `signal-hook` | `SIGINT`/`SIGTERM` without unsafe | Apache-2.0/MIT |
 | `proptest` | property tests | MIT/Apache-2.0 |

@@ -10,6 +10,7 @@
 //! types, so a surface supplies `Instant::elapsed` and a test supplies numbers.
 
 pub mod action;
+pub mod awake;
 pub mod core;
 pub mod device;
 pub mod feed;
@@ -22,6 +23,7 @@ pub mod streams;
 pub(crate) mod testing;
 
 pub use action::{Action, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP, VOLUME_STEP, clamp_position, stepped_volume};
+pub use awake::Awake;
 pub use core::Core;
 pub use device::Device;
 pub use feed::Feed;

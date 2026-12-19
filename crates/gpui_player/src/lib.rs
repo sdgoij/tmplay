@@ -22,7 +22,7 @@ use gpui::{
     WindowOptions, div, img, prelude::*, px, rgba, size,
 };
 use playback::streams;
-use playback::{Action, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
+use playback::{Action, Awake, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
 use player::report::Report;
 use player::status;
 use player::visual::{Mode, Visualizer};
@@ -582,6 +582,7 @@ impl Opened {
             error: None,
             notice: None,
             osd: self.osd,
+            awake: Awake::new(),
             stats: self.stats,
             frames: 0,
             stats_sink: None,
@@ -730,6 +731,8 @@ struct Player {
     osd_tenths: u128,
     /// Whether the `--stats` overlay shows and a summary prints on close.
     stats: bool,
+    /// Keeps the display awake while the current item is playing.
+    awake: Awake,
     /// Frames shown since the current item was installed.
     frames: u64,
     /// Where the `--stats` summary is written for the caller to print on close.
@@ -869,6 +872,13 @@ impl Player {
         let wall = self.wall.elapsed();
         let mut changed = false;
         let mut ended = false;
+
+        let playing = self.core.as_ref().is_some_and(|core| !core.paused());
+        self.awake.set_playing(playing);
+        if let Some(warning) = self.awake.take_warning() {
+            self.notice = Some(warning);
+            cx.notify();
+        }
 
         if let Some(core) = self.core.as_mut() {
             match core.tick(wall) {
