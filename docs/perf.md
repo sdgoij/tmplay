@@ -428,17 +428,21 @@ colour-bar pattern.
 
 | Variant | Per frame (wall) | Encode | Bytes/frame |
 |---|---|---|---|
-| disturbed | 24.6–25.2 ms | 24.6–25.2 ms | 276 623 |
-| demo | 22.0–22.2 ms | 22.0–22.2 ms | 242 377 |
+| disturbed | 23.7–26.6 ms | 23.7–26.6 ms | 10 474 |
+| demo | 21.6–22.5 ms | 21.6–22.5 ms | 9 179 |
 
-Two consecutive runs; bytes are identical between them and the times agree
-within about 3%. There is no delta path to measure: every frame is a full DCS
-with the palette redefined, so the variants differ only in how compressible
-the picture is. The encoder scans all 256 registers for every band, which is
-where the time goes. Against the 33.3 ms interval for 30 fps, encode alone
-leaves about 8–11 ms of headroom before decode and the terminal's own
-rendering, so sixel at 800x480 is playable but is the tightest of the three
-renderers (kitty without compression encodes the same frame in about 1 ms;
-the half-block numbers above are per cell grid, not per pixel). On the wire
-sixel sits between the two kitty modes: 243–277 kB/frame against 1.5 MB for
-raw base64 and 148 kB for zlib level 1.
+Two consecutive runs, re-measured after fixing a frame-buffer reuse bug in
+`SixelRenderer`: `sixel::encode_into` appends to its output, and the renderer
+had stopped clearing the buffer between frames, so each frame re-sent every
+earlier frame's DCS concatenated onto it (an earlier revision of this entry
+reported the resulting 242–277 kB averages). The bytes above are one clean
+DCS per frame. The picture is the demo's flat colour bars, which RLE to a few
+tens of kilobytes; photographic content is larger and still defined by the
+same single-pass encoder. There is no delta path to measure: every frame is a
+full DCS with the palette redefined, so the variants differ only in how
+compressible the picture is. The encoder scans all 256 registers for every
+band, which is where the time goes. Against the 33.3 ms interval for 30 fps,
+encode alone leaves about 7–11 ms of headroom before decode and the terminal's
+own rendering, so sixel at 800x480 is playable but is the tightest of the
+three renderers (kitty without compression encodes the same frame in about
+1 ms; the half-block numbers above are per cell grid, not per pixel).

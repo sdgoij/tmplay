@@ -140,6 +140,9 @@ impl<W: Write> Surface for SixelRenderer<W> {
 
         let (row, column) = layout.cursor();
 
+        // `encode_into` appends: the buffer is reused between frames, so the
+        // previous frame's DCS must be dropped before the next one is built.
+        self.encoded.clear();
         let started = Instant::now();
         sixel::encode_into(&mut self.encoded, frame).map_err(io::Error::other)?;
         self.encode = self.encode.saturating_add(started.elapsed());
@@ -331,6 +334,21 @@ mod tests {
         assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq"), "wrong prefix: {bytes:?}");
         assert!(bytes.ends_with(b"\x1b\\"), "no terminator: {bytes:?}");
         assert!(bytes.windows(3).any(|window| window == b"#46"), "no palette: {bytes:?}");
+    }
+
+    #[test]
+    fn a_second_frame_replaces_the_first_instead_of_appending() {
+        let sink = Recorder::default();
+        let mut renderer = SixelRenderer::new(sink.clone(), false);
+        renderer.render(&frame(), &example()).expect("a frame");
+        let first = sink.len();
+        sink.clear();
+        renderer.render(&frame(), &example()).expect("a frame");
+        let bytes = sink.bytes();
+        assert_eq!(bytes.len(), first, "the second frame grew: {bytes:?}");
+        let dcs = bytes.windows(3).filter(|window| *window == b"\x1bPq").count();
+        assert_eq!(dcs, 1, "more than one DCS in the second frame: {bytes:?}");
+        assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq"), "wrong prefix: {bytes:?}");
     }
 
     #[test]
