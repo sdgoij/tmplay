@@ -11,17 +11,19 @@
 //! Programming manual (EK-VT3XX-GP-002).
 //!
 //! Only the subset a video player needs is implemented: RGB24 input, one
-//! DCS per frame, a palette of at most 256 registers redefined at the
-//! start of every frame, and run-length encoding for repeated columns.
-//! There is no compression, chunking or delete command in sixel; the
-//! caller owns the terminal lifecycle and repaints from the cursor.
+//! DCS per frame, a palette of at most 256 registers chosen per frame by
+//! median cut, and run-length encoding for repeated columns. The raster
+//! attributes command `"1;1;width;height` declares square pixels and the
+//! image extent: terminals that default to the VT340's 2:1 pixel aspect
+//! (Windows Terminal) would otherwise draw the frame twice as tall. There is
+//! no compression, chunking or delete command in sixel; the caller owns the
+//! terminal lifecycle and repaints from the cursor.
 //!
 //! The caller owns the terminal lifecycle. This crate never writes.
 
 use std::fmt;
-use std::io::Write as _;
 
-use frame::{Frame as PixelFrame, PixelFormat, index256, palette_rgb};
+use frame::{Frame as PixelFrame, PixelFormat};
 
 /// Pixels in one sixel band.
 pub const BAND_HEIGHT: u32 = 6;
@@ -30,13 +32,21 @@ pub const BAND_HEIGHT: u32 = 6;
 /// against four literal characters; a run of three gains nothing.
 const RLE_MIN_RUN: usize = 4;
 
+/// The most palette registers a sixel image can define.
+const MAX_COLORS: usize = 256;
+
+/// Each channel is bucketed to five bits for the histogram and median cut:
+/// 32^3 bins, 128 KiB of counters.
+const HIST_SIDE: usize = 32;
+const HIST_SIZE: usize = HIST_SIDE * HIST_SIDE * HIST_SIDE;
+
 /// Encodes `frame` as one sixel DCS.
 ///
-/// The frame must be RGB24 and non-empty. Colours are quantised with
-/// [`frame::index256`] into at most 256 registers, each redefined at the
-/// start of the DCS from its canonical xterm RGB value on the 0–100
-/// scale. A height that is not a multiple of six is padded with
-/// off-pixels in the last band.
+/// The frame must be RGB24 and non-empty. The palette is built from the frame
+/// with a median cut over a 5-bit RGB histogram and each register is defined
+/// from the average of the pixels assigned to it, on the DEC 0–100 scale. A
+/// height that is not a multiple of six is padded with off-pixels in the last
+/// band.
 pub fn encode(frame: &PixelFrame) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
     encode_into(&mut out, frame)?;
@@ -52,52 +62,115 @@ pub fn encode_into(out: &mut Vec<u8>, frame: &PixelFrame) -> Result<(), EncodeEr
         return Err(EncodeError::Empty);
     }
 
-    let width = frame.size().width;
-    let height = frame.size().height;
+    let width = frame.size().width as usize;
+    let height = frame.size().height as usize;
 
-    let mut used = [false; 256];
-    for pixel in pixels(frame) {
-        used[index256(pixel) as usize] = true;
+    // Histogram in 5-bit RGB bins.
+    let mut counts = vec![0u32; HIST_SIZE];
+    for chunk in frame.data().as_chunks::<3>().0 {
+        counts[bin(chunk[0], chunk[1], chunk[2])] += 1;
     }
 
-    out.extend_from_slice(b"\x1bPq");
-    for (index, &is_used) in used.iter().enumerate() {
-        if !is_used {
+    let boxes = median_cut(&counts);
+    let palette_len = boxes.len();
+    let mut bin_palette = vec![0u8; HIST_SIZE];
+    for (index, region) in boxes.iter().enumerate() {
+        let frame_index = index as u8;
+        for r in region.r0..region.r1 {
+            for g in region.g0..region.g1 {
+                for b in region.b0..region.b1 {
+                    let at = (r << 10) | (g << 5) | b;
+                    if counts[at] != 0 {
+                        bin_palette[at] = frame_index;
+                    }
+                }
+            }
+        }
+    }
+
+    // Map every pixel once and collect exact sums for the register colours.
+    let pixel_count = width * height;
+    let mut indices = vec![0u8; pixel_count];
+    let mut sums = vec![[0u64; 3]; palette_len];
+    let mut color_counts = vec![0u32; palette_len];
+    for (chunk, slot) in frame.data().as_chunks::<3>().0.iter().zip(indices.iter_mut()) {
+        let mapped = bin_palette[bin(chunk[0], chunk[1], chunk[2])];
+        *slot = mapped;
+        let at = mapped as usize;
+        sums[at][0] += u64::from(chunk[0]);
+        sums[at][1] += u64::from(chunk[1]);
+        sums[at][2] += u64::from(chunk[2]);
+        color_counts[at] = color_counts[at].saturating_add(1);
+    }
+
+    // Raster attributes: square pixels and the image extent. Terminals built
+    // on the VT340 default (Windows Terminal) otherwise assume 2:1 pixels.
+    out.extend_from_slice(b"\x1bPq\"1;1;");
+    push_u32(out, frame.size().width);
+    out.push(b';');
+    push_u32(out, frame.size().height);
+
+    for (index, (sum, &count)) in sums.iter().zip(&color_counts).enumerate() {
+        if count == 0 {
             continue;
         }
-        // `index256` only ever selects `16..=255`, which `palette_rgb` covers.
-        let Some(rgb) = palette_rgb(index as u8) else {
-            continue;
-        };
-        let _ = write!(
-            out,
-            "#{};2;{};{};{}",
-            index,
-            scale100(rgb[0]),
-            scale100(rgb[1]),
-            scale100(rgb[2])
-        );
+        let count64 = u64::from(count);
+        let channel = |value: u64| ((value + count64 / 2) / count64) as u8;
+        out.push(b'#');
+        push_u32(out, index as u32);
+        out.extend_from_slice(b";2;");
+        push_u32(out, u32::from(scale100(channel(sum[0]))));
+        out.push(b';');
+        push_u32(out, u32::from(scale100(channel(sum[1]))));
+        out.push(b';');
+        push_u32(out, u32::from(scale100(channel(sum[2]))));
     }
 
-    for band in 0..height.div_ceil(BAND_HEIGHT) {
+    // One mask row per palette register and band: bit `row` of column `x`
+    // is set when that pixel belongs to the register.
+    let mut masks = vec![0u8; palette_len * width];
+    let mut seen = vec![false; palette_len];
+    let mut last = vec![0usize; palette_len];
+    for band in 0..height.div_ceil(BAND_HEIGHT as usize) {
+        seen.fill(false);
+        for row in 0..BAND_HEIGHT as usize {
+            let y = band * BAND_HEIGHT as usize + row;
+            if y >= height {
+                break;
+            }
+            let base = y * width;
+            let bit = 1u8 << row;
+            for (x, &value) in indices[base..base + width].iter().enumerate() {
+                let at = value as usize;
+                masks[at * width + x] |= bit;
+                if !seen[at] {
+                    seen[at] = true;
+                    last[at] = x;
+                } else if x > last[at] {
+                    last[at] = x;
+                }
+            }
+        }
+
         if band > 0 {
             out.push(b'-');
         }
         let mut first_pass = true;
-        for (index, &is_used) in used.iter().enumerate() {
-            if !is_used {
+        for (at, &present) in seen.iter().enumerate() {
+            if !present {
                 continue;
             }
-            let values = column_values(frame, width, band, index as u8);
-            if values.iter().all(|&value| value == 0) {
-                continue;
-            }
-            if !first_pass {
+            if first_pass {
+                first_pass = false;
+            } else {
                 out.push(b'$');
             }
-            first_pass = false;
-            let _ = write!(out, "#{index}");
-            emit_runs(out, &values);
+            out.push(b'#');
+            push_u32(out, at as u32);
+            let end = last[at] + 1;
+            let mask = &mut masks[at * width..at * width + end];
+            emit_runs(out, mask);
+            mask.fill(0);
         }
     }
 
@@ -105,38 +178,147 @@ pub fn encode_into(out: &mut Vec<u8>, frame: &PixelFrame) -> Result<(), EncodeEr
     Ok(())
 }
 
-/// The RGB triple of every pixel, in row order.
-fn pixels(frame: &PixelFrame) -> impl Iterator<Item = [u8; 3]> + '_ {
-    frame
-        .data()
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|bytes| [bytes[0], bytes[1], bytes[2]])
+/// A half-open 5-bit RGB box produced by the median cut.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    r0: usize,
+    r1: usize,
+    g0: usize,
+    g1: usize,
+    b0: usize,
+    b1: usize,
+    count: u32,
+    unsplittable: bool,
 }
 
-/// The 6-bit column value for `index` in each column of one band: bit `row`
-/// is set when the pixel at that row quantises to `index`. Rows past the
-/// frame's height are off.
-fn column_values(frame: &PixelFrame, width: u32, band: u32, index: u8) -> Vec<u8> {
-    let data = frame.data();
-    let height = frame.size().height;
-    (0..width)
-        .map(|x| {
-            let mut value = 0u8;
-            for row in 0..BAND_HEIGHT {
-                let y = band * BAND_HEIGHT + row;
-                if y >= height {
-                    break;
-                }
-                let offset = (y as usize * width as usize + x as usize) * 3;
-                if index256([data[offset], data[offset + 1], data[offset + 2]]) == index {
-                    value |= 1 << row;
+fn bin(r: u8, g: u8, b: u8) -> usize {
+    ((usize::from(r >> 3)) << 10) | ((usize::from(g >> 3)) << 5) | usize::from(b >> 3)
+}
+
+/// Boxes the populated histogram bins into at most [`MAX_COLORS`] regions by
+/// repeatedly splitting the most populous splittable box at the median of its
+/// longest axis. The resulting regions are ordered by their lower corner so
+/// the palette is deterministic.
+fn median_cut(counts: &[u32]) -> Vec<Region> {
+    let mut boxes = vec![Region {
+        r0: 0,
+        r1: HIST_SIDE,
+        g0: 0,
+        g1: HIST_SIDE,
+        b0: 0,
+        b1: HIST_SIDE,
+        count: counts.iter().copied().sum(),
+        unsplittable: false,
+    }];
+
+    while boxes.len() < MAX_COLORS {
+        let Some(best) = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, region)| !region.unsplittable)
+            .max_by_key(|(_, region)| region.count)
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+
+        let region = boxes[best];
+        let mut r_slice = [0u32; HIST_SIDE];
+        let mut g_slice = [0u32; HIST_SIDE];
+        let mut b_slice = [0u32; HIST_SIDE];
+        let (mut r_lo, mut r_hi) = (HIST_SIDE, 0usize);
+        let (mut g_lo, mut g_hi) = (HIST_SIDE, 0usize);
+        let (mut b_lo, mut b_hi) = (HIST_SIDE, 0usize);
+        let mut total = 0u32;
+        for r in region.r0..region.r1 {
+            for g in region.g0..region.g1 {
+                for b in region.b0..region.b1 {
+                    let count = counts[(r << 10) | (g << 5) | b];
+                    if count == 0 {
+                        continue;
+                    }
+                    total += count;
+                    r_slice[r] += count;
+                    g_slice[g] += count;
+                    b_slice[b] += count;
+                    r_lo = r_lo.min(r);
+                    r_hi = r_hi.max(r);
+                    g_lo = g_lo.min(g);
+                    g_hi = g_hi.max(g);
+                    b_lo = b_lo.min(b);
+                    b_hi = b_hi.max(b);
                 }
             }
-            value
-        })
-        .collect()
+        }
+
+        let r_range = r_hi.saturating_sub(r_lo);
+        let g_range = g_hi.saturating_sub(g_lo);
+        let b_range = b_hi.saturating_sub(b_lo);
+        if total == 0 || (r_range == 0 && g_range == 0 && b_range == 0) {
+            boxes[best].unsplittable = true;
+            continue;
+        }
+
+        let (lo, hi, axis) = if r_range >= g_range && r_range >= b_range {
+            (r_lo, r_hi, 0)
+        } else if g_range >= b_range {
+            (g_lo, g_hi, 1)
+        } else {
+            (b_lo, b_hi, 2)
+        };
+        let slice = match axis {
+            0 => &r_slice,
+            1 => &g_slice,
+            _ => &b_slice,
+        };
+        let mut cumulative = 0u32;
+        let mut split_at = hi;
+        for (coordinate, &weight) in slice.iter().enumerate().take(hi + 1).skip(lo) {
+            cumulative += weight;
+            if u64::from(cumulative) * 2 >= u64::from(total) {
+                split_at = coordinate;
+                break;
+            }
+        }
+        let mid = split_at.clamp(lo + 1, hi);
+
+        let mut left = region;
+        left.r0 = r_lo;
+        left.r1 = r_hi + 1;
+        left.g0 = g_lo;
+        left.g1 = g_hi + 1;
+        left.b0 = b_lo;
+        left.b1 = b_hi + 1;
+        let mut right = left;
+        let left_count: u32 = match axis {
+            0 => r_slice[r_lo..mid].iter().sum(),
+            1 => g_slice[g_lo..mid].iter().sum(),
+            _ => b_slice[b_lo..mid].iter().sum(),
+        };
+        match axis {
+            0 => {
+                left.r1 = mid;
+                right.r0 = mid;
+            }
+            1 => {
+                left.g1 = mid;
+                right.g0 = mid;
+            }
+            _ => {
+                left.b1 = mid;
+                right.b0 = mid;
+            }
+        }
+        left.count = left_count.min(total);
+        right.count = total.saturating_sub(left.count);
+        left.unsplittable = false;
+        right.unsplittable = false;
+        boxes[best] = left;
+        boxes.push(right);
+    }
+
+    boxes.sort_by_key(|region| (region.r0, region.g0, region.b0, region.r1, region.g1, region.b1));
+    boxes
 }
 
 /// Writes `values` as sixel characters, run-length encoding runs of
@@ -144,14 +326,16 @@ fn column_values(frame: &PixelFrame, width: u32, band: u32, index: u8) -> Vec<u8
 fn emit_runs(out: &mut Vec<u8>, values: &[u8]) {
     let mut start = 0;
     while start < values.len() {
+        let value = values[start];
         let mut end = start + 1;
-        while end < values.len() && values[end] == values[start] {
+        while end < values.len() && values[end] == value {
             end += 1;
         }
         let run = end - start;
-        let character = values[start] + 63;
+        let character = value + 63;
         if run >= RLE_MIN_RUN {
-            let _ = write!(out, "!{run}");
+            out.push(b'!');
+            push_u32(out, run as u32);
             out.push(character);
         } else {
             for _ in 0..run {
@@ -159,6 +343,24 @@ fn emit_runs(out: &mut Vec<u8>, values: &[u8]) {
             }
         }
         start = end;
+    }
+}
+
+/// Appends a decimal number without going through `fmt`.
+fn push_u32(out: &mut Vec<u8>, mut value: u32) {
+    if value == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut len = 0;
+    while value > 0 {
+        digits[len] = b'0' + (value % 10) as u8;
+        value /= 10;
+        len += 1;
+    }
+    for &digit in digits[..len].iter().rev() {
+        out.push(digit);
     }
 }
 

@@ -331,9 +331,12 @@ mod tests {
         let mut renderer = SixelRenderer::new(sink.clone(), false);
         renderer.render(&frame(), &example()).expect("a frame");
         let bytes = sink.bytes();
-        assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq"), "wrong prefix: {bytes:?}");
+        assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq\"1;1;"), "wrong prefix: {bytes:?}");
         assert!(bytes.ends_with(b"\x1b\\"), "no terminator: {bytes:?}");
-        assert!(bytes.windows(3).any(|window| window == b"#46"), "no palette: {bytes:?}");
+        assert!(
+            bytes.windows(12).any(|window| window == b"#0;2;0;100;0"),
+            "no palette: {bytes:?}"
+        );
     }
 
     #[test]
@@ -348,7 +351,7 @@ mod tests {
         assert_eq!(bytes.len(), first, "the second frame grew: {bytes:?}");
         let dcs = bytes.windows(3).filter(|window| *window == b"\x1bPq").count();
         assert_eq!(dcs, 1, "more than one DCS in the second frame: {bytes:?}");
-        assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq"), "wrong prefix: {bytes:?}");
+        assert!(bytes.starts_with(b"\x1b[1;1H\x1bPq\"1;1;"), "wrong prefix: {bytes:?}");
     }
 
     #[test]

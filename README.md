@@ -28,7 +28,7 @@ implemented:
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/icon` | implemented | The drawn app icon: integer geometry to RGBA pixels and the Windows ICO encoder |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
-| `crates/sixel` | implemented | The sixel encoder: one `ESC P q` DCS per RGB24 frame, 256-colour palette redefined per frame, band and colour passes, run-length encoding |
+| `crates/sixel` | implemented | The sixel encoder: one `ESC P q` DCS per RGB24 frame, raster attributes, a median-cut 256-colour palette redefined per frame, band and colour passes, run-length encoding |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
 | `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute, the FFT band and wave analysis the visualisations draw |
@@ -171,8 +171,11 @@ the attached client renders sixel, so for that fallback shape a successful
 `CSI ? 1 ; 1 ; 0 S` (XTSMGRAPHICS) answer is also required; a VSCodium
 terminal with GPU acceleration off, which loads no image addon, otherwise
 shows blank space. The renderer writes one `ESC P q` DCS per RGB24 frame
-through the same writer thread, with the palette redefined every frame; sixel
-has no delete command, so clearing blanks the picture's cells. Half blocks use
+through the same writer thread, with a median-cut palette of at most 256
+registers redefined every frame and `"1;1;width;height` raster attributes
+declaring square pixels (Windows Terminal otherwise defaults to the VT340's
+2:1 aspect and scrolls the picture off the screen); sixel has no delete
+command, so clearing blanks the picture's cells. Half blocks use
 truecolor SGR when the terminal advertises it and quantise to the 256- or
 16-colour palette otherwise, so a terminal that ignores `38;2` still shows a
 colour picture instead of default-coloured blocks.

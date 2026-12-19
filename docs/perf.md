@@ -446,3 +446,25 @@ encode alone leaves about 7–11 ms of headroom before decode and the terminal's
 own rendering, so sixel at 800x480 is playable but is the tightest of the
 three renderers (kitty without compression encodes the same frame in about
 1 ms; the half-block numbers above are per cell grid, not per pixel).
+
+## 2026-12-19 — sixel encoder rewrite (adaptive palette, raster attributes)
+
+The same `sixel_at_800x480` harness after replacing the fixed xterm-256 palette
+with a per-frame median-cut palette and adding `"1;1;width;height` raster
+attributes:
+
+| Variant | Per frame (wall) | Encode | Bytes/frame |
+|---|---|---|---|
+| disturbed | 1.21–1.23 ms | 1.21–1.23 ms | 8 288 |
+| demo | 1.24–1.24 ms | 1.24–1.24 ms | 6 543 |
+
+Two consecutive runs, same host and harness as the entry above. Encoding is
+now about 20× faster and fits the 33.3 ms interval with plenty of headroom.
+The `disturbed` bytes are slightly lower than before because the new encoder
+finds fewer distinct regions on the benchmark pattern; photographic frames
+remain larger (the live Windows Terminal run below averaged 296 kB/frame).
+
+The live check was 1080p HEVC playback in Windows Terminal 1.25.3521.0 at a
+1031×576 picture: `frames=403 drops=0 bytes=119299880 encode=1901ms
+write=2656ms avg=4ms`, i.e. about 4.7 ms/frame encode and 6.6 ms/frame write,
+with the status row stationary instead of scrolling the picture.

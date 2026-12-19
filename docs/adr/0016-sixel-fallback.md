@@ -166,3 +166,23 @@ Negative:
   lookup `palette_rgb`), and `terminal::color` re-exports them so the
   half-block path is unchanged. The encoder redefines every register from the
   canonical `palette_rgb` colour on a 0–100 scale, as scoped.
+- 2026-12-19: Two changes supersede the v1 encoder decisions above after live
+  testing in Windows Terminal 1.25. First, the DCS is no longer bare: it now
+  emits the raster attributes command `"1;1;width;height` immediately after
+  `ESC P q`. Windows Terminal's parser defaults to the VT340's 2:1 pixel
+  aspect, so without raster attributes every sixel band drew 12 device pixels
+  tall, the picture overflowed the viewport and scrolled the text buffer each
+  frame; declaring square pixels and the extent fixed both the scrolling and
+  the crop in Windows Terminal (verified there and in xterm). Second, the
+  fixed xterm-256 `index256` quantiser is replaced by the previously deferred
+  adaptive palette: a 32³ 5-bit per-channel histogram, median cut into at most
+  256 regions, and one register per region defined from the rounded average of
+  the pixels assigned to it on the 0–100 scale. Its 6 levels per channel gave
+  visibly banded colour, and the old encoder scanned all 256 registers for
+  every band (about 215 ms/frame on 1080p video at 924×516); the new encoder
+  is a single histogram, assign and mask pass and takes about 1.2 ms per frame
+  at 800×480 in the benchmark and about 4.7 ms/frame encode on live 1080p in
+  Windows Terminal. `index256`/`palette_rgb` remain in `frame` for half
+  blocks. The conformance tests now check the raster header, hand-computed
+  median-cut cases, exact per-register averages, and small-frame bins mapping
+  one-to-one to registers under proptest.
