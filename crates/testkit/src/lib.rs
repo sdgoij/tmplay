@@ -35,6 +35,7 @@ pub struct FakeTerminal {
     killer: Box<dyn ChildKiller + Send + Sync>,
     captured: Vec<u8>,
     answers_kitty: bool,
+    answers_sixel: bool,
     answered_probe: bool,
     reported_cursor: bool,
     /// How far into `captured` the handshake replies have been searched.
@@ -46,7 +47,17 @@ impl FakeTerminal {
     /// Spawns `binary` under a `columns`x`rows` pty with the given cell size
     /// and answers its kitty probe.
     pub fn spawn(binary: impl AsRef<OsStr>, args: &[&str], columns: u16, rows: u16, cell: (u16, u16)) -> Result<Self> {
-        Self::with_graphics(binary, args, columns, rows, cell, true, false)
+        Self::with_graphics(
+            binary,
+            args,
+            columns,
+            rows,
+            cell,
+            Mode {
+                kitty: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Spawns the same terminal but answers the size queries only, so the
@@ -58,7 +69,29 @@ impl FakeTerminal {
         rows: u16,
         cell: (u16, u16),
     ) -> Result<Self> {
-        Self::with_graphics(binary, args, columns, rows, cell, false, false)
+        Self::with_graphics(binary, args, columns, rows, cell, Mode::default())
+    }
+
+    /// Spawns a terminal that answers the size queries and DA1 with
+    /// parameter `4`, but no kitty reply, so the player sees sixel.
+    pub fn spawn_sixel(
+        binary: impl AsRef<OsStr>,
+        args: &[&str],
+        columns: u16,
+        rows: u16,
+        cell: (u16, u16),
+    ) -> Result<Self> {
+        Self::with_graphics(
+            binary,
+            args,
+            columns,
+            rows,
+            cell,
+            Mode {
+                sixel: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Spawns a kitty terminal with `TMUX` set in the child, as a pane does;
@@ -70,7 +103,18 @@ impl FakeTerminal {
         rows: u16,
         cell: (u16, u16),
     ) -> Result<Self> {
-        Self::with_graphics(binary, args, columns, rows, cell, true, true)
+        Self::with_graphics(
+            binary,
+            args,
+            columns,
+            rows,
+            cell,
+            Mode {
+                kitty: true,
+                tmux: true,
+                ..Default::default()
+            },
+        )
     }
 
     fn with_graphics(
@@ -79,9 +123,11 @@ impl FakeTerminal {
         columns: u16,
         rows: u16,
         cell: (u16, u16),
-        answers_kitty: bool,
-        tmux: bool,
+        mode: Mode,
     ) -> Result<Self> {
+        let answers_kitty = mode.kitty;
+        let tmux = mode.tmux;
+        let answers_sixel = mode.sixel;
         let pty_system = native_pty_system();
         let PtyPair { slave, master } = pty_system
             .openpty(PtySize {
@@ -145,6 +191,7 @@ impl FakeTerminal {
             killer,
             captured: Vec::new(),
             answers_kitty,
+            answers_sixel,
             answered_probe: false,
             reported_cursor: false,
             handshake_scanned: 0,
@@ -198,7 +245,7 @@ impl FakeTerminal {
             self.reported_cursor = true;
         }
         if !self.answered_probe && contains_from(&self.captured, b"\x1b[c", overlap) {
-            let _ = self.send(&probe_replies(self.answers_kitty));
+            let _ = self.send(&probe_replies(self.answers_kitty, self.answers_sixel));
             self.answered_probe = true;
         }
         self.handshake_scanned = self.captured.len();
@@ -305,7 +352,15 @@ fn contains_from(haystack: &[u8], needle: &[u8], from: usize) -> bool {
         .is_some_and(|rest| rest.windows(needle.len()).any(|window| window == needle))
 }
 
-fn probe_replies(kitty: bool) -> Vec<u8> {
+/// What the fake terminal answers the probe with.
+#[derive(Debug, Default, Clone, Copy)]
+struct Mode {
+    kitty: bool,
+    sixel: bool,
+    tmux: bool,
+}
+
+fn probe_replies(kitty: bool, sixel: bool) -> Vec<u8> {
     let mut replies = Vec::new();
     if kitty {
         replies.extend_from_slice(b"\x1b_Gi=31;OK\x1b\\");
@@ -317,7 +372,12 @@ fn probe_replies(kitty: bool) -> Vec<u8> {
     replies.extend_from_slice(b"\x1b[4;480;800t");
     replies.extend_from_slice(b"\x1b[6;20;10t");
     replies.extend_from_slice(b"\x1b[8;24;80t");
-    replies.extend_from_slice(b"\x1b[?62;c");
+    if sixel {
+        // Parameter 4: sixel graphics.
+        replies.extend_from_slice(b"\x1b[?1;4;62;c");
+    } else {
+        replies.extend_from_slice(b"\x1b[?62;c");
+    }
     replies
 }
 

@@ -1,6 +1,6 @@
 # ADR 0016 — Sixel as the middle fallback, behind its own pure encoder
 
-- Status: Proposed (scoped 2026-12-19; no code yet)
+- Status: Accepted (Phase 2 landed 2026-12-19; Phase 3 docs and measurement remain)
 - Date: 2026-12-19
 - Related: ADR 001 (workspace layering), ADR 005 (detection and fallback order),
   ADR 007 (tmux passthrough), ADR 008 (visualisations)
@@ -140,6 +140,16 @@ Negative:
 
 ## Amendment log
 
+- 2026-12-19: Phase 2 landed detection and the renderer. DA1 is now parsed
+  into its parameter list in `terminal::reply`, and `capabilities` sets
+  `Protocol::Sixel` when parameter `4` is present and kitty was not confirmed
+  (kitty still wins). `player::sixel::SixelRenderer` is a `Surface` like
+  half blocks, writing one DCS per frame through the writer thread that owns
+  stdout, wrapped in tmux passthrough when inside tmux; its layout rounds
+  the pixel height to a multiple of 6 without exceeding the fitted height.
+  `tmplay` gained `Kind::Sixel` and `--protocol sixel` (exit 3 when
+  unconfirmed), and `FakeTerminal::spawn_sixel` drives a PTY case. The
+  XTSMGRAPHICS query was not needed: detection rests on DA1 `4` alone.
 - 2026-12-19: Phase 1 landed the pure `crates/sixel` encoder. To keep it a
   leaf that sees only `frame`, the 256- and 16-colour palette functions moved
   from `terminal::color` into `frame` (`index256`, `index16`, plus the reverse

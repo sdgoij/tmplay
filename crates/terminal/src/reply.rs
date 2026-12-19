@@ -18,9 +18,10 @@ pub enum Reply {
     CellPixels(Size),
     /// `CSI 8 ; rows ; columns t`, the text area in cells.
     TextAreaCells { columns: u32, rows: u32 },
-    /// `CSI ? … c`, primary device attributes. It is the full stop of a probe:
-    /// a graphics reply before it means the graphics protocol is present.
-    DeviceAttributes(Vec<u8>),
+    /// `CSI ? … c`, primary device attributes: the parameter list. It is the
+    /// full stop of a probe: a graphics reply before it means the graphics
+    /// protocol is present. Parameter `4` advertises sixel graphics.
+    DeviceAttributes(Vec<u32>),
 }
 
 /// A kitty APC reply.
@@ -194,7 +195,7 @@ fn parse_csi(sequence: &[u8]) -> Option<Reply> {
             }),
             _ => None,
         },
-        (b'c', true) => Some(Reply::DeviceAttributes(sequence.to_vec())),
+        (b'c', true) => Some(Reply::DeviceAttributes(numbers)),
         _ => None,
     }
 }
@@ -277,7 +278,13 @@ mod tests {
     #[test]
     fn device_attributes_are_a_reply() {
         let replies = parse(b"\x1b[?62;1;2;6;9;15;22c").0;
-        assert!(matches!(replies.as_slice(), [Reply::DeviceAttributes(_)]));
+        assert_eq!(replies, vec![Reply::DeviceAttributes(vec![62, 1, 2, 6, 9, 15, 22])]);
+    }
+
+    #[test]
+    fn device_attributes_keep_the_sixel_parameter() {
+        let replies = parse(b"\x1b[?1;4;62c").0;
+        assert_eq!(replies, vec![Reply::DeviceAttributes(vec![1, 4, 62])]);
     }
 
     #[test]

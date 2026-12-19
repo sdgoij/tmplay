@@ -35,6 +35,7 @@ use player::layout::{Layout, LayoutOptions, Scale};
 use player::pacer::{Decision, decide, frame_time};
 use player::renderer::{ImageEncoding, KittyRenderer, Surface};
 use player::report::Report;
+use player::sixel::{self, SixelRenderer};
 use player::stats::Stats;
 use player::status::{Status, sanitise};
 use player::visual::{self, Visualizer};
@@ -280,10 +281,12 @@ impl ColorArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProtocolArg {
-    /// Use kitty when the terminal confirms it, otherwise half blocks.
+    /// Use kitty when the terminal confirms it, sixel next, otherwise half blocks.
     Auto,
     /// Require the kitty graphics protocol.
     Kitty,
+    /// Require sixel graphics (DA1 parameter `4`).
+    Sixel,
     /// Draw with truecolor half blocks, even in a kitty terminal.
     #[value(name = "halfblock")]
     HalfBlock,
@@ -571,6 +574,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     )?;
     let protocol = match kind {
         Kind::Kitty => "kitty",
+        Kind::Sixel => "sixel",
         Kind::HalfBlock => "halfblock",
     };
 
@@ -612,6 +616,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
 
         let compression = match kind {
             Kind::Kitty => encoding_label(encoding, cli.compress, layout.image_pixels),
+            Kind::Sixel => "rgb",
             Kind::HalfBlock => "sgr",
         };
         let status = Status {
@@ -920,6 +925,7 @@ fn note_hdr(item: &Item, warnings: &mut Vec<String>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Kitty,
+    Sixel,
     HalfBlock,
 }
 
@@ -928,6 +934,8 @@ fn choose_protocol(requested: ProtocolArg, confirmed: Protocol) -> Result<Kind, 
     match requested {
         ProtocolArg::Auto => Ok(if confirmed == Protocol::Kitty {
             Kind::Kitty
+        } else if confirmed == Protocol::Sixel {
+            Kind::Sixel
         } else {
             Kind::HalfBlock
         }),
@@ -935,7 +943,14 @@ fn choose_protocol(requested: ProtocolArg, confirmed: Protocol) -> Result<Kind, 
             if confirmed == Protocol::Kitty {
                 Ok(Kind::Kitty)
             } else {
-                Err(Failure::unsupported())
+                Err(Failure::unsupported("kitty"))
+            }
+        }
+        ProtocolArg::Sixel => {
+            if confirmed == Protocol::Sixel {
+                Ok(Kind::Sixel)
+            } else {
+                Err(Failure::unsupported("sixel"))
             }
         }
         ProtocolArg::HalfBlock => Ok(Kind::HalfBlock),
@@ -951,6 +966,7 @@ fn compute_layout(
 ) -> Option<Layout> {
     match kind {
         Kind::Kitty => Layout::compute(terminal, cell, source, options),
+        Kind::Sixel => sixel::layout(terminal, cell, source, options),
         Kind::HalfBlock => halfblock::layout(terminal, source, options),
     }
 }
@@ -973,6 +989,10 @@ fn open_surface(
             let renderer: Box<dyn Surface + Send> = Box::new(renderer);
             Box::new(ThreadedSurface::with_output(renderer, control, output)?)
         }
+        Kind::Sixel => {
+            let renderer: Box<dyn Surface + Send> = Box::new(SixelRenderer::new(io::stdout(), tmux));
+            Box::new(ThreadedSurface::new(renderer)?)
+        }
         Kind::HalfBlock => {
             let renderer: Box<dyn Surface + Send> = Box::new(HalfBlockRenderer::new(io::stdout(), depth));
             Box::new(ThreadedSurface::new(renderer)?)
@@ -990,7 +1010,7 @@ fn in_tmux() -> bool {
 fn tmux_note(tmux: bool, requested: ProtocolArg, kind: Kind) {
     if tmux && requested == ProtocolArg::Auto && kind == Kind::HalfBlock {
         eprintln!(
-            "tmplay: inside tmux the kitty protocol was not confirmed; tmux 3.3+ with `set -g allow-passthrough on` is required. Using half blocks."
+            "tmplay: inside tmux the kitty and sixel protocols were not confirmed; tmux 3.3+ with `set -g allow-passthrough on` is required. Using half blocks."
         );
     }
 }
@@ -1577,6 +1597,7 @@ impl<'a> Player<'a> {
                     self.presentation.layout.image_pixels,
                 ),
             ),
+            Kind::Sixel => ("sixel", "rgb"),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
         let render = self.renderer.stats();
@@ -1629,6 +1650,7 @@ impl<'a> Player<'a> {
                     self.presentation.layout.image_pixels,
                 ),
             ),
+            Kind::Sixel => ("sixel", "rgb"),
             Kind::HalfBlock => ("halfblock", "sgr"),
         };
         let fps = self
@@ -1926,10 +1948,14 @@ impl Failure {
         Self::new(2, "tmplay needs a terminal on stdin and stdout")
     }
 
-    fn unsupported() -> Self {
+    fn unsupported(protocol: &str) -> Self {
+        let hint = match protocol {
+            "kitty" => "; try kitty, Ghostty or WezTerm",
+            _ => "",
+        };
         Self::new(
             3,
-            "the kitty graphics protocol was not confirmed; try kitty, Ghostty or WezTerm, or run --probe",
+            format!("the {protocol} graphics protocol was not confirmed{hint}, or run --probe"),
         )
     }
 }
@@ -2063,6 +2089,12 @@ mod tests {
         let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "halfblock"]).expect("a forced protocol");
         assert_eq!(cli.protocol, ProtocolArg::HalfBlock);
         assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "kitty"]).is_ok());
+        assert_eq!(
+            Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "sixel"])
+                .expect("a forced protocol")
+                .protocol,
+            ProtocolArg::Sixel
+        );
         assert!(Cli::try_parse_from(["tmplay", "clip.mp4", "--protocol", "none"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--protocol", "auto"]).is_err());
     }
@@ -2105,6 +2137,16 @@ mod tests {
             Kind::HalfBlock
         );
         assert!(choose_protocol(ProtocolArg::Kitty, Protocol::None).is_err());
+        assert_eq!(
+            choose_protocol(ProtocolArg::Auto, Protocol::Sixel).expect("a sixel terminal"),
+            Kind::Sixel
+        );
+        assert_eq!(
+            choose_protocol(ProtocolArg::Sixel, Protocol::Sixel).expect("a forced sixel"),
+            Kind::Sixel
+        );
+        assert!(choose_protocol(ProtocolArg::Sixel, Protocol::Kitty).is_err());
+        assert!(choose_protocol(ProtocolArg::Sixel, Protocol::None).is_err());
     }
 
     #[test]

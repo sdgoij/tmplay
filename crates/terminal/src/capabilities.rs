@@ -27,6 +27,9 @@ pub enum Protocol {
     None,
     /// The kitty graphics protocol answered the support query.
     Kitty,
+    /// Primary device attributes advertised sixel graphics (parameter `4`)
+    /// and kitty was not confirmed.
+    Sixel,
 }
 
 impl std::fmt::Display for Protocol {
@@ -34,6 +37,7 @@ impl std::fmt::Display for Protocol {
         match self {
             Self::None => write!(formatter, "none"),
             Self::Kitty => write!(formatter, "kitty"),
+            Self::Sixel => write!(formatter, "sixel"),
         }
     }
 }
@@ -91,6 +95,7 @@ impl Capabilities {
         };
         let mut device_attributes = false;
         let mut kitty_supported = false;
+        let mut sixel_supported = false;
 
         for reply in replies {
             match reply {
@@ -120,7 +125,10 @@ impl Capabilities {
                     }
                     _ => {}
                 },
-                Reply::DeviceAttributes(_) => device_attributes = true,
+                Reply::DeviceAttributes(parameters) => {
+                    device_attributes = true;
+                    sixel_supported = parameters.contains(&4);
+                }
                 Reply::TextAreaPixels(size) => {
                     capabilities.size.pixels = Some(*size);
                     capabilities.size_source = SizeSource::CsiTextArea;
@@ -143,6 +151,8 @@ impl Capabilities {
 
         if kitty_supported {
             capabilities.protocol = Protocol::Kitty;
+        } else if sixel_supported {
+            capabilities.protocol = Protocol::Sixel;
         }
         capabilities
     }
@@ -180,27 +190,38 @@ mod tests {
 
     #[test]
     fn support_before_device_attributes_selects_kitty() {
-        let replies = [
-            kitty(SUPPORT_QUERY_ID, "OK", &[]),
-            Reply::DeviceAttributes(b"\x1b[?62;c".to_vec()),
-        ];
+        let replies = [kitty(SUPPORT_QUERY_ID, "OK", &[]), Reply::DeviceAttributes(vec![62])];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::Kitty);
     }
 
     #[test]
     fn device_attributes_alone_do_not_select_kitty() {
-        let replies = [Reply::DeviceAttributes(b"\x1b[?62;c".to_vec())];
+        let replies = [Reply::DeviceAttributes(vec![62])];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::None);
     }
 
     #[test]
-    fn a_support_reply_after_device_attributes_does_not_count() {
+    fn device_attributes_with_parameter_four_select_sixel() {
+        let replies = [Reply::DeviceAttributes(vec![1, 4, 62])];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert_eq!(capabilities.protocol, Protocol::Sixel);
+    }
+
+    #[test]
+    fn kitty_still_wins_over_sixel() {
         let replies = [
-            Reply::DeviceAttributes(b"\x1b[?62;c".to_vec()),
             kitty(SUPPORT_QUERY_ID, "OK", &[]),
+            Reply::DeviceAttributes(vec![1, 4, 62]),
         ];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert_eq!(capabilities.protocol, Protocol::Kitty);
+    }
+
+    #[test]
+    fn a_support_reply_after_device_attributes_does_not_count() {
+        let replies = [Reply::DeviceAttributes(vec![62]), kitty(SUPPORT_QUERY_ID, "OK", &[])];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::None);
     }
@@ -209,7 +230,7 @@ mod tests {
     fn a_failed_support_reply_does_not_count() {
         let replies = [
             kitty(SUPPORT_QUERY_ID, "ENOENT:no", &[]),
-            Reply::DeviceAttributes(b"\x1b[?62;c".to_vec()),
+            Reply::DeviceAttributes(vec![62]),
         ];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::None);

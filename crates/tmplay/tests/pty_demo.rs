@@ -81,6 +81,36 @@ fn the_demo_can_draw_half_blocks_without_kitty() {
 }
 
 #[test]
+fn the_demo_draws_sixel_when_only_da1_advertises_it() {
+    let mut terminal = FakeTerminal::spawn_sixel(
+        env!("CARGO_BIN_EXE_tmplay"),
+        &["--demo", "--protocol", "auto"],
+        80,
+        24,
+        (10, 20),
+    )
+    .expect("the fake terminal");
+
+    assert!(
+        terminal.pump_until(b"\x1bPq", Duration::from_secs(3)),
+        "the demo never drew a sixel frame: {}",
+        terminal.captured_text()
+    );
+    assert!(
+        terminal.pump_until(b"sixel", Duration::from_secs(3)),
+        "no sixel status row: {}",
+        terminal.captured_text()
+    );
+
+    terminal.send(b"q").expect("the quit key");
+    let status = terminal.wait(Duration::from_secs(5)).expect("the demo child");
+    let output = terminal.captured_text();
+    assert!(status.success(), "demo failed: {output}");
+    assert!(!output.contains("a=T"), "a kitty transmission was sent");
+    assert!(output.contains("\x1b[?1049l"), "no alternate-screen exit: {output}");
+}
+
+#[test]
 fn q_quits_and_deletes_the_image() {
     let mut terminal =
         FakeTerminal::spawn(env!("CARGO_BIN_EXE_tmplay"), &["--demo"], 80, 24, (10, 20)).expect("the fake terminal");

@@ -10,6 +10,7 @@ description = "Layout, kitty rendering, pacing and demo frames for tmplay"
 [dependencies]
 frame.workspace = true
 kitty.workspace = true
+sixel.workspace = true
 terminal.workspace = true
 
 [lints]
