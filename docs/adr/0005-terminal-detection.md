@@ -115,3 +115,8 @@ Negative:
   colours otherwise. `--color auto|truecolor|256|16` overrides it; the kitty
   payload always carries truecolor and ignores the setting. `--probe` prints the
   detected depth.
+- 2026-12-19: the probe also sends `CSI ? 1 ; 1 ; 0 S` (XTSMGRAPHICS) before
+  `CSI c`, and a successful `CSI ? … S` reply confirms sixel when DA1 is
+  ConPTY's `?61;4c` fallback; see ADR 0016's amendment for the black picture
+  that forced the query. ConPTY's DA1 is not treated as a client answer, so
+  `the_probe_reads_conptys_answers` still sees `protocol: none` there.

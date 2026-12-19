@@ -166,7 +166,11 @@ and `--protocol halfblock` forces that renderer anywhere.
 Sixel is the middle fallback, between kitty and half blocks. It is detected
 from DA1 parameter `4`, so kitty takes precedence when a terminal confirms
 both, and `--protocol sixel` forces it (exit 3 when unconfirmed, like
-`--protocol kitty`). The renderer writes one `ESC P q` DCS per RGB24 frame
+`--protocol kitty`). Windows ConPTY answers DA1 with `?61;4c` whether or not
+the attached client renders sixel, so for that fallback shape a successful
+`CSI ? 1 ; 1 ; 0 S` (XTSMGRAPHICS) answer is also required; a VSCodium
+terminal with GPU acceleration off, which loads no image addon, otherwise
+shows blank space. The renderer writes one `ESC P q` DCS per RGB24 frame
 through the same writer thread, with the palette redefined every frame; sixel
 has no delete command, so clearing blanks the picture's cells. Half blocks use
 truecolor SGR when the terminal advertises it and quantise to the 256- or
@@ -174,10 +178,11 @@ truecolor SGR when the terminal advertises it and quantise to the 256- or
 colour picture instead of default-coloured blocks.
 
 Capability detection is a query, not a terminal-name guess: the player sends
-the specification's `a=q` query, feature queries, `CSI 14 t`/`CSI 16 t`/
-`CSI 18 t` for the pixel grid, and `CSI c`; a graphics reply before the
-device-attributes reply is the answer, and DA1 parameter `4` marks a
-sixel-capable terminal. See [ADR 005](docs/adr/0005-terminal-detection.md).
+the specification's `a=q` query, feature queries, `CSI ? 1 ; 1 ; 0 S` for
+sixel graphics attributes, `CSI 14 t`/`CSI 16 t`/`CSI 18 t` for the pixel grid,
+and `CSI c`; a graphics reply before the device-attributes reply is the
+answer, and DA1 parameter `4` marks a sixel-capable terminal. See
+[ADR 005](docs/adr/0005-terminal-detection.md).
 
 ## Design
 

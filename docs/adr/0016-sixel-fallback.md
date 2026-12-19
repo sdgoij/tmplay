@@ -150,6 +150,16 @@ Negative:
   `tmplay` gained `Kind::Sixel` and `--protocol sixel` (exit 3 when
   unconfirmed), and `FakeTerminal::spawn_sixel` drives a PTY case. The
   XTSMGRAPHICS query was not needed: detection rests on DA1 `4` alone.
+- 2026-12-19: ConPTY answers DA1 with `?61;4c` whether or not the attached
+  client renders sixel. Behind VSCodium's terminal with GPU acceleration off,
+  which loads no image addon, that selected sixel and the client dropped the
+  DCS, leaving a black picture. The probe now sends `CSI ? 1 ; 1 ; 0 S`
+  (XTSMGRAPHICS colour registers) before `CSI c`, parses `CSI ? … S` replies
+  into `Reply::GraphicsAttributes`, and requires a successful answer when DA1
+  is exactly `[61, 4]`; other DA1 parameter lists keep the `4`-alone rule so
+  terminals that do not answer XTSMGRAPHICS (WezTerm) still get sixel. xterm
+  replies `?1;0;1024S`, the xterm.js image addon `?1;0;4096S`, and ConPTY
+  does not answer; verified live in VSCodium with acceleration on and off.
 - 2026-12-19: Phase 1 landed the pure `crates/sixel` encoder. To keep it a
   leaf that sees only `frame`, the 256- and 16-colour palette functions moved
   from `terminal::color` into `frame` (`index256`, `index16`, plus the reverse

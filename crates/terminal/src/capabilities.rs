@@ -96,6 +96,8 @@ impl Capabilities {
         let mut device_attributes = false;
         let mut kitty_supported = false;
         let mut sixel_supported = false;
+        let mut graphics_attributes = false;
+        let mut open_console_da1 = false;
 
         for reply in replies {
             match reply {
@@ -128,6 +130,15 @@ impl Capabilities {
                 Reply::DeviceAttributes(parameters) => {
                     device_attributes = true;
                     sixel_supported = parameters.contains(&4);
+                    // ConPTY's OpenConsole answers DA1 with `?61;4c` whether
+                    // or not the client (xterm.js without its image addon,
+                    // for example) can render sixel. A real terminal reports
+                    // its own parameter list; for this fallback shape the
+                    // XTSMGRAPHICS answer decides.
+                    open_console_da1 = parameters.as_slice() == [61, 4];
+                }
+                Reply::GraphicsAttributes(parameters) => {
+                    graphics_attributes = parameters.get(1) == Some(&0);
                 }
                 Reply::TextAreaPixels(size) => {
                     capabilities.size.pixels = Some(*size);
@@ -151,7 +162,7 @@ impl Capabilities {
 
         if kitty_supported {
             capabilities.protocol = Protocol::Kitty;
-        } else if sixel_supported {
+        } else if sixel_supported && (graphics_attributes || !open_console_da1) {
             capabilities.protocol = Protocol::Sixel;
         }
         capabilities
@@ -207,6 +218,33 @@ mod tests {
         let replies = [Reply::DeviceAttributes(vec![1, 4, 62])];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::Sixel);
+    }
+
+    #[test]
+    fn open_console_da1_alone_does_not_select_sixel() {
+        let replies = [Reply::DeviceAttributes(vec![61, 4])];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert_eq!(capabilities.protocol, Protocol::None);
+    }
+
+    #[test]
+    fn open_console_da1_with_a_graphics_answer_selects_sixel() {
+        let replies = [
+            Reply::GraphicsAttributes(vec![1, 0, 4096]),
+            Reply::DeviceAttributes(vec![61, 4]),
+        ];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert_eq!(capabilities.protocol, Protocol::Sixel);
+    }
+
+    #[test]
+    fn a_failed_graphics_answer_does_not_confirm_sixel() {
+        let replies = [
+            Reply::GraphicsAttributes(vec![1, 2]),
+            Reply::DeviceAttributes(vec![61, 4]),
+        ];
+        let capabilities = Capabilities::from_replies(&replies, fallback());
+        assert_eq!(capabilities.protocol, Protocol::None);
     }
 
     #[test]

@@ -17,12 +17,18 @@ use crate::size::TerminalSize;
 /// multiplexer, short enough that startup does not feel stalled.
 pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// The bytes to write: the kitty support query, five feature queries, the three
-/// size queries and primary device attributes.
+/// The bytes to write: the kitty support query, five feature queries, the
+/// XTSMGRAPHICS query, the three size queries and primary device attributes.
 ///
 /// The device-attributes request is last on purpose. Its reply is the full
 /// stop: if the graphics reply never arrives, a device-attributes reply is what
 /// distinguishes "no protocol" from "still waiting".
+///
+/// `CSI ? 1 ; 1 ; 0 S` asks for the sixel colour register count. A client that
+/// renders sixel answers it (xterm, the xterm.js image addon); Windows'
+/// ConPTY answers DA1 with `?61;4c` whether or not the client has an image
+/// renderer, so the DA1 claim alone is not enough to confirm sixel when the
+/// DA1 is that fallback reply.
 ///
 /// When `tmux` is true the graphics queries are wrapped for tmux's passthrough;
 /// the size queries and `CSI c` go through tmux normally (ADR 007).
@@ -40,7 +46,7 @@ pub fn probe_sequence(tmux: bool) -> Result<Vec<u8>, EncodeError> {
         push_apc(&mut out, &Encoder::feature_query(ImageId::new(id)?, action, keys), tmux);
     }
 
-    out.extend_from_slice(b"\x1b[14t\x1b[16t\x1b[18t\x1b[c");
+    out.extend_from_slice(b"\x1b[?1;1;0S\x1b[14t\x1b[16t\x1b[18t\x1b[c");
     Ok(out)
 }
 
@@ -218,7 +224,7 @@ mod tests {
         assert!(sequence.contains("\x1b_Ga=q,i=34,e=a\x1b\\"));
         assert!(sequence.contains("\x1b_Ga=q,i=35,e=c\x1b\\"));
         assert!(sequence.contains("\x1b_Ga=q,i=36,e=T,f=100\x1b\\"));
-        assert!(sequence.ends_with("\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
+        assert!(sequence.ends_with("\x1b[?1;1;0S\x1b[14t\x1b[16t\x1b[18t\x1b[c"));
     }
 
     #[test]

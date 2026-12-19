@@ -22,6 +22,9 @@ pub enum Reply {
     /// full stop of a probe: a graphics reply before it means the graphics
     /// protocol is present. Parameter `4` advertises sixel graphics.
     DeviceAttributes(Vec<u32>),
+    /// `CSI ? Pi ; Ps ; … S`, an XTSMGRAPHICS answer: the parameters after
+    /// `?`. The requested item is first and `Ps` is `0` on success.
+    GraphicsAttributes(Vec<u32>),
 }
 
 /// A kitty APC reply.
@@ -196,6 +199,7 @@ fn parse_csi(sequence: &[u8]) -> Option<Reply> {
             _ => None,
         },
         (b'c', true) => Some(Reply::DeviceAttributes(numbers)),
+        (b'S', true) => Some(Reply::GraphicsAttributes(numbers)),
         _ => None,
     }
 }
@@ -285,6 +289,12 @@ mod tests {
     fn device_attributes_keep_the_sixel_parameter() {
         let replies = parse(b"\x1b[?1;4;62c").0;
         assert_eq!(replies, vec![Reply::DeviceAttributes(vec![1, 4, 62])]);
+    }
+
+    #[test]
+    fn a_graphics_attributes_reply_is_parsed() {
+        let replies = parse(b"\x1b[?1;0;4096S").0;
+        assert_eq!(replies, vec![Reply::GraphicsAttributes(vec![1, 0, 4096])]);
     }
 
     #[test]
