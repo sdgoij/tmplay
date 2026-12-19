@@ -338,6 +338,209 @@ impl Drop for FakeTerminal {
     }
 }
 
+/// A child running under ConPTY, Windows' pseudo-terminal.
+///
+/// ConPTY is not a byte pipe: it is a terminal emulator between the test
+/// and the child. It answers `CSI 18t` and DA1 itself, consumes the kitty
+/// APC probe, and renders graphics output instead of forwarding it, so no
+/// reply injection reaches the child and no graphics byte is observable.
+/// What a case can assert here is what survives that rendering: plain text
+/// the child prints (the probe summary) and the child's exit status (a
+/// forced protocol ConPTY does not confirm is exit 3). The one handshake
+/// that does reach the master is `CSI 6n`, which ConPTY waits on before it
+/// forwards output, so [`pump`](Self::pump) answers it like
+/// [`FakeTerminal`] does.
+#[cfg(windows)]
+pub struct ConPty {
+    // Kept alive only: dropping the master closes the pty under the child.
+    // `Option` so teardown can leak them instead of blocking on close.
+    _master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    chunks: Receiver<Option<Vec<u8>>>,
+    status: Receiver<std::io::Result<ExitStatus>>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    captured: Vec<u8>,
+    reported_cursor: bool,
+    /// How far into `captured` the cursor handshake has been searched.
+    handshake_scanned: usize,
+    finished: bool,
+}
+
+#[cfg(windows)]
+impl ConPty {
+    /// Spawns `binary` under a `columns`x`rows` ConPTY with the given cell
+    /// size. No replies are injected; ConPTY answers what it answers.
+    pub fn spawn(binary: impl AsRef<OsStr>, args: &[&str], columns: u16, rows: u16, cell: (u16, u16)) -> Result<Self> {
+        let pty_system = native_pty_system();
+        let PtyPair { slave, master } = pty_system
+            .openpty(PtySize {
+                rows,
+                cols: columns,
+                pixel_width: cell.0,
+                pixel_height: cell.1,
+            })
+            .context("opening the pty")?;
+
+        let mut command = CommandBuilder::new(binary.as_ref());
+        for arg in args {
+            command.arg(*arg);
+        }
+        command.env("TERM", "xterm-256color");
+        let mut child = slave.spawn_command(command).context("spawning the child")?;
+        drop(slave);
+
+        let killer = child.clone_killer();
+        let mut reader = master.try_clone_reader().context("cloning the pty reader")?;
+        let writer = master.take_writer().context("taking the pty writer")?;
+
+        let (chunk_sender, chunks) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        let _ = chunk_sender.send(None);
+                        break;
+                    }
+                    Ok(read) => {
+                        if chunk_sender.send(Some(buffer[..read].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        let _ = chunk_sender.send(None);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (status_sender, status) = mpsc::channel();
+        thread::spawn(move || {
+            let status = child.wait();
+            let _ = status_sender.send(status);
+        });
+
+        Ok(Self {
+            _master: Some(master),
+            writer: Some(writer),
+            chunks,
+            status,
+            killer: Some(killer),
+            captured: Vec::new(),
+            reported_cursor: false,
+            handshake_scanned: 0,
+            finished: false,
+        })
+    }
+
+    /// Reads the queued chunks and answers a pending `CSI 6n`, the one
+    /// handshake ConPTY forwards to the master. Returns whether a chunk
+    /// arrived before the timeout.
+    pub fn pump(&mut self, timeout: Duration) -> bool {
+        let Ok(Some(chunk)) = self.chunks.recv_timeout(timeout) else {
+            return false;
+        };
+        self.captured.extend_from_slice(&chunk);
+        for _ in 0..DRAIN_BATCH {
+            let Ok(Some(chunk)) = self.chunks.try_recv() else {
+                break;
+            };
+            self.captured.extend_from_slice(&chunk);
+        }
+        let overlap = self.handshake_scanned.saturating_sub(HANDSHAKE_OVERLAP);
+        if !self.reported_cursor && contains_from(&self.captured, b"\x1b[6n", overlap) {
+            let _ = self.send(b"\x1b[1;1R");
+            self.reported_cursor = true;
+        }
+        self.handshake_scanned = self.captured.len();
+        true
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(anyhow::anyhow!("the pty writer was taken"));
+        };
+        writer.write_all(bytes).context("writing to the pty")?;
+        writer.flush().context("flushing the pty")
+    }
+
+    pub fn captured(&self) -> &[u8] {
+        &self.captured
+    }
+
+    pub fn captured_text(&self) -> String {
+        String::from_utf8_lossy(&self.captured).into_owned()
+    }
+
+    /// Waits for the child to exit, then drains the bytes that raced the
+    /// exit status. A child that outlives `timeout` is killed, so a hung
+    /// child fails the test instead of hanging it.
+    pub fn wait(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // A child that outlives `timeout` is killed, so a hung
+                // child fails the test instead of hanging it.
+                self.finished = true;
+                self.kill();
+                return None;
+            }
+            match self.status.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(result) => {
+                    self.finished = true;
+                    self.drain(Duration::from_secs(2), Duration::from_millis(250));
+                    return result.ok();
+                }
+                // The status thread is gone without a report.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Pump between status polls: answering `CSI 6n` is what
+                    // lets ConPTY forward the child's output at all.
+                    self.pump(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Drains forwarded output after the child exits. ConPTY flushes the
+    /// rendered text after the exit status arrives, so the first chunk gets
+    /// `first`, then the drain ends after `idle` with nothing new.
+    fn drain(&mut self, first: Duration, idle: Duration) {
+        if !self.pump(first) {
+            return;
+        }
+        while self.pump(idle) {}
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(mut killer) = self.killer.take() {
+            let _ = killer.kill();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConPty {
+    fn drop(&mut self) {
+        // Teardown happens off the test thread and the handles are leaked
+        // rather than closed: closing a ConPTY master under a killed child
+        // stalls teardown for tens of seconds, and the test process exits
+        // with the test binary anyway.
+        let killer = self.killer.take();
+        let master = self._master.take();
+        let writer = self.writer.take();
+        thread::spawn(move || {
+            if let Some(mut killer) = killer {
+                let _ = killer.kill();
+            }
+            std::mem::forget((master, writer));
+        });
+    }
+}
+
 /// Whether `needle` occurs in `haystack` at or after `from`.
 ///
 /// An empty needle matches nothing here, unlike `str::contains`, whose empty

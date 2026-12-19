@@ -69,10 +69,18 @@ partial APC across reads.
   only looks for `CSI ? 1049 h` misses a cleanup regression.
 - **Windows ConPTY is not a Unix pty.** It emits `CSI ?9001h`, `CSI ?1004h`
   and `CSI 6n` on startup; answer the cursor report (`CSI 1;1R`) or it stalls
-  the child's first output. It also consumes APC probes and does not implement
-  the kitty graphics protocol, so the probe answers `none` and the PTY probe
-  case is `#[ignore]`d on Windows. The half-block path is the Unix case driven
-  by `FakeTerminal::spawn_plain`, which is ConPTY-shaped.
+  the child's first output. It also answers `CSI 18t` and DA1 itself, consumes
+  APC probes, and renders graphics instead of forwarding them, so the
+  `FakeTerminal` cases are `#![cfg(unix)]`. The Windows cases use
+  `testkit::ConPty` (`crates/tmplay/tests/pty_conpty.rs`,
+  `crates/terminal/tests/pty_conpty.rs`): no reply injection, `wait` pumps
+  between status polls to answer `CSI 6n`, and assertions are only what
+  survives the rendering — exit status, and the console-subsystem `probe`
+  binary's summary. `tmplay` itself is a GUI-subsystem binary whose standard
+  handles are the parent console's under ConPTY, so its output never reaches
+  the pty master. Teardown must not close the master/writer handles on the
+  test thread: closing them under a killed child stalls for tens of seconds;
+  `ConPty` leaks them from a detached thread.
 - **A Unix pty is a direct byte pipe.** The probe test's fake terminal can
   answer APCs and `CSI` replies in the order the child writes them.
 - **Assert on the child's byte stream**, not on a screen model. The fake
@@ -103,9 +111,13 @@ just test-crate tmplay --test pty_file -- --nocapture
 just test-long
 ```
 
-On Windows the two PTY cases are ignored by name, not skipped silently; run
-them under WSL or another Unix pty. The rest of `testkit` compiles on Windows
-so the tests still build.
+On Windows the `FakeTerminal` cases compile out (`#![cfg(unix)]`); run them
+under WSL or another Unix pty. The `ConPty` cases run natively on Windows:
+
+```sh
+just test-crate terminal --test pty_conpty -- --nocapture
+just test-crate tmplay --test pty_conpty -- --nocapture
+```
 
 A PTY case that uses `--demo` is testing the render loop, not the media
 pipeline; name it accordingly. A case that asserts exit 4 must use a fixture
