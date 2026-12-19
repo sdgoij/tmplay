@@ -147,7 +147,7 @@ Start-Sleep -Milliseconds 300
 - **The title names the item.** The window is titled for the file it plays, and
   the native caption follows the queue as it advances; find it by that name,
   not by the path on the command line.
-- **Fullscreen is a window-mode change, not a second window.** `F` and a
+- **Fullscreen is a window-mode change, not a second window.** `f` and a
   double-click toggle it, `Esc` leaves it before it closes, and the drawn title
   bar is gone while fullscreen.
 
@@ -161,7 +161,7 @@ A row is a window observation, not a test case; the pure rules above stay in
 | opens the file in a window | | | |
 | sound plays; mute silences it | | | |
 | pause freezes picture and clock; seek moves both | | | |
-| `F` and double-click enter fullscreen; `Esc` leaves it | | | |
+| `f` and double-click enter fullscreen; `Esc` leaves it | | | |
 | OSD shows position, duration and progress; `s` hides it; `?` lists the keys | | | |
 | `<` / `>` move through a directory queue | | | |
 | an audio-only file plays its visualisation; `v` cycles the mode | | | |

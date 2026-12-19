@@ -59,8 +59,8 @@ const HELP: &[&str] = &[
     "up / down          volume 5 %",
     "m                  mute",
     "v                  next visual",
-    "f                  fit / stretch",
-    "F / double-click   fullscreen",
+    "f / double-click   fullscreen",
+    "F                  fit / stretch",
     "s                  toggle OSD",
     "i                  stats for nerds",
     "< / > / PgUp/PgDn  previous / next",
@@ -421,8 +421,18 @@ fn convert_rgba(image: &PixelFrame) -> Vec<u8> {
 
 /// The actions the window's keys ask for. `key` is the printed character, and
 /// `shift` separates the fine seek from the coarse one (and `f` from `F`).
+/// Other modifiers do not fall through to an unmodified binding: a platform
+/// chord such as macOS's Ctrl+Cmd+F must not toggle fit/stretch through `f`.
 fn action_for(keystroke: &Keystroke) -> Option<Action> {
-    let shift = keystroke.modifiers.shift;
+    let modifiers = keystroke.modifiers;
+    let shift = modifiers.shift;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        let plain = !modifiers.alt && !modifiers.function;
+        return match keystroke.key.as_str() {
+            "q" if plain => Some(Action::Quit),
+            _ => None,
+        };
+    }
     match keystroke.key.as_str() {
         "q" | "escape" => Some(Action::Quit),
         "space" | "p" => Some(Action::TogglePause),
@@ -431,8 +441,8 @@ fn action_for(keystroke: &Keystroke) -> Option<Action> {
         "s" => Some(Action::ToggleStatus),
         "i" => Some(Action::ToggleStats),
         "?" => Some(Action::Help),
-        "f" if shift => Some(Action::ToggleFullscreen),
-        "f" => Some(Action::ToggleScale),
+        "f" if shift => Some(Action::ToggleScale),
+        "f" => Some(Action::ToggleFullscreen),
         "left" if shift => Some(Action::Seek(-SHORT_SEEK_STEP)),
         "left" => Some(Action::Seek(-SEEK_STEP)),
         "right" if shift => Some(Action::Seek(SHORT_SEEK_STEP)),
@@ -997,6 +1007,7 @@ impl Player {
         }
         if let Some(action) = action_for(keystroke) {
             self.handle(action, window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -1582,8 +1593,8 @@ mod tests {
             ("p", Action::TogglePause),
             ("m", Action::ToggleMute),
             ("v", Action::NextVisual),
-            ("f", Action::ToggleScale),
-            ("F", Action::ToggleFullscreen),
+            ("f", Action::ToggleFullscreen),
+            ("F", Action::ToggleScale),
             ("s", Action::ToggleStatus),
             ("i", Action::ToggleStats),
             ("?", Action::Help),
@@ -1630,6 +1641,21 @@ mod tests {
     fn an_unbound_key_is_ignored() {
         assert_eq!(action("x"), None);
         assert_eq!(action("ctrl-x"), None);
+    }
+
+    #[test]
+    fn a_modified_shortcut_does_not_fall_through() {
+        for source in [
+            "ctrl-f",
+            "cmd-f",
+            "alt-f",
+            "cmd-ctrl-f",
+            "ctrl-space",
+            "ctrl-v",
+            "ctrl-s",
+        ] {
+            assert_eq!(action(source), None, "{source}");
+        }
     }
 
     #[test]

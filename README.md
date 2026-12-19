@@ -232,7 +232,7 @@ so its picture is a 720×720 square.
 | Key | Action |
 |---|---|
 | `q`, `Ctrl+Q` / `Cmd+Q`, `Esc` | close the window |
-| `F`, double-click | toggle fullscreen |
+| `f`, double-click | toggle fullscreen |
 | `Esc` while fullscreen | leave fullscreen first, do not close |
 | `Space`, `p`, click | pause / resume |
 | `←` / `→` | seek −5 s / +5 s |
@@ -243,7 +243,7 @@ so its picture is a 720×720 square.
 | `↑` / `↓`, shift+wheel | volume ±5 % |
 | `m` | mute |
 | `v` | cycle the audio visualisation (audio-only items) |
-| `f` | toggle fit / stretch |
+| `F` | toggle fit / stretch |
 | `s` | toggle the OSD |
 | `i` | stats for nerds overlay |
 | `?` | help overlay (`Esc` closes it first) |

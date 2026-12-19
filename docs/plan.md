@@ -1073,8 +1073,8 @@ frames are decoded BGRA and handed to `RenderImage` unchanged (ADR 013,
 | Sound | `audio::Output` + ring | the same device, reused per queue | done |
 | OSD: time, progress, state | status row | overlay, `2/5`, idle hide | done |
 | Help | `?` | `?` | done |
-| Fit / stretch | `f` | `f`, seeded by `--scale` | done |
-| Fullscreen | the terminal is the screen | `F`, double-click; own chrome | done |
+| Fit / stretch | `f` | `F`, seeded by `--scale` | done |
+| Fullscreen | the terminal is the screen | `f`, double-click; own chrome | done |
 | Resize | `SIGWINCH` → `set_target` | bounds → `set_target`; edge handles | done |
 | HiDPI | measured cells | device pixels | done |
 | Queues, playlists, `--loop` | M8 | the same queue | done |
@@ -1197,8 +1197,8 @@ The window's keys, where they differ from the terminal:
 | `↑`, `↓`, shift+wheel | volume ±5 % |
 | `m` | mute |
 | `v` | cycle the audio visualisation |
-| `f` | toggle fit / stretch |
-| `F`, double-click | toggle fullscreen |
+| `f`, double-click | toggle fullscreen |
+| `F` | toggle fit / stretch |
 | `s` | toggle the OSD |
 | `i` | stats for nerds overlay |
 | `<`, `>`, PageUp, PageDown | previous / next item |
@@ -1263,7 +1263,7 @@ device.
 
 #### M10.4 — fullscreen and the window's own chrome
 
-- `F` and a double-click call `window.toggle_fullscreen()`; `is_fullscreen()`
+- `f` and a double-click call `window.toggle_fullscreen()`; `is_fullscreen()`
   hides the custom title bar (the `Decorations::Client` bar from ADR 010) and
   the OSD after the idle timeout. `Esc` leaves fullscreen first and closes only
   when already windowed.
@@ -1278,7 +1278,7 @@ device.
   not fall to 30 fps (GPUI's default); a player's cadence is the stream's
   whether or not it has focus.
 
-Exit: fullscreen entered and left with `F` and with a double-click on Windows,
+Exit: fullscreen entered and left with `f` and with a double-click on Windows,
 WSLg and macOS; the title bar and OSD are absent in fullscreen; `Esc` leaves
 fullscreen without quitting; a window on Linux can be resized by its edges; the
 edge cases pin corners and edges and leave the middle alone.
@@ -1290,7 +1290,7 @@ right-edge drag resized 1280→1080 and the picture refit.
 #### M10.5 — fit, stretch, resize and HiDPI
 
 - `player::layout::Scale` selects `ObjectFit::Contain` (fit) or `Fill`
-  (stretch); `f` cycles it and `--scale` seeds it.
+  (stretch); `F` cycles it and `--scale` seeds it.
 - Resize: `cx.observe_window_bounds` records a new viewport, and the next tick
   calls `media.set_target(frame::fit(target, picture, scale))`. The decoder
   keeps running; frames decoded at the old size are dropped by the existing
@@ -1306,7 +1306,7 @@ right-edge drag resized 1280→1080 and the picture refit.
 
 Exit: resizing the window refits the picture within a frame or two without
 restarting the decoder; on a 2× display the decode target follows the device
-pixels; `f` stretches without a rebuild; the pure target cases cover both
+pixels; `F` stretches without a rebuild; the pure target cases cover both
 scales, the cap and a degenerate viewport.
 
 #### M10.6 — queues, playlists and the flags that build them
