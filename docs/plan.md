@@ -463,7 +463,7 @@ connection.
 - The same status row, key map and cleanup apply.
 
 Sixel is the next fallback when a terminal has it but not kitty; it needs
-palette quantisation and six-pixel band encoding, and is a later milestone.
+palette quantisation and six-pixel band encoding, and is M12 (ADR 016).
 `--protocol auto` tries kitty, then sixel when implemented, then half-block;
 the status row names the renderer, so a downgrade is visible without stderr
 noise. `--protocol kitty` never degrades; an unsupported terminal is exit 3.
@@ -1021,7 +1021,7 @@ ship FFmpeg's LGPL notices and the relinking terms for the static linkage
 
 Subtitles (rendered as text over the image or burned in), playlists, network
 URLs with buffering, Unicode placeholder mode, terminal-driven animation for
-short loops, sixel, 10-bit/HDR tone mapping, hardware decode through FFmpeg's
+short loops, 10-bit/HDR tone mapping, hardware decode through FFmpeg's
 hwaccel API, and a Windows console backend if Microsoft ever exposes a graphics
 protocol.
 
@@ -1521,3 +1521,43 @@ Landed:
 | Symphonia video support is audio-first | verify each container/stream change against committed fixtures; keep rotation/VFR work isolated |
 | `rav1d` exposes a C-style `unsafe` API | used only behind a reviewed safe wrapper in Phase 2, or replaced by a safe pure-Rust AV1 crate |
 | Pure build drifts from FFmpeg behaviour | both backends share the public `Media` tests and the same `Media` core; gate both in CI from Phase 3 |
+
+### M12 — sixel fallback (scoped, ADR 0016)
+
+A pixel fallback between kitty and half blocks for terminals that speak
+sixel but not the kitty protocol. The DEC DCS grammar (`ESC P q`, 6-pixel
+bands, palette registers, `$`/`-` band separators) gets its own pure
+crate, `crates/sixel`, mirroring `crates/kitty`; `player::sixel` is a
+`Surface` over it, and `tmplay` gains `Kind::Sixel` and
+`--protocol sixel` (exit 3 when unconfirmed, as with kitty). Detection
+starts from primary device attributes parameter `4`, which the reply
+parser currently discards; kitty still wins when confirmed.
+
+- **Phase 0 — spike, no code.** Measure DA1 `4` and the XTSMGRAPHICS
+  `CSI ? 2;1;0 S` reply on xterm, Konsole, WezTerm, Ghostty and iTerm2;
+  confirm bare `ESC P q` with a 0–100 palette renders at cell aspect and
+  that a sixel DCS survives tmux passthrough. Record the outcome in
+  ADR 0016's amendment log.
+- **Phase 1 — `crates/sixel`.** Encoder: RGB24 in, one DCS per frame,
+  `index256` quantisation into at most 256 registers redefined every
+  frame, band → colour-pass → RLE (`!count<char>`, runs of four or more).
+  Conformance tests from the DEC manual and the published "HI" example;
+  a test-only reference decoder asserting pixel round-trip under
+  proptest.
+- **Phase 2 — detection and renderer.** `Protocol::Sixel`, DA1 parsing
+  in `capabilities`, `player::sixel::SixelRenderer` (layout rounds the
+  pixel height to a multiple of 6 without exceeding the fitted rect),
+  `tmplay` wiring, and a `FakeTerminal::spawn_sixel` PTY case asserting
+  the first `ESC P q` and the cleanup.
+- **Phase 3 — docs and measurement.** README, ADR 005 amendment,
+  `docs/perf.md` encode/bytes at 800×480. ADR 0016 flips to Accepted
+  here.
+
+Exit: `tmplay --protocol sixel` plays on a sixel terminal and exits 3
+on one without; `auto` picks kitty, then sixel, then half blocks; the
+terminal behaves exactly as before when sixel is absent. Risks: slow or
+small-maximum sixel decoders (pacer drops frames; half blocks remain the
+floor), palette redefinition and full-frame redraws (band-diffing is the
+first optimisation if the budget is missed), and terminals that draw
+sixel without advertising it (Phase 0 decides whether XTSMGRAPHICS
+joins the probe).
