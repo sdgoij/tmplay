@@ -1,0 +1,17 @@
+[package]
+name = "sixel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Client-side encoder for the DEC sixel graphics protocol"
+
+[dependencies]
+frame.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -252,6 +252,7 @@ writing one.
 | `crates/frame` | Integer geometry, pixel frames, scaling |
 | `crates/icon` | The drawn app icon (RGBA pixels and the Windows ICO encoder), shared by the window and the Windows build script |
 | `crates/kitty` | The graphics-protocol encoder |
+| `crates/sixel` | The sixel encoder (ADR 0016) |
 | `crates/terminal` | TTY session, capability and size probes, reply and input parsers; the `probe` binary |
 | `crates/media` | In-process FFmpeg probe and demux/decode thread: video to RGB24, audio resampled to f32 stereo 48 kHz, timebase, rotation, committed fixtures; either stream may be absent |
 | `crates/audio` | cpal output at f32 stereo 48 kHz, lock-free ring, playhead clock, mute, the FFT band and wave analysis for visualisations |

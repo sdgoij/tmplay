@@ -516,6 +516,109 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
+/// The xterm cube levels: `0` and `55 + 40 * n` for `n = 1..=5`.
+const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+/// The nearest xterm 256-colour index for `rgb`.
+///
+/// The cube is tried against the 24-step grey ramp and the closer of the two
+/// wins, so a neutral pixel stays neutral instead of snapping to a cube corner.
+/// The result is always in `16..=255`: the first sixteen entries are the ANSI
+/// palette, which this mapping never selects.
+pub fn index256(rgb: [u8; 3]) -> u8 {
+    let component = |value: u8| -> u8 {
+        match value {
+            0..=47 => 0,
+            48..=114 => 1,
+            _ => ((u16::from(value) - 35) / 40).min(5) as u8,
+        }
+    };
+    let (red, green, blue) = (component(rgb[0]), component(rgb[1]), component(rgb[2]));
+    let cube = [
+        CUBE_LEVELS[red as usize],
+        CUBE_LEVELS[green as usize],
+        CUBE_LEVELS[blue as usize],
+    ];
+
+    let average = (u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2])) / 3;
+    let grey_index = (average.saturating_sub(8) / 10).min(23) as u8;
+    let grey_level = (8 + 10 * u16::from(grey_index)) as u8;
+    let grey = [grey_level; 3];
+
+    if distance(rgb, grey) < distance(rgb, cube) {
+        232 + grey_index
+    } else {
+        16 + 36 * red + 6 * green + blue
+    }
+}
+
+/// The canonical RGB of an xterm 256-colour index in `16..=255`: the cube
+/// entry or the grey-ramp step that [`index256`] selects.
+///
+/// `None` for the first sixteen indices, which are terminal-defined ANSI
+/// colours rather than fixed RGB values.
+pub fn palette_rgb(index: u8) -> Option<[u8; 3]> {
+    match index {
+        16..=231 => {
+            let n = u16::from(index - 16);
+            Some([
+                CUBE_LEVELS[(n / 36) as usize],
+                CUBE_LEVELS[((n / 6) % 6) as usize],
+                CUBE_LEVELS[(n % 6) as usize],
+            ])
+        }
+        232..=255 => {
+            let level = (8 + 10 * u16::from(index - 232)) as u8;
+            Some([level; 3])
+        }
+        _ => None,
+    }
+}
+
+/// The xterm default 16-colour palette.
+const ANSI16: [[u8; 3]; 16] = [
+    [0, 0, 0],
+    [205, 0, 0],
+    [0, 205, 0],
+    [205, 205, 0],
+    [0, 0, 238],
+    [205, 0, 205],
+    [0, 205, 205],
+    [229, 229, 229],
+    [127, 127, 127],
+    [255, 0, 0],
+    [0, 255, 0],
+    [255, 255, 0],
+    [92, 92, 255],
+    [255, 0, 255],
+    [0, 255, 255],
+    [255, 255, 255],
+];
+
+/// The nearest of the 16 ANSI palette entries for `rgb`.
+pub fn index16(rgb: [u8; 3]) -> u8 {
+    let mut best = 0u8;
+    let mut best_distance = u32::MAX;
+    for (index, candidate) in ANSI16.iter().enumerate() {
+        let candidate_distance = distance(rgb, *candidate);
+        if candidate_distance < best_distance {
+            best_distance = candidate_distance;
+            best = index as u8;
+        }
+    }
+    best
+}
+
+fn distance(left: [u8; 3], right: [u8; 3]) -> u32 {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| {
+            let difference = i32::from(*a) - i32::from(b);
+            (difference * difference) as u32
+        })
+        .sum()
+}
+
 // A test may `expect` with a message; production code may not.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -526,6 +629,40 @@ mod tests {
 
     fn rgb(size: Size, data: Vec<u8>) -> Frame {
         Frame::new(size, PixelFormat::Rgb24, data).expect("a valid RGB frame")
+    }
+
+    #[test]
+    fn primary_colours_map_to_their_cube_entries() {
+        assert_eq!(index256([0, 0, 0]), 16);
+        assert_eq!(index256([255, 0, 0]), 196);
+        assert_eq!(index256([255, 255, 255]), 231);
+    }
+
+    #[test]
+    fn neutral_greys_use_the_grey_ramp() {
+        assert_eq!(index256([128, 128, 128]), 244);
+        assert_eq!(index256([8, 8, 8]), 232);
+        assert_eq!(index256([238, 238, 238]), 255);
+    }
+
+    #[test]
+    fn palette_rgb_inverts_the_cube_and_grey_ramp() {
+        assert_eq!(palette_rgb(16), Some([0, 0, 0]));
+        assert_eq!(palette_rgb(196), Some([255, 0, 0]));
+        assert_eq!(palette_rgb(231), Some([255, 255, 255]));
+        assert_eq!(palette_rgb(232), Some([8, 8, 8]));
+        assert_eq!(palette_rgb(255), Some([238, 238, 238]));
+        assert_eq!(palette_rgb(0), None);
+        assert_eq!(palette_rgb(15), None);
+    }
+
+    #[test]
+    fn the_sixteen_palette_snaps_to_basic_and_bright_colours() {
+        assert_eq!(index16([0, 0, 0]), 0);
+        assert_eq!(index16([200, 0, 0]), 1);
+        assert_eq!(index16([255, 0, 0]), 9);
+        assert_eq!(index16([255, 255, 255]), 15);
+        assert_eq!(index16([128, 128, 128]), 8);
     }
 
     #[test]

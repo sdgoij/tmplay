@@ -137,3 +137,12 @@ Negative:
 | Detect by `$TERM`/`TERM_PROGRAM` | ADR 005 already rejected name tables: tmux rewrites them and new terminals appear. |
 | Send `ESC P q` with aspect/background parameters | The DEC defaults are what the published examples use; parameters add surface to get wrong before any terminal has been measured. Phase 0 decides. |
 | Adaptive median-cut quantisation | `index256` is already tested and shared with half blocks. Adaptive palettes help photos but cost a per-frame histogram and a second quantiser to maintain; revisit after Phase 3 measurement. |
+
+## Amendment log
+
+- 2026-12-19: Phase 1 landed the pure `crates/sixel` encoder. To keep it a
+  leaf that sees only `frame`, the 256- and 16-colour palette functions moved
+  from `terminal::color` into `frame` (`index256`, `index16`, plus the reverse
+  lookup `palette_rgb`), and `terminal::color` re-exports them so the
+  half-block path is unchanged. The encoder redefines every register from the
+  canonical `palette_rgb` colour on a 0–100 scale, as scoped.

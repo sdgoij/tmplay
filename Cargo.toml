@@ -4,6 +4,7 @@ members = [
     "crates/frame",
     "crates/icon",
     "crates/kitty",
+    "crates/sixel",
     "crates/terminal",
     "crates/player",
     "crates/playback",
@@ -45,6 +46,7 @@ publish = false
 frame = { path = "crates/frame" }
 tmplay-icon = { path = "crates/icon" }
 kitty = { path = "crates/kitty" }
+sixel = { path = "crates/sixel" }
 terminal = { path = "crates/terminal" }
 player = { path = "crates/player" }
 playback = { path = "crates/playback", default-features = false }
