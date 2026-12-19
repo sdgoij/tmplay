@@ -8,9 +8,7 @@ publish.workspace = true
 description = "Surface-independent playback actions and rules for tmplay"
 
 [features]
-default = ["ffmpeg"]
-ffmpeg = ["media/ffmpeg"]
-pure-rust = ["media/pure-rust"]
+default = ["media/ffmpeg"]
 
 [dependencies]
 audio.workspace = true

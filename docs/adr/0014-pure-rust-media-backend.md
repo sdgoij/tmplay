@@ -59,9 +59,11 @@ Feature forwarding keeps the choice at the binary:
 | `just build-rust` / `just test-rust` / `just gate-rust` | the pure recipes |
 | `just release-rust` / `cargo xtask release --pure` | a pure archive named `...-pure` |
 
-`playback`, `gpui-player` and `tmplay` each gain `default = ["ffmpeg"]`,
-`ffmpeg` and `pure-rust` features forwarding to `media`; their `media`
-dependencies use `default-features = false`.
+`media` owns the backend features. `playback` and `gpui-player` default to
+`media/ffmpeg`; `tmplay` exposes the `ffmpeg` (default) and `pure-rust` features,
+both forwarding to `media`. Every internal dependency edge uses
+`default-features = false` so the library defaults cannot re-enable FFmpeg in a
+pure build.
 
 ### Phase 0–1 scope (this change)
 

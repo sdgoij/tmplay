@@ -9,8 +9,8 @@ description = "A terminal media player for the kitty graphics protocol"
 
 [features]
 default = ["ffmpeg"]
-ffmpeg = ["media/ffmpeg", "playback/ffmpeg", "gpui-player/ffmpeg"]
-pure-rust = ["media/pure-rust", "playback/pure-rust", "gpui-player/pure-rust"]
+ffmpeg = ["media/ffmpeg"]
+pure-rust = ["media/pure-rust"]
 
 [dependencies]
 clap.workspace = true
