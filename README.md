@@ -28,10 +28,11 @@ implemented:
 | `crates/frame` | implemented | Integer geometry, letterboxing, pixel frames, nearest/area scaling |
 | `crates/icon` | implemented | The drawn app icon: integer geometry to RGBA pixels and the Windows ICO encoder |
 | `crates/kitty` | implemented | The graphics-protocol encoder: APC commands, placement, chunking, zlib, deletion, support queries |
+| `crates/sixel` | implemented | The sixel encoder: one `ESC P q` DCS per RGB24 frame, 256-colour palette redefined per frame, band and colour passes, run-length encoding |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
 | `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute, the FFT band and wave analysis the visualisations draw |
-| `crates/player` | implemented | Layout, kitty and half-block renderers, status row, pacing, monotonic clock, help panel, retro audio visualisations |
+| `crates/player` | implemented | Layout, kitty, sixel and half-block renderers, status row, pacing, monotonic clock, help panel, retro audio visualisations |
 | `crates/tmplay` | implemented | The binary: video and audio-only playback, directory queues, playlist files, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
 | `crates/testkit` | implemented (dev) | Fake terminal and PTY harness for end-to-end tests |
 
@@ -44,8 +45,9 @@ the `audio` crate transforms the newest window into 32 bands and a waveform,
 and the `player` crate draws a spectrum, an oscilloscope, a starfield, or the
 title's embedded artwork when it has one. `v` cycles the available modes; a
 missing device leaves the visualisation playing silently on
-the monotonic clock. A kitty terminal gets the protocol; anything else gets the
-truecolor half-block renderer. The milestones are in
+the monotonic clock. A kitty terminal gets the protocol; a terminal that
+advertises sixel gets that instead; anything else gets the truecolor
+half-block renderer. The milestones are in
 [`docs/plan.md`](docs/plan.md). A crate is created when its first real content
 exists, not when the plan names it; see
 [ADR 001](docs/adr/0001-workspace-layering.md).
@@ -109,7 +111,7 @@ over the picture.
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
 `--max-pixels`, `--viz spectrum|scope|starfield|cover`,
-`--protocol auto|kitty|halfblock` and `--color auto|truecolor|256|16` are
+`--protocol auto|kitty|sixel|halfblock` and `--color auto|truecolor|256|16` are
 `tmplay --help` options. `--compress auto`
 deflates a frame up to a megapixel and sends a larger one raw; `--max-pixels`
 (default one megapixel) caps the decoded picture and lets the terminal upscale
@@ -159,7 +161,14 @@ Warp, wayst, iTerm2, xterm.js, and a patched `st`. Inside tmux it needs
 passthrough, and falls back to half blocks with a warning if the terminal's
 reply cannot get back through tmux. Windows Terminal, Alacritty and GNOME
 Terminal do not implement it; `--protocol auto` draws there with half blocks,
-and `--protocol halfblock` forces that renderer anywhere. Half blocks use
+and `--protocol halfblock` forces that renderer anywhere.
+
+Sixel is the middle fallback, between kitty and half blocks. It is detected
+from DA1 parameter `4`, so kitty takes precedence when a terminal confirms
+both, and `--protocol sixel` forces it (exit 3 when unconfirmed, like
+`--protocol kitty`). The renderer writes one `ESC P q` DCS per RGB24 frame
+through the same writer thread, with the palette redefined every frame; sixel
+has no delete command, so clearing blanks the picture's cells. Half blocks use
 truecolor SGR when the terminal advertises it and quantise to the 256- or
 16-colour palette otherwise, so a terminal that ignores `38;2` still shows a
 colour picture instead of default-coloured blocks.
@@ -167,7 +176,8 @@ colour picture instead of default-coloured blocks.
 Capability detection is a query, not a terminal-name guess: the player sends
 the specification's `a=q` query, feature queries, `CSI 14 t`/`CSI 16 t`/
 `CSI 18 t` for the pixel grid, and `CSI c`; a graphics reply before the
-device-attributes reply is the answer. See [ADR 005](docs/adr/0005-terminal-detection.md).
+device-attributes reply is the answer, and DA1 parameter `4` marks a
+sixel-capable terminal. See [ADR 005](docs/adr/0005-terminal-detection.md).
 
 ## Design
 

@@ -93,6 +93,20 @@ Negative:
   directly by `swscale`, so there is no second rescale in the client. The PTY
   suite drives the decision with `FakeTerminal::spawn_plain`, which answers the
   size queries and DA1 but no graphics query — the ConPTY-shaped case on Unix.
+- 2026-12-19 (M12, ADR 0016): sixel landed, filling the middle step of the
+  `auto` order. `Reply::DeviceAttributes` now parses DA1 parameters, and
+  `Capabilities::from_replies` sets `Protocol::Sixel` when parameter `4` is
+  present and kitty was not confirmed, so kitty keeps precedence when both
+  are offered; no XTSMGRAPHICS query was needed. The `sixel` crate encodes
+  one `ESC P q` DCS per RGB24 frame (palette redefined every frame from
+  `frame::palette_rgb`, 6-pixel bands, `$` between colour passes, `-`
+  between bands, RLE for runs of four or more), and `player::sixel::SixelRenderer`
+  writes it through the stdout-owning writer thread, with tmux passthrough
+  via `kitty::passthrough_into`; pixel height rounds down to a multiple of
+  six. `--protocol auto|kitty|sixel|halfblock`: `sixel` never degrades and is
+  exit 3 when unconfirmed, and the status row reports `sixel`/`rgb`. The
+  ConPTY harness (`crates/testkit`) covers the forced and auto cases on
+  Windows, where ConPTY itself confirms neither protocol.
 - 2026-12-18: half blocks no longer assume 24-bit SGR. A terminal that ignores
   `38;2`/`48;2` drew the blocks in its default colours (white on black), so
   `terminal::color::Depth` selects truecolor when the environment advertises it
