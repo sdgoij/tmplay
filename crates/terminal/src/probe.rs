@@ -245,7 +245,7 @@ mod tests {
             b"\x1b_Gi=36,e=T,f=100;OK\x1b\\".to_vec(),
             b"\x1b[8;24;80t".to_vec(),
             b"\x1b[4;480;800t".to_vec(),
-            b"\x1b[?62;c".to_vec(),
+            b"\x1b[?62c".to_vec(),
         ]);
         let mut queue = replies;
         let mut writer = Vec::new();
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn device_attributes_without_a_graphics_reply_means_no_protocol() {
-        let mut queue = VecDeque::from([b"\x1b[?62;c".to_vec()]);
+        let mut queue = VecDeque::from([b"\x1b[?62c".to_vec()]);
         let mut writer = Vec::new();
 
         let result = probe(

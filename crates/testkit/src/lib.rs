@@ -577,9 +577,9 @@ fn probe_replies(kitty: bool, sixel: bool) -> Vec<u8> {
     replies.extend_from_slice(b"\x1b[8;24;80t");
     if sixel {
         // Parameter 4: sixel graphics.
-        replies.extend_from_slice(b"\x1b[?1;4;62;c");
+        replies.extend_from_slice(b"\x1b[?1;4;62c");
     } else {
-        replies.extend_from_slice(b"\x1b[?62;c");
+        replies.extend_from_slice(b"\x1b[?62c");
     }
     replies
 }
