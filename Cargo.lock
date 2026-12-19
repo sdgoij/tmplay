@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "audio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cpal",
  "ringbuf",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "frame"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
 ]
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-player"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "frame",
  "gpui",
@@ -3262,7 +3262,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kitty"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "miniz_oxide 0.9.1",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fabric_av1",
  "ffmpeg-next",
@@ -4561,7 +4561,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "playback"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "audio",
  "frame",
@@ -4572,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "player"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "frame",
  "kitty",
@@ -5630,7 +5630,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "sixel"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "frame",
  "proptest",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossterm",
  "crossterm_winapi",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "testkit"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -6278,7 +6278,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tmplay"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "audio",
  "clap",
@@ -6297,7 +6297,7 @@ dependencies = [
 
 [[package]]
 name = "tmplay-icon"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "tokio"
@@ -7662,7 +7662,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
