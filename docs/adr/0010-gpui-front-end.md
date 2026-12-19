@@ -51,6 +51,8 @@ The workspace toolchain moves to 1.100.0: GPUI 0.3.0 uses
   features are named, and with neither it starts headless without saying so: an
   event loop, a tick, and no window. `gpui-player` names both; the features
   resolve to nothing on Windows and macOS, whose platforms are not optional.
+  macOS also needs its `font-kit` feature: without it the backend compiles a
+  no-op text system and draws no text.
 - The window chrome follows GPUI's answer. `window_decorations()` says who draws
   the title bar, and it is client-side on Linux: the player draws its own there
   -- the file's name, a drag region and a close button -- because a compositor is

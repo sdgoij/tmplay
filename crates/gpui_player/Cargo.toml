@@ -18,7 +18,11 @@ gpui = "0.3"
 # `gpui_platform` builds no display backend unless asked for, and then starts
 # headless without saying so -- an event loop with no window. Name both Linux
 # servers; the features resolve to nothing on the other platforms.
-gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+#
+# macOS needs `font-kit` explicitly: `gpui` enables its own feature of that
+# name, but the platform backend is compiled with `default-features = false`,
+# so without this it falls back to a no-op text system and renders no text.
+gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 image = "0.25"
 media.workspace = true
 playback.workspace = true
