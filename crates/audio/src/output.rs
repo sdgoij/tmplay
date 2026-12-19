@@ -107,6 +107,9 @@ impl Output {
                     }
                 },
                 move |error| {
+                    if !fatal_stream_error(error.kind()) {
+                        return;
+                    }
                     if let Ok(mut slot) = callback_failure.lock() {
                         *slot = Some(error.to_string());
                     }
@@ -212,6 +215,18 @@ impl Output {
     }
 }
 
+/// Whether a stream error means the device stopped and playback must degrade
+/// to the wall clock. cpal's ALSA worker recovers an underrun/overrun with
+/// `prepare()` and keeps the stream running; a route change and a refused
+/// real-time promotion also leave it playing. Treating those as fatal would
+/// silence a healthy stream for the rest of the item.
+fn fatal_stream_error(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
 fn choose_config(device: &cpal::Device) -> Result<StreamConfig, AudioError> {
     if let Ok(ranges) = device.supported_output_configs() {
         for range in ranges {
@@ -282,6 +297,28 @@ fn deliver(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recovered_xrun_or_route_change_does_not_fail_the_stream() {
+        for kind in [
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::RealtimeDenied,
+        ] {
+            assert!(!fatal_stream_error(kind), "{kind:?} should keep playing");
+        }
+    }
+
+    #[test]
+    fn a_lost_device_is_fatal() {
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::BackendError,
+            cpal::ErrorKind::Other,
+        ] {
+            assert!(fatal_stream_error(kind), "{kind:?} should degrade");
+        }
+    }
 
     #[test]
     fn a_full_ring_fills_the_request_and_counts_its_frames() {

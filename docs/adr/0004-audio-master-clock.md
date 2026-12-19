@@ -122,3 +122,10 @@ Negative:
   tops the ring to 500 ms instead of 150 ms (the ring itself still holds one
   second). The clock semantics are unchanged: no audio is cut, stretched or
   resampled.
+- 2026-12-19: An ALSA XRUN after a long run or fast seeks was reported by
+  cpal's error callback, and the callback latched it as a fatal device
+  failure even though cpal's ALSA worker recovers an XRUN with `prepare()` and
+  keeps the stream running. The callback now reports only errors that leave the
+  stream stopped (`DeviceNotAvailable`, `BackendError`, `StreamInvalidated`,
+  or another unrecovered failure); `Xrun`, `DeviceChanged` and
+  `RealtimeDenied` are ignored so sound continues after a transient glitch.
