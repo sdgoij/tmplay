@@ -23,6 +23,7 @@ and what was rejected.
 | [015](0015-macos-app-and-linux-appimage.md) | macOS ships a `.app` bundle in a `.dmg` and Linux an AppImage, from the drawn icon |
 | [016](0016-sixel-fallback.md) | Sixel as the middle fallback, behind its own pure encoder (proposed) |
 | [017](0017-explicit-protocol-requests.md) | Explicit protocol requests use independent capability confirmation |
+| [018](0018-transport-and-stream-cache.md) | A unified transport layer and paged stream cache (proposed) |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link
