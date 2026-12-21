@@ -75,6 +75,8 @@ pub enum SizeSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
     pub protocol: Protocol,
+    /// Whether sixel is confirmed independently of the selected protocol.
+    pub sixel_confirmed: bool,
     pub features: Features,
     pub size: TerminalSize,
     pub cell: Option<CellMetrics>,
@@ -88,6 +90,7 @@ impl Capabilities {
     pub fn from_replies(replies: &[Reply], fallback: TerminalSize) -> Self {
         let mut capabilities = Self {
             protocol: Protocol::None,
+            sixel_confirmed: false,
             features: Features::default(),
             size: fallback,
             cell: None,
@@ -160,9 +163,11 @@ impl Capabilities {
             }
         }
 
+        let sixel_confirmed = sixel_supported && (graphics_attributes || !open_console_da1);
+        capabilities.sixel_confirmed = sixel_confirmed;
         if kitty_supported {
             capabilities.protocol = Protocol::Kitty;
-        } else if sixel_supported && (graphics_attributes || !open_console_da1) {
+        } else if sixel_confirmed {
             capabilities.protocol = Protocol::Sixel;
         }
         capabilities
@@ -255,6 +260,7 @@ mod tests {
         ];
         let capabilities = Capabilities::from_replies(&replies, fallback());
         assert_eq!(capabilities.protocol, Protocol::Kitty);
+        assert!(capabilities.sixel_confirmed);
     }
 
     #[test]

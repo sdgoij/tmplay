@@ -42,7 +42,7 @@ use player::visual::{self, Visualizer};
 use player::writer::{ThreadedSurface, spawn_output};
 use terminal::Features;
 use terminal::TerminalSize;
-use terminal::capabilities::Protocol;
+use terminal::capabilities::{Capabilities, Protocol};
 use terminal::color::Depth;
 use terminal::input::{InputEvent, InputParser, InputReader, Key};
 use terminal::probe::{MAX_PROBE_TIMEOUT, probe};
@@ -540,7 +540,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
     )?;
     drop(raw);
 
-    let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
+    let kind = choose_protocol(cli.protocol, probed.capabilities)?;
     tmux_note(tmux, cli.protocol, kind);
     let encoding = cli.encode.resolve(&probed.capabilities.features);
     let depth = cli.color.resolve();
@@ -732,7 +732,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     )?;
     drop(raw);
 
-    let kind = choose_protocol(cli.protocol, probed.capabilities.protocol)?;
+    let kind = choose_protocol(cli.protocol, probed.capabilities)?;
     tmux_note(tmux, cli.protocol, kind);
     let encoding = cli.encode.resolve(&probed.capabilities.features);
     let depth = cli.color.resolve();
@@ -952,7 +952,8 @@ enum Kind {
 }
 
 /// Resolves `--protocol` against what the terminal actually confirmed.
-fn choose_protocol(requested: ProtocolArg, confirmed: Protocol) -> Result<Kind, Failure> {
+fn choose_protocol(requested: ProtocolArg, capabilities: Capabilities) -> Result<Kind, Failure> {
+    let confirmed = capabilities.protocol;
     match requested {
         ProtocolArg::Auto => Ok(if confirmed == Protocol::Kitty {
             Kind::Kitty
@@ -969,7 +970,7 @@ fn choose_protocol(requested: ProtocolArg, confirmed: Protocol) -> Result<Kind, 
             }
         }
         ProtocolArg::Sixel => {
-            if confirmed == Protocol::Sixel {
+            if capabilities.sixel_confirmed {
                 Ok(Kind::Sixel)
             } else {
                 Err(Failure::unsupported("sixel"))
@@ -2155,30 +2156,45 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_kitty_needs_a_confirmed_terminal() {
+    fn protocol_requests_use_confirmed_capabilities() {
+        let capabilities = |protocol, sixel_confirmed| Capabilities {
+            protocol,
+            sixel_confirmed,
+            ..Capabilities::default()
+        };
+
         assert_eq!(
-            choose_protocol(ProtocolArg::Auto, Protocol::None).expect("a fallback"),
+            choose_protocol(ProtocolArg::Auto, capabilities(Protocol::None, false)).expect("a fallback"),
             Kind::HalfBlock
         );
         assert_eq!(
-            choose_protocol(ProtocolArg::Auto, Protocol::Kitty).expect("a confirmed terminal"),
+            choose_protocol(ProtocolArg::Auto, capabilities(Protocol::Kitty, true)).expect("a confirmed terminal"),
             Kind::Kitty
         );
         assert_eq!(
-            choose_protocol(ProtocolArg::HalfBlock, Protocol::Kitty).expect("a forced fallback"),
+            choose_protocol(ProtocolArg::HalfBlock, capabilities(Protocol::Kitty, true)).expect("a forced fallback"),
             Kind::HalfBlock
         );
-        assert!(choose_protocol(ProtocolArg::Kitty, Protocol::None).is_err());
         assert_eq!(
-            choose_protocol(ProtocolArg::Auto, Protocol::Sixel).expect("a sixel terminal"),
+            choose_protocol(ProtocolArg::Kitty, capabilities(Protocol::Kitty, true)).expect("a forced kitty"),
+            Kind::Kitty
+        );
+        assert!(choose_protocol(ProtocolArg::Kitty, capabilities(Protocol::None, false)).is_err());
+        assert_eq!(
+            choose_protocol(ProtocolArg::Auto, capabilities(Protocol::Sixel, true)).expect("a sixel terminal"),
             Kind::Sixel
         );
         assert_eq!(
-            choose_protocol(ProtocolArg::Sixel, Protocol::Sixel).expect("a forced sixel"),
+            choose_protocol(ProtocolArg::Sixel, capabilities(Protocol::Sixel, true)).expect("a forced sixel"),
             Kind::Sixel
         );
-        assert!(choose_protocol(ProtocolArg::Sixel, Protocol::Kitty).is_err());
-        assert!(choose_protocol(ProtocolArg::Sixel, Protocol::None).is_err());
+        assert_eq!(
+            choose_protocol(ProtocolArg::Sixel, capabilities(Protocol::Kitty, true))
+                .expect("forced sixel with kitty also confirmed"),
+            Kind::Sixel
+        );
+        assert!(choose_protocol(ProtocolArg::Sixel, capabilities(Protocol::Kitty, false)).is_err());
+        assert!(choose_protocol(ProtocolArg::Sixel, capabilities(Protocol::None, false)).is_err());
     }
 
     #[test]

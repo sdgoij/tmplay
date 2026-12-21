@@ -164,11 +164,12 @@ reply cannot get back through tmux. Windows Terminal, Alacritty and GNOME
 Terminal do not implement it; `--protocol auto` draws there with half blocks,
 and `--protocol halfblock` forces that renderer anywhere.
 
-Sixel is the middle fallback, between kitty and half blocks. It is detected
-from DA1 parameter `4`, so kitty takes precedence when a terminal confirms
-both, and `--protocol sixel` forces it (exit 3 when unconfirmed, like
-`--protocol kitty`). Windows ConPTY answers DA1 with `?61;4c` whether or not
-the attached client renders sixel, so for that fallback shape a successful
+Sixel is the middle fallback, between kitty and half blocks. Auto keeps kitty
+precedence when both are confirmed. An explicit `--protocol sixel` uses the
+independent DA1 sixel confirmation, so it can select sixel even when kitty is
+also available; it still exits 3 when sixel is unconfirmed. Windows ConPTY
+answers DA1 with `?61;4c` whether or not the attached client renders sixel, so
+for that fallback shape a successful
 `CSI ? 1 ; 1 ; 0 S` (XTSMGRAPHICS) answer is also required; a VSCodium
 terminal with GPU acceleration off, which loads no image addon, otherwise
 shows blank space. The renderer writes one `ESC P q` DCS per RGB24 frame

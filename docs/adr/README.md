@@ -22,6 +22,7 @@ and what was rejected.
 | [014](0014-pure-rust-media-backend.md) | A pure-Rust media backend behind a build-time feature |
 | [015](0015-macos-app-and-linux-appimage.md) | macOS ships a `.app` bundle in a `.dmg` and Linux an AppImage, from the drawn icon |
 | [016](0016-sixel-fallback.md) | Sixel as the middle fallback, behind its own pure encoder (proposed) |
+| [017](0017-explicit-protocol-requests.md) | Explicit protocol requests use independent capability confirmation |
 
 A superseded ADR stays in the tree with its status changed; the replacement
 names it. Do not silently edit an accepted decision: write the new one and link
