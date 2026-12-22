@@ -677,18 +677,38 @@ fn make_agent(location: &Location, options: &HttpOptions) -> Result<Agent, IoErr
         .timeout_connect(Some(options.connect_timeout))
         .timeout_per_read(Some(options.read_timeout))
         .timeout_recv_response(Some(options.read_timeout))
-        .timeout_recv_body(Some(options.read_timeout))
-        .timeout_global(Some(options.read_timeout))
+        .timeout_recv_body(None)
+        .timeout_global(None)
         .build();
     Ok(config.new_agent())
 }
 
 fn send(agent: &Agent, url: &Url, range: Option<(u64, u64)>) -> Result<ureq::http::Response<Body>, String> {
+    send_with_total_timeout(agent, url, range, None)
+}
+
+// Sequential bodies can outlive a total budget; range fetches keep one.
+fn send_range(agent: &Agent, url: &Url, range: (u64, u64)) -> Result<ureq::http::Response<Body>, String> {
+    send_with_total_timeout(agent, url, Some(range), agent.config().timeout_per_read())
+}
+
+fn send_with_total_timeout(
+    agent: &Agent,
+    url: &Url,
+    range: Option<(u64, u64)>,
+    total_timeout: Option<Duration>,
+) -> Result<ureq::http::Response<Body>, String> {
     let mut request = agent.get(url.as_str()).header("Accept-Encoding", "identity");
     if let Some((start, end)) = range {
         request = request.header("Range", format!("bytes={start}-{end}"));
     }
-    request.call().map_err(|error| error.to_string())
+    request
+        .config()
+        .timeout_recv_body(total_timeout)
+        .timeout_global(total_timeout)
+        .build()
+        .call()
+        .map_err(|error| error.to_string())
 }
 
 fn validate_response(location: &Location, response: &ureq::http::Response<Body>, url: &Url) -> Result<(), IoError> {
@@ -1071,7 +1091,7 @@ fn request_start(state: &CacheState) -> Option<u64> {
 }
 
 fn fetch_range(core: &Core, request: &RangeRequest) -> Result<Vec<u8>, String> {
-    let mut response = send(&core.agent, &core.url, Some((request.start, request.end)))?;
+    let mut response = send_range(&core.agent, &core.url, (request.start, request.end))?;
     validate_response_message(&response, &core.url)?;
     if response.status() != 206 {
         return Err(format!("range request returned HTTP {}", response.status()));
@@ -1505,6 +1525,32 @@ mod tests {
         let mut page = vec![0; PAGE_BYTES as usize];
         source.read_exact(&mut page).expect("urgent page read");
         assert_eq!(page, bytes[PAGE_BYTES as usize..(2 * PAGE_BYTES) as usize]);
+    }
+
+    #[test]
+    fn sequential_requests_ignore_total_timeouts() {
+        let server = HttpServer::spawn(|_| HttpResponse::new(200, b"abcdef".to_vec())).expect("loopback server");
+        let url = Url::parse(&server.url()).expect("loopback URL");
+        let config = Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_per_read(Some(Duration::from_millis(50)))
+            .timeout_recv_response(Some(Duration::from_millis(50)))
+            .timeout_recv_body(Some(Duration::ZERO))
+            .timeout_global(Some(Duration::ZERO))
+            .build();
+        let agent = config.new_agent();
+        let response = send(&agent, &url, None).expect("sequential request");
+        assert_eq!(response.status(), 200);
+        let mut bytes = Vec::new();
+        response
+            .into_parts()
+            .1
+            .into_reader()
+            .read_to_end(&mut bytes)
+            .expect("read sequential body");
+        assert_eq!(bytes, b"abcdef");
     }
 
     #[test]

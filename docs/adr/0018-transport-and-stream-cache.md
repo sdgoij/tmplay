@@ -158,7 +158,10 @@ cached pages versus the budget, and bytes in flight.
   or answers `200` instead of `206`, `HttpSource` becomes a bounded
   sequential ring buffer: `is_seekable()` is false, `byte_len()` is `None`
   when unknown, and `Seek` returns `io::ErrorKind::Unsupported`. FFmpeg gets
-  `StreamIo::from_read` in this case instead of the seek variant.
+  `StreamIo::from_read` in this case instead of the seek variant. Sequential
+  responses disable ureq's total-body/global budgets, while response-header
+  and per-read timeouts remain bounded; range fetches retain their total/body
+  budgets for bounded page requests.
 - **`HlsSource`**: detects a manifest by `#EXT-X-` tags or
   `application/vnd.apple.mpegurl`, parses master/media playlists, selects the
   highest-bandwidth compatible variant and exposes the segment stream as one
