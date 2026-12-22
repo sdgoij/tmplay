@@ -8,9 +8,9 @@ publish.workspace = true
 description = "In-process FFmpeg probe and video decoder for tmplay"
 
 [features]
-# The linked FFmpeg build is the default (ADR 003). The pure-Rust backend is an
-# alternative build with no C toolchain: `--no-default-features --features
-# pure-rust` (ADR 0014).
+# The linked FFmpeg build is the default (ADR 003). The pure-Rust media backend
+# has no FFmpeg/media C build; ADR 018's TLS ring may use the host C toolchain:
+# `--no-default-features --features pure-rust` (ADR 0014).
 default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next", "dep:image"]
 pure-rust = [
@@ -37,6 +37,7 @@ ffmpeg-next = { workspace = true, optional = true }
 # wins over the prefix's archive.
 ffmpeg-sys-next = { workspace = true, features = ["static"], optional = true }
 frame.workspace = true
+io.workspace = true
 symphonia = { workspace = true, optional = true }
 rusty_h264 = { workspace = true, optional = true }
 rust_h265 = { workspace = true, optional = true }
@@ -55,6 +56,9 @@ lofty = { workspace = true, optional = true }
 # no zlib and therefore no PNG decoder, while `image` handles PNG and JPEG from
 # the same packet bytes.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+
+[dev-dependencies]
+testkit.workspace = true
 
 [lints]
 workspace = true

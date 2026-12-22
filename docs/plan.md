@@ -11,7 +11,9 @@ dev-only `crates/testkit` are implemented and gated; `tmplay file.mp4` plays
 video and audio with the audio device as the master clock, in a kitty terminal
 or with the truecolor half-block fallback, `tmplay song.flac` plays an
 audio-only file as a retro visualisation, and AV1 — 10-bit among them —
-decodes through the vendored dav1d (ADR 009).
+decodes through the vendored dav1d (ADR 009). ADR 018 M1–M4 also landed in
+`crates/io`: local and remote byte sources, the paged cache, playlist/HLS
+parsing, rebuffer telemetry and VOD HLS; M5 (`smb://`) remains deferred.
 
 ## Goal
 
@@ -757,10 +759,11 @@ one.
 readers are tolerant, not validating: M3U/M3U8 take non-tag lines, PLS takes
 `FileN` in index order, XSPF takes `<location>` text, and WPL takes `<media
 src>`; XML entities are decoded. A relative entry resolves against the
-playlist's own directory, `file://` URIs are percent-decoded, a network scheme
-is a warning, a missing or non-file entry is a warning, and a reference cycle
-stops with a warning. An HLS `.m3u8` (`#EXT-X-` tags) is passed to FFmpeg as
-one stream rather than expanded into its segments.
+playlist's own location, `file://` URIs are percent-decoded, network entries
+use the shared transport, a missing or non-file local entry is a warning, and a
+reference cycle stops with a warning. An HLS `.m3u8` (`#EXT-X-` tags) is passed
+to the selected backend as one segment stream rather than expanded into its
+segments; VOD fMP4/CMAF, `EXT-X-MAP` and byte ranges are supported.
 - The session is entered once. Each queue item is opened, laid out at its own
 aspect ratio, started and played with the existing `Player`; the renderer is
 cleared and its compression recomputed between items. A finished item advances;
@@ -920,6 +923,7 @@ crates/
   kitty/                   graphics-protocol encoder                 (M0)
   terminal/                tty session, probes, input, reply parser  (M1, done)
   media/                   decoder port, FFmpeg demux/decode thread      (M3–M4, done)
+  io/                      locations, sources, cache, playlist/HLS       (ADR 018 M1–M4)
   audio/                   cpal output, ring, playhead clock         (M4, done)
   player/                  layout, renderers, pacing, demo, clock      (M2–M5, done)
   playback/                playback core: clock, feed, actions, queue  (M10)
@@ -1567,3 +1571,16 @@ floor), palette redefinition and full-frame redraws (band-diffing is the
 first optimisation if the budget is missed), and terminals that draw
 sixel without advertising it (Phase 0 decides whether XTSMGRAPHICS
 joins the probe).
+
+### ADR 018 — transport and stream cache (M1–M4 landed)
+
+- M1 created `crates/io` with `Location`, `MediaSource`, `IoStats` and
+  `FileSource`, moved playlist parsing out of `playback`, and converted both
+  media backends to source handles.
+- M2 added the 256 KiB paged HTTP cache, sequential fallback, loopback tests,
+  remote queue/CLI handling and `--cache-bytes`.
+- M3 added live transport telemetry and the deterministic rebuffer hold.
+- M4 added staged VOD HLS manifest/variant parsing, lazy segments, `EXT-X-MAP`
+  and byte ranges; MPEG-TS is FFmpeg-only and pure Rust reports a codec error.
+- M5 (`smb://`) is deferred to a separate ADR; live HLS reload,
+  discontinuities and encrypted segments remain follow-up phases.

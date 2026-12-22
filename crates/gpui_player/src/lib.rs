@@ -10,7 +10,7 @@
 //! runs: ask the core for a frame, paint it, ask again.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use gpui::{
     WindowOptions, div, img, prelude::*, px, rgba, size,
 };
 use playback::streams;
-use playback::{Action, Awake, Core, Departure, LONG_SEEK_STEP, SEEK_STEP, SHORT_SEEK_STEP};
+use playback::{Action, Awake, Core, Departure, LONG_SEEK_STEP, Location, SEEK_STEP, SHORT_SEEK_STEP};
 use player::report::Report;
 use player::status;
 use player::visual::{Mode, Visualizer};
@@ -115,6 +115,8 @@ pub struct Options {
     pub osd: bool,
     /// Show frame counters and print a summary on close.
     pub stats: bool,
+    /// HTTP cache budget in bytes; local files ignore it.
+    pub cache_bytes: Option<u64>,
 }
 
 impl Default for Options {
@@ -130,13 +132,14 @@ impl Default for Options {
             max_pixels: 1_000_000,
             osd: true,
             stats: false,
+            cache_bytes: None,
         }
     }
 }
 
 /// Opens `files` in a window and returns when the window closes. The queue is
 /// built by the caller; this only plays it.
-pub fn play_queue(files: Vec<PathBuf>, options: Options) -> Result<(), Error> {
+pub fn play_queue(files: Vec<Location>, options: Options) -> Result<(), Error> {
     let stats_enabled = options.stats;
     let device = playback::Device::new(|| playback::open_sink().map_err(|error| error.to_string()));
     let opened = Player::load(files, options, device)?;
@@ -248,7 +251,7 @@ fn window_icon() -> Option<Arc<image::RgbaImage>> {
 
 /// Expands dropped paths into the queue the window plays: a directory walks
 /// like the command line does, playlists expand, and files stand alone.
-fn expand_dropped(paths: &[PathBuf], shuffle: bool) -> (Vec<PathBuf>, Vec<String>) {
+fn expand_dropped(paths: &[PathBuf], shuffle: bool, cache_bytes: Option<u64>) -> (Vec<Location>, Vec<String>) {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for path in paths {
@@ -257,6 +260,7 @@ fn expand_dropped(paths: &[PathBuf], shuffle: bool) -> (Vec<PathBuf>, Vec<String
             playback::queue::Options {
                 depth: None,
                 shuffle: false,
+                cache_bytes,
             },
         ) {
             Ok(queue) => {
@@ -352,12 +356,11 @@ fn cursor_for(edge: ResizeEdge) -> CursorStyle {
 }
 
 /// The window's name: the file's name, or the whole path when it has none.
-fn title_for(path: &Path) -> SharedString {
-    path.file_name()
-        .map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
+fn title_for(location: &Location) -> SharedString {
+    location
+        .local_path()
+        .and_then(|path| path.file_name())
+        .map_or_else(|| location.display(), |name| name.to_string_lossy().into_owned())
         .into()
 }
 
@@ -538,7 +541,7 @@ struct OpenedItem {
 /// A queue with its first item loaded before the window opens.
 struct Opened {
     core: Option<Core>,
-    files: Vec<PathBuf>,
+    files: Vec<Location>,
     index: usize,
     looping: bool,
     shuffle: bool,
@@ -560,6 +563,8 @@ struct Opened {
     osd: bool,
     /// Whether the `--stats` overlay shows and a summary prints on close.
     stats: bool,
+    /// HTTP cache budget shared by every item in this queue.
+    cache_bytes: Option<u64>,
 }
 
 impl Opened {
@@ -594,12 +599,14 @@ impl Opened {
             osd: self.osd,
             awake: Awake::new(),
             stats: self.stats,
+            cache_bytes: self.cache_bytes,
             frames: 0,
             stats_sink: None,
             error_sink: None,
             help: false,
             resume_after_help: false,
             nerds: self.stats,
+            buffering_shown: false,
             last_input: Instant::now(),
             hover_edge: None,
             osd_shown: false,
@@ -618,19 +625,23 @@ struct StartPlan {
     start: Option<Duration>,
     viz: Mode,
     fps: u32,
+    cache_bytes: Option<u64>,
 }
 
 /// Starts one item: opens the file, fits the decoder to the content area, takes
 /// the shared device, and applies `--start` once. A file with no video stream
 /// opens as an audio-only visualisation rather than being skipped.
 fn open_item(
-    files: &[PathBuf],
+    files: &[Location],
     index: usize,
     plan: StartPlan,
     device: &mut playback::Device,
     wall: Duration,
 ) -> Result<OpenedItem, Error> {
-    let mut core = Core::open(&files[index])?;
+    let mut core = match plan.cache_bytes {
+        Some(cache_bytes) => Core::open_with_cache_bytes(files[index].clone(), cache_bytes)?,
+        None => Core::open(files[index].clone())?,
+    };
     let picture = core
         .info()
         .video
@@ -677,7 +688,7 @@ fn open_item(
 
 struct Player {
     core: Option<Core>,
-    files: Vec<PathBuf>,
+    files: Vec<Location>,
     index: usize,
     looping: bool,
     shuffle: bool,
@@ -731,6 +742,8 @@ struct Player {
     resume_after_help: bool,
     /// Whether the stats-for-nerds overlay is open.
     nerds: bool,
+    /// The OSD's last buffering state, so entering a hold repaints it.
+    buffering_shown: bool,
     /// When the last mouse or key input arrived; the OSD's idle clock.
     last_input: Instant,
     /// The resize edge the pointer is over, or `None`; it drives the cursor.
@@ -741,6 +754,8 @@ struct Player {
     osd_tenths: u128,
     /// Whether the `--stats` overlay shows and a summary prints on close.
     stats: bool,
+    /// HTTP cache budget shared by every item in this queue.
+    cache_bytes: Option<u64>,
     /// Keeps the display awake while the current item is playing.
     awake: Awake,
     /// Frames shown since the current item was installed.
@@ -755,7 +770,7 @@ impl Player {
     /// Opens the first playable item of a queue before a window exists, so a
     /// missing file or codec is reported to the caller rather than in the tick
     /// loop.
-    fn load(files: Vec<PathBuf>, options: Options, mut device: playback::Device) -> Result<Opened, Error> {
+    fn load(files: Vec<Location>, options: Options, mut device: playback::Device) -> Result<Opened, Error> {
         if files.is_empty() {
             // A double-clicked app opens a window with a drop target rather
             // than failing before it is shown.
@@ -780,6 +795,7 @@ impl Player {
                 max_pixels: options.max_pixels,
                 osd: options.osd,
                 stats: options.stats,
+                cache_bytes: options.cache_bytes,
             });
         }
         let item = open_item(
@@ -793,6 +809,7 @@ impl Player {
                 start: options.start,
                 viz: options.viz,
                 fps: options.fps,
+                cache_bytes: options.cache_bytes,
             },
             &mut device,
             Duration::ZERO,
@@ -818,6 +835,7 @@ impl Player {
             max_pixels: options.max_pixels,
             osd: options.osd,
             stats: options.stats,
+            cache_bytes: options.cache_bytes,
         })
     }
 
@@ -842,6 +860,7 @@ impl Player {
         self.last_input = Instant::now();
         self.osd_shown = false;
         self.osd_tenths = 0;
+        self.buffering_shown = false;
     }
 
     /// Leaves the current item for `departure`. The device is returned before
@@ -865,6 +884,7 @@ impl Player {
             start: self.start.take(),
             viz: self.viz,
             fps: self.fps,
+            cache_bytes: self.cache_bytes,
         };
         match open_item(&self.files, next, plan, &mut self.device, Duration::ZERO) {
             Ok(item) => {
@@ -883,7 +903,10 @@ impl Player {
         let mut changed = false;
         let mut ended = false;
 
-        let playing = self.core.as_ref().is_some_and(|core| !core.paused());
+        let playing = self
+            .core
+            .as_ref()
+            .is_some_and(|core| !core.paused() && !core.buffering());
         self.awake.set_playing(playing);
         if let Some(warning) = self.awake.take_warning() {
             self.notice = Some(warning);
@@ -911,6 +934,7 @@ impl Player {
             // above only fed the analyser and advanced the audio clock, so the
             // picture comes from here. A video item leaves `visual` `None`.
             if !core.paused()
+                && !core.buffering()
                 && wall >= self.next_visual
                 && let Some(visual) = self.visual.as_mut()
             {
@@ -953,13 +977,20 @@ impl Player {
             // only when one of those changes, so the 4 ms tick is not a redraw
             // per frame.
             let position = core.position(wall);
-            let visible = osd_visible(self.osd, core.paused(), self.help, self.last_input.elapsed());
+            let visible = osd_visible(
+                self.osd,
+                core.paused() || core.buffering(),
+                self.help,
+                self.last_input.elapsed(),
+            );
             let tenths = position.as_millis() / 100;
             let visibility_changed = self.osd_shown != visible;
             let tenth_changed = visible && self.osd_tenths != tenths;
+            let buffering_changed = self.buffering_shown != core.buffering();
             self.osd_shown = visible;
             self.osd_tenths = tenths;
-            if changed || visibility_changed || tenth_changed {
+            self.buffering_shown = core.buffering();
+            if changed || visibility_changed || tenth_changed || buffering_changed {
                 cx.notify();
             }
 
@@ -1049,7 +1080,7 @@ impl Player {
         if paths.is_empty() {
             return;
         }
-        let (files, warnings) = expand_dropped(paths, self.shuffle);
+        let (files, warnings) = expand_dropped(paths, self.shuffle, self.cache_bytes);
         for warning in warnings {
             eprintln!("tmplay: {warning}");
         }
@@ -1074,6 +1105,7 @@ impl Player {
             start: self.start.take(),
             viz: self.viz,
             fps: self.fps,
+            cache_bytes: self.cache_bytes,
         };
         match open_item(&files, 0, plan, &mut self.device, Duration::ZERO) {
             Ok(item) => {
@@ -1284,7 +1316,12 @@ impl Render for Player {
             }));
 
         if let Some(core) = self.core.as_ref()
-            && osd_visible(self.osd, core.paused(), self.help, self.last_input.elapsed())
+            && osd_visible(
+                self.osd,
+                core.paused() || core.buffering(),
+                self.help,
+                self.last_input.elapsed(),
+            )
         {
             screen = screen.child(self.osd(core, window));
         }
@@ -1355,7 +1392,13 @@ impl Player {
         let position = core.position(self.wall.elapsed());
         let duration = core.info().duration;
 
-        let mark = if core.paused() { "||" } else { ">" };
+        let mark = if core.buffering() {
+            "buffering"
+        } else if core.paused() {
+            "||"
+        } else {
+            ">"
+        };
         let mut line = queue_label(self.index, self.files.len()).unwrap_or_default();
         line.push_str(mark);
         line.push(' ');
@@ -1438,6 +1481,8 @@ impl Player {
             elapsed: core.position(self.wall.elapsed()),
             duration: info.duration,
             paused: core.paused(),
+            buffering: core.buffering(),
+            transport: core.transport_stats().map(playback::transport_report),
             muted: core.muted(),
             volume: core.volume(),
             video: info.video.as_ref().map(streams::video),
@@ -1562,6 +1607,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn keystroke(source: &'static str) -> Keystroke {
         match Keystroke::parse(source) {
@@ -1786,24 +1832,24 @@ mod tests {
     #[test]
     fn the_window_is_named_for_the_file_it_plays() {
         assert_eq!(
-            title_for(Path::new("/videos/bad.day.2026.mkv")).as_ref(),
+            title_for(&Location::from_path(Path::new("/videos/bad.day.2026.mkv"))).as_ref(),
             "bad.day.2026.mkv"
         );
-        assert_eq!(title_for(Path::new("av.mp4")).as_ref(), "av.mp4");
+        assert_eq!(title_for(&Location::from_path(Path::new("av.mp4"))).as_ref(), "av.mp4");
     }
 
     #[test]
     fn a_path_without_a_name_is_the_whole_title() {
-        assert_eq!(title_for(Path::new("/")).as_ref(), "/");
+        assert_eq!(title_for(&Location::from_path(Path::new("/"))).as_ref(), "/");
     }
 
     #[test]
     fn a_dropped_file_becomes_a_queue() {
-        let (files, warnings) = expand_dropped(&[PathBuf::from(AV)], false);
-        assert_eq!(files, vec![PathBuf::from(AV)]);
+        let (files, warnings) = expand_dropped(&[PathBuf::from(AV)], false, None);
+        assert_eq!(files, vec![Location::from_path(Path::new(AV))]);
         assert!(warnings.is_empty());
 
-        let (empty, warnings) = expand_dropped(&[], true);
+        let (empty, warnings) = expand_dropped(&[], true, None);
         assert!(empty.is_empty());
         assert!(warnings.is_empty());
     }
@@ -1892,7 +1938,11 @@ mod tests {
 
     #[test]
     fn an_audio_only_file_opens_with_a_visualiser() {
-        let opened = match Player::load(vec![PathBuf::from(TONE)], Options::default(), no_device()) {
+        let opened = match Player::load(
+            vec![Location::from_path(Path::new(TONE))],
+            Options::default(),
+            no_device(),
+        ) {
             Ok(opened) => opened,
             Err(error) => panic!("an audio-only file opens: {error}"),
         };
@@ -1910,7 +1960,11 @@ mod tests {
 
     #[test]
     fn an_audio_file_with_cover_starts_in_cover() {
-        let opened = match Player::load(vec![PathBuf::from(COVER)], Options::default(), no_device()) {
+        let opened = match Player::load(
+            vec![Location::from_path(Path::new(COVER))],
+            Options::default(),
+            no_device(),
+        ) {
             Ok(opened) => opened,
             Err(error) => panic!("a cover-art file opens: {error}"),
         };
@@ -1925,7 +1979,11 @@ mod tests {
 
     #[test]
     fn a_video_file_opens_without_a_visualiser() {
-        let opened = match Player::load(vec![PathBuf::from(AV)], Options::default(), no_device()) {
+        let opened = match Player::load(
+            vec![Location::from_path(Path::new(AV))],
+            Options::default(),
+            no_device(),
+        ) {
             Ok(opened) => opened,
             Err(error) => panic!("the video file opens: {error}"),
         };
@@ -1936,7 +1994,7 @@ mod tests {
 
     #[test]
     fn a_queue_keeps_an_audio_item_first() {
-        let files = vec![PathBuf::from(TONE), PathBuf::from(AV)];
+        let files = vec![Location::from_path(Path::new(TONE)), Location::from_path(Path::new(AV))];
         let opened = match Player::load(files, Options::default(), no_device()) {
             Ok(opened) => opened,
             Err(error) => panic!("the first item opens: {error}"),

@@ -4,8 +4,9 @@
 //! Everything here is read once, at startup, so a missing codec or an absent
 //! video stream is an exit code before the alternate screen is entered.
 
-use std::path::Path;
 use std::time::Duration;
+
+use io::Location;
 
 use ffmpeg::codec::Parameters;
 use ffmpeg::format::context::Input;
@@ -46,7 +47,7 @@ pub(crate) struct Streams {
 /// Either stream may be absent: an audio-only file plays with visualisations,
 /// and a video-only file plays with the monotonic clock (ADR 004). A container
 /// with neither is exit 5.
-pub(crate) fn probe(input: &Input, path: &Path) -> Result<Streams, MediaError> {
+pub(crate) fn probe(input: &Input, location: &Location) -> Result<Streams, MediaError> {
     let duration = container_duration(input);
 
     let video = video_stream(input).map(|stream| VideoStream {
@@ -66,7 +67,7 @@ pub(crate) fn probe(input: &Input, path: &Path) -> Result<Streams, MediaError> {
     });
 
     if video.is_none() && audio.is_none() {
-        return Err(MediaError::no_stream(path));
+        return Err(MediaError::no_stream(location));
     }
 
     Ok(Streams { duration, video, audio })

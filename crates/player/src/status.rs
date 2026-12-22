@@ -13,6 +13,8 @@ pub struct Status {
     pub duration: Option<Duration>,
     pub fps: u32,
     pub paused: bool,
+    /// An urgent transport miss is holding the picture.
+    pub buffering: bool,
     pub muted: bool,
     /// The device gain percentage; named only when below 100 and not muted.
     pub volume: u8,
@@ -31,7 +33,12 @@ impl Status {
             Some(duration) => format!("/{}", clock(duration)),
             None => String::new(),
         };
-        let state = if self.paused { " paused" } else { "" };
+        let state = match (self.paused, self.buffering) {
+            (true, true) => " paused buffering",
+            (false, true) => " buffering",
+            (true, false) => " paused",
+            (false, false) => "",
+        };
         let mute = if self.muted { " muted" } else { "" };
         let volume = if !self.muted && self.volume < 100 {
             format!(" vol:{}%", self.volume)
@@ -100,6 +107,7 @@ mod tests {
             duration: None,
             fps: 30,
             paused: false,
+            buffering: false,
             muted: false,
             volume: 100,
             protocol: "kitty",
@@ -158,6 +166,13 @@ mod tests {
         let mut value = status(Duration::from_secs(1));
         value.paused = true;
         assert!(value.line().contains(" paused "), "{}", value.line());
+    }
+
+    #[test]
+    fn a_buffering_clock_says_so() {
+        let mut value = status(Duration::from_secs(1));
+        value.buffering = true;
+        assert!(value.line().contains(" buffering "), "{}", value.line());
     }
 
     #[test]

@@ -8,11 +8,11 @@
 // The timeline helpers are shared with the unit tests.
 #![allow(dead_code)]
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
 use frame::Rotation;
+
+use crate::types::IoSource;
 
 use crate::media::Hdr;
 use crate::rate::FrameRate;
@@ -47,21 +47,22 @@ pub(crate) struct Colour {
 }
 
 /// Reads the Matroska `Colour` element of `track_id`.
-pub(crate) fn mkv_colour(path: &Path, track_id: u32) -> Option<Colour> {
+pub(crate) fn mkv_colour(source: IoSource, track_id: u32) -> Option<Colour> {
     let mut data = Vec::new();
-    let mut prefix = File::open(path).ok()?.take(MKV_PREFIX);
+    let mut prefix = source.take(MKV_PREFIX);
     prefix.read_to_end(&mut data).ok()?;
     mkv_colour_bytes(&data, track_id)
 }
 
 /// Reads the `tkhd` display rotation of `track_id` from an MP4/MOV file.
-pub(crate) fn mp4_rotation(path: &Path, track_id: u32) -> Rotation {
-    let Ok(mut file) = File::open(path) else {
+pub(crate) fn mp4_rotation(source: IoSource, track_id: u32) -> Rotation {
+    if !source.is_seekable() {
+        return Rotation::None;
+    }
+    let Some(file_len) = source.byte_len() else {
         return Rotation::None;
     };
-    let Ok(file_len) = file.metadata().map(|metadata| metadata.len()) else {
-        return Rotation::None;
-    };
+    let mut file = source;
     let Some((start, len)) = locate_moov(&mut file, file_len) else {
         return Rotation::None;
     };
@@ -152,9 +153,12 @@ impl Mp4Timeline {
 }
 
 /// Reads the per-sample MP4 timeline of `track_id` from the `moov` box.
-pub(crate) fn mp4_timeline(path: &Path, track_id: u32) -> Option<Mp4Timeline> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+pub(crate) fn mp4_timeline(source: IoSource, track_id: u32) -> Option<Mp4Timeline> {
+    if !source.is_seekable() {
+        return None;
+    }
+    let file_len = source.byte_len()?;
+    let mut file = source;
     let (start, len) = locate_moov(&mut file, file_len)?;
     let len = usize::try_from(len).ok()?;
     let mut data = vec![0u8; len];
@@ -389,7 +393,7 @@ fn parse_uint(data: &[u8], start: usize, end: usize) -> Option<u64> {
     Some(value)
 }
 
-fn locate_moov(file: &mut File, file_len: u64) -> Option<(u64, u64)> {
+fn locate_moov<R: Read + Seek>(file: &mut R, file_len: u64) -> Option<(u64, u64)> {
     let mut pos = 0u64;
     while pos < file_len {
         if file_len - pos < 8 {
@@ -785,12 +789,19 @@ fn rotation_from_matrix(matrix: &[i32; 9]) -> Rotation {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
     fn fixture(relative: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(relative)
+    }
+
+    fn source(path: &Path) -> IoSource {
+        match io::open(&io::Location::from_path(path)) {
+            Ok(source) => source,
+            Err(error) => panic!("opening fixture {}: {error}", path.display()),
+        }
     }
 
     fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -822,21 +833,27 @@ mod tests {
             matrix: Some(9),
             full_range: Some(false),
         };
-        assert_eq!(mkv_colour(&path, 1), Some(colour));
-        assert_eq!(hdr(mkv_colour(&path, 1)), Some(Hdr::Pq));
+        assert_eq!(mkv_colour(source(&path), 1), Some(colour));
+        assert_eq!(hdr(mkv_colour(source(&path), 1)), Some(Hdr::Pq));
     }
 
     #[test]
     fn a_non_hdr_matroska_track_is_not_hdr() {
         let path = fixture("av1/av1_10bit.mkv");
-        assert_eq!(hdr(mkv_colour(&path, 1)), None);
+        assert_eq!(hdr(mkv_colour(source(&path), 1)), None);
     }
 
     #[test]
     fn mp4_rotation_comes_from_the_tkhd_matrix() {
-        assert_eq!(mp4_rotation(&fixture("testsrc/rotated.mp4"), 1), Rotation::Clockwise270);
-        assert_eq!(mp4_rotation(&fixture("testsrc/testsrc.mp4"), 1), Rotation::None);
-        assert_eq!(mp4_rotation(&fixture("testsrc/rotated.mp4"), 99), Rotation::None);
+        assert_eq!(
+            mp4_rotation(source(&fixture("testsrc/rotated.mp4")), 1),
+            Rotation::Clockwise270
+        );
+        assert_eq!(mp4_rotation(source(&fixture("testsrc/testsrc.mp4")), 1), Rotation::None);
+        assert_eq!(
+            mp4_rotation(source(&fixture("testsrc/rotated.mp4")), 99),
+            Rotation::None
+        );
     }
 
     #[test]
@@ -984,7 +1001,7 @@ mod tests {
 
     #[test]
     fn testsrc_mp4_timeline_normalizes_composition_times() {
-        let Some(timeline) = mp4_timeline(&fixture("testsrc/testsrc.mp4"), 1) else {
+        let Some(timeline) = mp4_timeline(source(&fixture("testsrc/testsrc.mp4")), 1) else {
             panic!("testsrc timeline");
         };
         assert_eq!(timeline.sample_count(), 10);
@@ -1025,12 +1042,12 @@ mod tests {
             Some(5)
         );
         assert_eq!(timeline.average_rate(), FrameRate::new(10, 1));
-        assert_eq!(mp4_timeline(&fixture("testsrc/testsrc.mp4"), 99), None);
+        assert_eq!(mp4_timeline(source(&fixture("testsrc/testsrc.mp4")), 99), None);
     }
 
     #[test]
     fn vfr_mp4_timeline_uses_variable_stts_durations() {
-        let Some(timeline) = mp4_timeline(&fixture("vfr/vfr.mp4"), 1) else {
+        let Some(timeline) = mp4_timeline(source(&fixture("vfr/vfr.mp4")), 1) else {
             panic!("vfr timeline");
         };
         assert_eq!(timeline.sample_count(), 10);
@@ -1131,7 +1148,7 @@ mod tests {
         assert_eq!(timeline_in_moov(&[0u8; 64], 1), None);
         assert_eq!(timeline_in_moov(&[0xFF; 64], 1), None);
         assert_eq!(timeline_in_moov(b"garbage", 1), None);
-        assert_eq!(mp4_timeline(Path::new("no-such-file.mp4"), 1), None);
+        assert!(io::open(&io::Location::from_path(Path::new("no-such-file.mp4"))).is_err());
 
         let no_stts = synthetic_track(1, 1000, &stss_box(&[1]));
         assert_eq!(timeline_in_moov(&no_stts, 1), None);

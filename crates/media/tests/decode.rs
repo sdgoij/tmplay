@@ -282,12 +282,13 @@ fn audio_flows_while_the_player_does_not_drain_video() {
 #[test]
 fn a_missing_file_is_an_open_error() {
     let path = fixture("nothing.mp4");
+    let location = io::Location::from_path(&path);
     let error = match Media::open(&path) {
         Ok(_) => panic!("a missing file must not open"),
         Err(error) => error,
     };
     assert!(
-        matches!(&error, MediaError::Open { path: reported, .. } if reported == &path),
+        matches!(&error, MediaError::Open { location: reported, .. } if reported == &location),
         "{error:?}"
     );
 }

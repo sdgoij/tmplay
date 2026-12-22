@@ -10,9 +10,13 @@ description = "Surface-independent playback actions and rules for tmplay"
 [features]
 default = ["media/ffmpeg"]
 
+[dev-dependencies]
+testkit.workspace = true
+
 [dependencies]
 audio.workspace = true
 frame.workspace = true
+io.workspace = true
 keepawake.workspace = true
 media.workspace = true
 player.workspace = true

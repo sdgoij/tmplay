@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,8 @@ use media::{FrameRate, Hdr, Media, MediaError, Poll, VideoFrame};
 use playback::queue::{Options, Queue, queue, shuffle};
 use playback::streams;
 use playback::{
-    Action, Awake, Departure, Feed, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position, item_label,
-    starts_new_cycle, stepped_volume,
+    Action, Awake, Departure, Feed, Location, Master, SEEK_STEP, Sink, VOLUME_STEP, advance, clamp_position,
+    item_label, starts_new_cycle, stepped_volume,
 };
 use player::demo;
 use player::halfblock::{self, HalfBlockRenderer};
@@ -130,6 +130,10 @@ struct Cli {
     /// Print playback counters when playback ends.
     #[arg(long, conflicts_with = "probe")]
     stats: bool,
+
+    /// HTTP cache budget in bytes; values below one page use one page.
+    #[arg(long, value_name = "BYTES", conflicts_with_all = ["demo", "probe"])]
+    cache_bytes: Option<u64>,
 
     /// How the picture fills the video area.
     #[arg(long, value_enum, default_value_t = ScaleArg::Fit)]
@@ -442,7 +446,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
         return run_demo(&cli);
     }
     if let Some(file) = cli.file.clone() {
-        return run_file(&cli, &command_line_path(file));
+        let location = command_line_location(file).map_err(|error| Failure::new(2, sanitise(&error)))?;
+        return run_file(&cli, &location);
     }
     // A launch from Finder, an AppImage menu entry or a double-click has no
     // file argument: open the window with its drop target instead of exiting.
@@ -625,6 +630,7 @@ fn run_demo(cli: &Cli) -> Result<(), Failure> {
             let status = Status {
                 label: "demo".to_owned(),
                 elapsed: target,
+                buffering: false,
                 duration: None,
                 fps: cli.fps,
                 paused: false,
@@ -677,7 +683,7 @@ fn show_late(late: Duration) -> bool {
     late <= LATE_LIMIT
 }
 
-fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
+fn run_file(cli: &Cli, location: &Location) -> Result<(), Failure> {
     let window_possible = a_window_is_possible();
     if cli.gui && !window_possible {
         return Err(Failure::new(
@@ -686,7 +692,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         ));
     }
     if mode(cli.gui, cli.terminal, at_a_terminal(), window_possible) == Mode::Window {
-        return run_gui(cli, Some(path));
+        return run_gui(cli, Some(location));
     }
     require_terminal()?;
     let fallback = terminal_size()?;
@@ -696,10 +702,11 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
         files: mut queue,
         mut warnings,
     } = queue(
-        path,
+        location.clone(),
         Options {
             depth: cli.depth,
             shuffle: cli.shuffle,
+            cache_bytes: cli.cache_bytes,
         },
     )?;
     let total = queue.len();
@@ -708,7 +715,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
     // mode, so a missing file (5) or a missing codec (4) is reported on a
     // clean screen. Later items open as their turn arrives: the queue only
     // exists once the first one plays.
-    let mut item = Item::open(&queue[0])?;
+    let mut item = Item::open(&queue[0], cli.cache_bytes)?;
     note_missing_cover(cli, &item, &mut warnings);
     note_hdr(&item, &mut warnings);
 
@@ -845,7 +852,7 @@ fn run_file(cli: &Cli, path: &Path) -> Result<(), Failure> {
                 shuffle(&mut queue);
             }
 
-            item = Item::open(&queue[index])?;
+            item = Item::open(&queue[index], cli.cache_bytes)?;
             note_missing_cover(cli, &item, &mut warnings);
             note_hdr(&item, &mut warnings);
             presentation = prepare(
@@ -887,8 +894,11 @@ struct Item {
 }
 
 impl Item {
-    fn open(path: &Path) -> Result<Self, Failure> {
-        let media = Media::open(path)?;
+    fn open(location: &Location, cache_bytes: Option<u64>) -> Result<Self, Failure> {
+        let media = match cache_bytes {
+            Some(cache_bytes) => Media::open_with_cache_bytes(location.clone(), cache_bytes)?,
+            None => Media::open(location.clone())?,
+        };
         let info = media.info().clone();
         Ok(Self { media, info })
     }
@@ -1095,6 +1105,8 @@ struct Player<'a> {
     renderer: &'a mut dyn Surface,
     awake: &'a mut Awake,
     paused: bool,
+    /// An urgent transport miss is holding the picture.
+    buffering: bool,
     muted: bool,
     /// The device gain in percent; the output keeps the authoritative copy.
     volume: u8,
@@ -1166,6 +1178,7 @@ impl<'a> Player<'a> {
             renderer: handles.renderer,
             awake: handles.awake,
             paused: false,
+            buffering: false,
             muted: cli.mute,
             volume,
             departure: Departure::End,
@@ -1242,6 +1255,10 @@ impl<'a> Player<'a> {
                 self.degrade(self.started.elapsed());
             }
 
+            if self.buffering && !self.media.stats().rebuffering && !self.paused {
+                self.resume_buffering(self.started.elapsed())?;
+            }
+
             if !self.paused {
                 self.audio.feed(self.media, &mut self.master, self.started.elapsed())?;
             }
@@ -1257,8 +1274,17 @@ impl<'a> Player<'a> {
                 continue;
             }
 
-            if self.pending.is_none() {
+            if !self.buffering && self.pending.is_none() {
                 self.poll_frame()?;
+            }
+
+            if !self.buffering && self.media.stats().rebuffering && self.pending.is_none() && self.media.drained() {
+                self.begin_buffering(self.started.elapsed())?;
+            }
+            if self.buffering {
+                // Keep input and quit responsive while the demux is blocked.
+                timeout = INPUT_POLL;
+                continue;
             }
 
             // A video with audio was prerolling: the first frame is here, so
@@ -1359,12 +1385,21 @@ impl<'a> Player<'a> {
                 self.degrade(self.started.elapsed());
             }
 
+            if self.buffering && !self.media.stats().rebuffering && !self.paused {
+                self.resume_buffering(self.started.elapsed())?;
+                next = self.started.elapsed();
+            }
+
             if !self.paused {
                 self.audio.feed(self.media, &mut self.master, self.started.elapsed())?;
             }
 
+            if !self.buffering && self.media.stats().rebuffering && self.pending.is_none() && self.media.drained() {
+                self.begin_buffering(self.started.elapsed())?;
+            }
+
             let now = self.started.elapsed();
-            let timeout = if self.paused {
+            let timeout = if self.paused || self.buffering {
                 INPUT_POLL
             } else {
                 next.saturating_sub(now).min(INPUT_POLL)
@@ -1375,7 +1410,7 @@ impl<'a> Player<'a> {
             if self.nerds && self.started.elapsed().saturating_sub(self.nerds_updated) >= NERDS_REFRESH {
                 self.draw_nerds()?;
             }
-            if self.paused || self.started.elapsed() < next {
+            if self.paused || self.buffering || self.started.elapsed() < next {
                 continue;
             }
 
@@ -1484,6 +1519,8 @@ impl<'a> Player<'a> {
 
     /// Applies a seek to both decoders, the ring and the clock.
     fn seek(&mut self, target: Duration) {
+        let was_buffering = self.buffering;
+        self.buffering = false;
         self.audio.begin_seek();
         self.media.seek(target);
         // A seek after the tail handed over to wall time returns to the
@@ -1492,6 +1529,9 @@ impl<'a> Player<'a> {
             self.master = Master::Audio(sink.playhead());
         }
         self.master.set(target, self.started.elapsed());
+        if was_buffering && !self.paused {
+            self.master.resume(self.started.elapsed());
+        }
         self.pending = None;
         self.last_shown = None;
         self.first_video = true;
@@ -1508,6 +1548,24 @@ impl<'a> Player<'a> {
         self.first_video = false;
     }
 
+    fn begin_buffering(&mut self, wall: Duration) -> Result<(), Failure> {
+        self.buffering = true;
+        // Do not pause or restart cpal for an automatic stall. The audio ring
+        // continues to drain and its callback counts delivered frames only.
+        self.master.pause(wall);
+        self.write_status()
+    }
+
+    fn resume_buffering(&mut self, wall: Duration) -> Result<(), Failure> {
+        // Rebase at the current held position. For audio this includes only
+        // frames the callback delivered; for a wall clock it is the frozen base.
+        let position = self.master.now(wall);
+        self.master.set(position, wall);
+        self.master.resume(wall);
+        self.buffering = false;
+        self.write_status()
+    }
+
     fn toggle_pause(&mut self) {
         self.paused = !self.paused;
         self.awake.set_playing(!self.paused);
@@ -1516,6 +1574,9 @@ impl<'a> Player<'a> {
             if let Some(sink) = self.audio.sink() {
                 let _ = sink.pause();
             }
+        } else if self.buffering {
+            // A user resume does not end an urgent transport hold.
+            self.master.pause(self.started.elapsed());
         } else {
             self.master.resume(self.started.elapsed());
             if let Some(sink) = self.audio.sink() {
@@ -1641,6 +1702,8 @@ impl<'a> Player<'a> {
             elapsed: self.master.now(self.started.elapsed()),
             duration: info.duration,
             paused: self.paused,
+            buffering: self.buffering,
+            transport: self.media.transport_stats().map(playback::transport_report),
             muted: self.muted,
             volume: self.volume,
             video: info.video.as_ref().map(streams::video),
@@ -1700,6 +1763,7 @@ impl<'a> Player<'a> {
             duration: self.presentation.info.duration,
             fps,
             paused: self.paused,
+            buffering: self.buffering,
             muted: self.muted,
             volume: self.volume,
             protocol,
@@ -1848,6 +1912,17 @@ fn action(parser: &mut InputParser, bytes: &[u8]) -> Action {
 /// A Windows file name cannot contain `"`, so dropping one trailing quote
 /// cannot hide a real file and restores the path the user meant. On other
 /// platforms a quote is a legal name byte, so the path is untouched.
+fn command_line_location(path: PathBuf) -> Result<Location, String> {
+    let path = command_line_path(path);
+    let text = path.to_string_lossy();
+    // Keep the historical empty-path fallback, but propagate URI errors.
+    match Location::parse(&text) {
+        Ok(location) => Ok(location),
+        Err(_) if text.is_empty() => Ok(Location::from_path(&path)),
+        Err(error) => Err(error),
+    }
+}
+
 fn command_line_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(text) = path.to_str()
@@ -1858,7 +1933,7 @@ fn command_line_path(path: PathBuf) -> PathBuf {
     path
 }
 
-fn run_gui(cli: &Cli, path: Option<&Path>) -> Result<(), Failure> {
+fn run_gui(cli: &Cli, path: Option<&Location>) -> Result<(), Failure> {
     use gpui_player::Options as PlayerOptions;
     use playback::queue::Options as QueueOptions;
 
@@ -1868,10 +1943,11 @@ fn run_gui(cli: &Cli, path: Option<&Path>) -> Result<(), Failure> {
     let (files, warnings) = match path {
         Some(path) => {
             let Queue { files, warnings } = queue(
-                path,
+                path.clone(),
                 QueueOptions {
                     depth: cli.depth,
                     shuffle: cli.shuffle,
+                    cache_bytes: cli.cache_bytes,
                 },
             )?;
             (files, warnings)
@@ -1895,6 +1971,7 @@ fn run_gui(cli: &Cli, path: Option<&Path>) -> Result<(), Failure> {
             max_pixels: cli.max_pixels,
             osd: !cli.no_status,
             stats: cli.stats,
+            cache_bytes: cli.cache_bytes,
         },
     )
     .map_err(|error| match error {
@@ -2072,6 +2149,7 @@ impl From<playback::queue::Error> for Failure {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn the_demo_mode_parses_its_options() {
@@ -2115,6 +2193,30 @@ mod tests {
         assert_eq!(cli.start, Some(Duration::from_secs(90)));
         assert!(cli.r#loop);
         assert_eq!(cli.protocol, ProtocolArg::Auto);
+    }
+
+    #[test]
+    fn cache_bytes_parse_and_belong_to_a_file() {
+        let cli = Cli::try_parse_from(["tmplay", "clip.mp4", "--cache-bytes", "0"]).expect("a cache budget");
+        assert_eq!(cli.cache_bytes, Some(0));
+        assert!(Cli::try_parse_from(["tmplay", "--demo", "--cache-bytes", "4096"]).is_err());
+    }
+
+    #[test]
+    fn command_line_locations_keep_remote_urls_and_local_paths() {
+        let remote = command_line_location(PathBuf::from("http://127.0.0.1/song.mp4")).expect("a remote URL");
+        assert_eq!(remote, Location::Http("http://127.0.0.1/song.mp4".to_owned()));
+        let local = command_line_location(PathBuf::from("music/song.mp4")).expect("a local path");
+        assert_eq!(local, Location::from_path(Path::new("music/song.mp4")));
+    }
+
+    #[test]
+    fn command_line_uri_errors_are_not_converted_to_paths() {
+        let error = match command_line_location(PathBuf::from("smb://server/share/song.mp3")) {
+            Ok(location) => panic!("an unsupported scheme became {location:?}"),
+            Err(error) => error,
+        };
+        assert!(error.contains("unsupported media location scheme smb"), "{error}");
     }
 
     #[test]
@@ -2357,6 +2459,14 @@ mod tests {
         // The queue options belong to a file, not to the demo or the probe.
         assert!(Cli::try_parse_from(["tmplay", "--demo", "--depth", "1"]).is_err());
         assert!(Cli::try_parse_from(["tmplay", "--probe", "--shuffle"]).is_err());
+    }
+
+    #[test]
+    fn codec_errors_map_to_exit_four() {
+        let failure = Failure::from(MediaError::CodecUnavailable {
+            codec: "mpeg-ts".to_owned(),
+        });
+        assert_eq!(failure.code, 4);
     }
 
     #[test]

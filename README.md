@@ -31,6 +31,7 @@ implemented:
 | `crates/sixel` | implemented | The sixel encoder: one `ESC P q` DCS per RGB24 frame, raster attributes, a median-cut 256-colour palette redefined per frame, band and colour passes, run-length encoding |
 | `crates/terminal` | implemented | Raw mode and alternate screen, capability and size probes, reply and input parsers, the `probe` binary |
 | `crates/media` | implemented | In-process FFmpeg probe, demux/decode thread, video decode and audio resampling, timebase, rotation, committed fixtures; audio-only containers |
+| `crates/io` | implemented | Media locations, local/HTTP byte sources, paged cache, playlist and HLS parsing, transport telemetry (ADR 018) |
 | `crates/audio` | implemented | cpal output, lock-free ring, playhead clock, mute, the FFT band and wave analysis the visualisations draw |
 | `crates/player` | implemented | Layout, kitty, sixel and half-block renderers, status row, pacing, monotonic clock, help panel, retro audio visualisations |
 | `crates/tmplay` | implemented | The binary: video and audio-only playback, directory queues, playlist files, `--protocol`, help, `--demo`, `--probe`, CLI and exit codes |
@@ -56,8 +57,9 @@ AV1 decodes in software through the vendored dav1d, 8- and 10-bit among them
 (ADR 009); a file that opens as HDR warns once on stderr and plays
 untonemapped, because the static build carries no tonemap filter.
 
-A pure-Rust backend is available as a build-time feature for checkouts without
-an FFmpeg/C toolchain (ADR 014):
+A pure-Rust media backend is available as a build-time feature for checkouts
+without the FFmpeg/media C toolchain (ADR 014). ADR 018's HTTP/TLS transport
+uses `ring`, which may require the host C compiler or assembler:
 
 ```sh
 cargo build -p tmplay --no-default-features --features pure-rust
@@ -73,7 +75,8 @@ pipeline. A video file with an unsupported audio codec plays silently
 in the pure build; the FFmpeg build remains the default and covers the full
 codec matrix. Releases attach a pure archive beside the FFmpeg one, named
 `tmplay-<version>-<target>-pure`, and CI tests this backend on every platform
-without installing FFmpeg tools or fetching a prefix.
+without installing FFmpeg tools or fetching a prefix; the TLS `ring` build may
+use the host C toolchain.
 
 Run the diagnostic, the animated test pattern, or a file in the terminal you
 want to test:
@@ -99,17 +102,21 @@ status row names the position as
 `2/5 song.mp3`. A finished item advances to the next one, and the last item
 ends the run unless `--loop` cycles the queue. A named playlist expands in its
 own order: M3U/M3U8, PLS, XSPF and WPL entries resolve against the playlist's
-directory, `file://` URIs are decoded, and a network URL is reported and
-skipped. An HLS `.m3u8` (one carrying `#EXT-X-` tags) is handed to the decoder
-as one stream instead of being expanded. `?` shows the key help.
+directory, `file://` URIs are decoded, and network URLs use the shared HTTP
+transport. An HLS `.m3u8` (one carrying `#EXT-X-` tags) is handed to the decoder
+as one stream instead of being expanded; VOD fMP4/CMAF, `EXT-X-MAP` and byte
+ranges are supported, while live reload and encrypted segments remain deferred.
+`?` shows the key help.
 `i` toggles the stats-for-nerds overlay: the item's codec, resolution, bit
 depth, HDR transfer, frame rate and rotation, the audio stream, the decode
 target, frames shown and dropped, the queued audio buffer, and the output and
 renderer counters for the surface (protocol, size, encode and write time in the
-terminal; window layout and tick in the window). In the terminal the panel
+terminal; window layout and tick in the window). Remote sources add cache pages
+and bytes, hits/misses, bytes read and a buffering marker. In the terminal the panel
 takes rows below the picture so playback keeps running; in the window it floats
 over the picture.
 `--start`, `--loop`, `--depth`, `--shuffle`, `--fps`, `--mute`, `--stats`,
+`--cache-bytes`,
 `--scale`, `--compress auto|off|fast|best`, `--encode auto|rgb|png`,
 `--max-pixels`, `--viz spectrum|scope|starfield|cover`,
 `--protocol auto|kitty|sixel|halfblock` and `--color auto|truecolor|256|16` are

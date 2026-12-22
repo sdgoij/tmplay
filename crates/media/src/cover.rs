@@ -14,20 +14,24 @@
 //! the tag pictures with `lofty`; the FFmpeg backend reads the attached
 //! picture packet.
 
-use std::path::Path;
-
 use frame::{Frame, PixelFormat, Size};
+use io::Location;
+
+#[cfg(feature = "pure-rust")]
+use crate::types::IoSource;
 
 /// The most pixels a decoded cover may have before the visualisation scales it.
 const COVER_MAX_PIXELS: u64 = 1_000_000;
 
+/// Remote audio skips embedded-cover probing; video already has its picture.
+pub(crate) fn should_probe(location: &Location, has_video: bool) -> bool {
+    !location.is_remote() && !has_video
+}
+
 /// Decodes `path`'s attached picture from the container's attached-picture
 /// stream (FFmpeg backend).
 #[cfg(feature = "ffmpeg")]
-pub(crate) fn load_attached(path: &Path) -> Option<Frame> {
-    use ffmpeg_next as ffmpeg;
-
-    let mut input = ffmpeg::format::input(path).ok()?;
+pub(crate) fn load_attached(mut input: ffmpeg_next::format::context::Input) -> Option<Frame> {
     let index = crate::input::attached_picture(&input)?.index();
     // The attached picture is a single packet holding the encoded image file
     // (a PNG or JPEG), which is exactly what `image` wants.
@@ -41,11 +45,12 @@ pub(crate) fn load_attached(path: &Path) -> Option<Frame> {
 /// Decodes the first embedded picture from the file's tag frames (pure
 /// backend). Prefers the front cover, then falls back to the first picture.
 #[cfg(feature = "pure-rust")]
-pub(crate) fn load_lofty(path: &Path) -> Option<Frame> {
+pub(crate) fn load_lofty(source: IoSource) -> Option<Frame> {
     use lofty::file::TaggedFileExt;
     use lofty::picture::{Picture, PictureType};
+    use lofty::probe::Probe;
 
-    let tagged = lofty::read_from_path(path).ok()?;
+    let tagged = Probe::new(source).guess_file_type().ok()?.read().ok()?;
     let mut fallback: Option<&Picture> = None;
     for tag in tagged.tags() {
         for picture in tag.pictures() {
@@ -82,4 +87,19 @@ fn decode(bytes: &[u8]) -> Option<Frame> {
         .into_raw()
     };
     Frame::new(target, PixelFormat::Rgb24, data).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_audio_skips_cover_probing_and_local_audio_keeps_it() {
+        let remote = Location::Http("https://example.invalid/song.mp3".to_owned());
+        assert!(!should_probe(&remote, false));
+
+        let local = Location::from_path(std::path::Path::new("song.mp3"));
+        assert!(should_probe(&local, false));
+        assert!(!should_probe(&local, true));
+    }
 }

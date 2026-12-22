@@ -1,6 +1,6 @@
 # ADR 018 — A unified transport layer and paged stream cache
 
-- Status: Proposed
+- Status: Proposed (M1–M4 landed; M5 deferred)
 - Date: 2026-12-21
 - Related: ADR 001 (workspace layering), ADR 003 (in-process FFmpeg), ADR 004
   (audio master clock), ADR 014 (pure-Rust media backend)

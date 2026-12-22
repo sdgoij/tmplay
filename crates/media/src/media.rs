@@ -9,7 +9,6 @@
 //! dropped, ADR 004), and a full video queue stalls it too once
 //! [`VIDEO_AHEAD`] decoded frames are also waiting.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -105,6 +104,7 @@ pub(crate) struct Opened {
     pub engine: Box<dyn Engine>,
     pub info: MediaInfo,
     pub cover: Option<Frame>,
+    pub stats: Option<io::IoStatsHandle>,
 }
 
 /// The decode loop of one backend, run on the decode thread.
@@ -129,6 +129,11 @@ pub struct Media {
     info: MediaInfo,
     /// The container's attached picture, when it has a decodable one.
     cover: Option<Frame>,
+    /// Live transport telemetry, shared with the demuxer's source.
+    stats: Option<io::IoStatsHandle>,
+    remote: bool,
+    /// Items inspected by [`drained`] are retained here, not discarded.
+    prefetch: Mutex<Prefetch>,
     commands: Sender<Command>,
     video: Receiver<Queued<VideoFrame>>,
     audio: Receiver<Queued<AudioChunk>>,
@@ -139,12 +144,36 @@ pub struct Media {
     started: bool,
 }
 
+#[derive(Default)]
+struct Prefetch {
+    video: Option<Queued<VideoFrame>>,
+    audio: Option<Queued<AudioChunk>>,
+}
+
 impl Media {
-    /// Opens `path`, probes its streams and builds the decoders.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, MediaError> {
+    /// Opens `location`, probes its streams and builds the decoders.
+    pub fn open(location: impl Into<io::Location>) -> Result<Self, MediaError> {
+        Self::open_inner(location.into(), None)
+    }
+
+    /// Opens a remote location with a specific HTTP cache budget. Local files
+    /// retain their existing source behavior.
+    pub fn open_with_cache_bytes(location: impl Into<io::Location>, cache_bytes: u64) -> Result<Self, MediaError> {
+        Self::open_inner(location.into(), Some(cache_bytes))
+    }
+
+    fn open_inner(location: io::Location, cache_bytes: Option<u64>) -> Result<Self, MediaError> {
         crate::init()?;
-        let path = path.as_ref();
-        let Opened { engine, info, cover } = crate::backend::open(path)?;
+        let remote = location.is_remote();
+        let Opened {
+            engine,
+            info,
+            cover,
+            stats,
+        } = match cache_bytes {
+            Some(cache_bytes) => crate::backend::open_with_cache_bytes(&location, cache_bytes)?,
+            None => crate::backend::open(&location)?,
+        };
 
         let (video_tx, video) = mpsc::sync_channel(VIDEO_QUEUE);
         let (audio_tx, audio) = mpsc::sync_channel(AUDIO_QUEUE);
@@ -172,6 +201,9 @@ impl Media {
         Ok(Self {
             info,
             cover,
+            stats,
+            remote,
+            prefetch: Mutex::new(Prefetch::default()),
             commands,
             video,
             audio,
@@ -185,6 +217,25 @@ impl Media {
 
     pub const fn info(&self) -> &MediaInfo {
         &self.info
+    }
+
+    /// A live, immutable snapshot of the source's transport statistics.
+    pub fn stats(&self) -> io::IoStats {
+        self.stats
+            .as_ref()
+            .map_or(io::IoStats::default(), |stats| stats.snapshot())
+    }
+
+    /// Transport statistics for non-local sources, without exposing local-file
+    /// cache rows in the stats-for-nerds overlay.
+    pub fn transport_stats(&self) -> Option<io::IoStats> {
+        self.remote.then(|| self.stats())
+    }
+
+    /// Whether both decoder channels are empty. Items inspected here remain in
+    /// `prefetch` and are returned by the next `video` or `audio` poll.
+    pub fn drained(&self) -> bool {
+        self.prefetch_video() && self.prefetch_audio()
     }
 
     /// Whether the container carries an attached picture the player can show.
@@ -279,6 +330,12 @@ impl Media {
         F: Fn() -> Result<Queued<VideoFrame>, ReadError>,
     {
         loop {
+            if let Some(queued) = self.lock_prefetch().video.take() {
+                if queued.generation == self.generation {
+                    return Poll::Ready(queued.item);
+                }
+                continue;
+            }
             match read() {
                 Ok(queued) if queued.generation == self.generation => {
                     return Poll::Ready(queued.item);
@@ -299,6 +356,12 @@ impl Media {
         F: Fn() -> Result<Queued<AudioChunk>, ReadError>,
     {
         loop {
+            if let Some(queued) = self.lock_prefetch().audio.take() {
+                if queued.generation == self.generation {
+                    return Poll::Ready(queued.item);
+                }
+                continue;
+            }
             match read() {
                 Ok(queued) if queued.generation == self.generation => {
                     return Poll::Ready(queued.item);
@@ -309,6 +372,41 @@ impl Media {
                 }
                 Err(ReadError::End) => return Poll::Failed(self.stopped()),
             }
+        }
+    }
+
+    fn lock_prefetch(&self) -> std::sync::MutexGuard<'_, Prefetch> {
+        match self.prefetch.lock() {
+            Ok(prefetch) => prefetch,
+            Err(poison) => poison.into_inner(),
+        }
+    }
+
+    fn prefetch_video(&self) -> bool {
+        if self.lock_prefetch().video.is_some() {
+            return false;
+        }
+        match self.video.try_recv() {
+            Ok(queued) => {
+                self.lock_prefetch().video = Some(queued);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        }
+    }
+
+    fn prefetch_audio(&self) -> bool {
+        if self.lock_prefetch().audio.is_some() {
+            return false;
+        }
+        match self.audio.try_recv() {
+            Ok(queued) => {
+                self.lock_prefetch().audio = Some(queued);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
         }
     }
 

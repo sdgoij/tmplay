@@ -3,13 +3,13 @@
 //! Everything here owns FFmpeg contexts; the shared `media` module owns the
 //! public wrapper, the bounded channels and the seek generations.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 
 use ffmpeg::Packet;
-use ffmpeg::format::context::Input;
+use ffmpeg::format::context::{Input, StreamIo};
 use ffmpeg_next as ffmpeg;
+use io::Location;
 
 use crate::audio::{AudioFilter, AudioTrack};
 use crate::cover;
@@ -18,16 +18,31 @@ use crate::input::{self, Streams};
 use crate::media::{
     AudioInfo, Command, Engine, Flushed, MediaInfo, Opened, Queued, Queues, SEND_POLL, Step, VideoInfo, send_queued,
 };
-use crate::types::{AudioChunk, VideoFrame};
+use crate::types::{AudioChunk, IoSource, VideoFrame};
 use crate::video::{VideoFilter, VideoTrack};
 
-pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
-    let input = ffmpeg::format::input(path).map_err(|error| MediaError::open(path, error))?;
-    let streams = input::probe(&input, path)?;
+pub(crate) fn open(location: &Location) -> Result<Opened, MediaError> {
+    let source = io::open(location).map_err(|error| MediaError::open(location, error))?;
+    open_source(location, source)
+}
+
+pub(crate) fn open_with_cache_bytes(location: &Location, cache_bytes: u64) -> Result<Opened, MediaError> {
+    let source = io::open_with_cache_bytes(location, cache_bytes).map_err(|error| MediaError::open(location, error))?;
+    open_source(location, source)
+}
+
+fn open_source(location: &Location, source: IoSource) -> Result<Opened, MediaError> {
+    let stats = source.stats_handle();
+    let reopened = source.reopen();
+    let input = input_from_source(source, location)?;
+    let streams = input::probe(&input, location)?;
     // Only an audio-only file can show the artwork; a real video has its
     // own picture and does not need a second pass over the container.
-    let cover = if streams.video.is_none() {
-        cover::load_attached(path)
+    let cover = if cover::should_probe(location, streams.video.is_some()) {
+        match reopened {
+            Some(source) => input_from_source(source, location).ok().and_then(cover::load_attached),
+            None => None,
+        }
     } else {
         None
     };
@@ -36,7 +51,25 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         engine: Box::new(FfmpegEngine { state }),
         info,
         cover,
+        stats,
     })
+}
+
+pub(crate) fn input_from_source(source: IoSource, location: &Location) -> Result<Input, MediaError> {
+    // A manifest filename would make FFmpeg probe its own HLS demuxer. The
+    // segment source already exposes the container bytes, so use its hint.
+    let filename = source
+        .content_hint()
+        .map(|extension| format!("tmplay.{extension}"))
+        .unwrap_or(location.display());
+    let io = if source.is_seekable() {
+        StreamIo::from_read_seek_with_capacity(source, 64 * 1024)
+    } else {
+        StreamIo::from_read_with_capacity(source, 64 * 1024)
+    }
+    .map_err(|error| MediaError::open(location, error))?;
+    ffmpeg::format::input_from_stream(io, Some(filename.as_str()), None)
+        .map_err(|error| MediaError::open(location, error))
 }
 
 struct FfmpegEngine {

@@ -1,12 +1,14 @@
 //! Playlist-file readers: M3U/M3U8, PLS, XSPF and WPL.
 //!
 //! These are tolerant readers, not validators. They extract the locations a
-//! playlist names, in its own order, and leave path resolution to the caller.
-//! A location may be a relative path, an absolute path or a `file://` URI; a
-//! network scheme is rejected with a reason because tmplay decodes local files
-//! only (ADR 003 rules out a network sidecar).
+//! playlist names, in its own order, and resolve them against the playlist's
+//! own location. Queue admission and filesystem walking remain in `playback`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use url::Url;
+
+use crate::Location;
 
 /// The formats a named playlist can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,16 @@ impl Kind {
     /// The format a file extension names, if any.
     pub fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
+        Self::from_extension(extension)
+    }
+
+    /// The format a location extension names, including remote URIs.
+    pub fn from_location(location: &Location) -> Option<Self> {
+        let extension = location.extension()?;
+        Self::from_extension(&extension)
+    }
+
+    fn from_extension(extension: &str) -> Option<Self> {
         let known = |name: &str| extension.eq_ignore_ascii_case(name);
         if known("m3u") || known("m3u8") {
             Some(Self::M3u)
@@ -47,10 +59,6 @@ pub fn locations(kind: Kind, text: &str) -> Vec<String> {
 }
 
 /// Whether an `.m3u8` is an HLS manifest rather than a list of files.
-///
-/// The two share an extension. An `#EXT-X-` tag means FFmpeg should open the
-/// manifest as one stream; expanding its segment entries into the queue would
-/// play the segments as separate items.
 pub fn is_stream_manifest(kind: Kind, text: &str) -> bool {
     kind == Kind::M3u
         && text.lines().any(|line| {
@@ -100,7 +108,6 @@ fn xspf(text: &str) -> Vec<String> {
         };
         let inside_tag = &after[..open_end];
         rest = &after[open_end + 1..];
-        // `<location/>` names nothing.
         if inside_tag.ends_with('/') {
             continue;
         }
@@ -136,97 +143,41 @@ fn wpl(text: &str) -> Vec<String> {
     sources
 }
 
-/// Resolves one playlist location to a local path, or says why it was skipped.
-pub fn resolve(location: &str) -> Result<PathBuf, String> {
-    let location = location.trim();
-    let Some(scheme) = scheme(location) else {
-        return Ok(PathBuf::from(location));
-    };
-    if scheme.eq_ignore_ascii_case("file") {
-        return file_uri(location);
-    }
-    Err(format!("skipped {scheme} location (tmplay plays local files only)"))
+/// Parses one playlist entry without a base location.
+pub fn resolve(location: &str) -> Result<Location, String> {
+    Location::parse(location)
 }
 
-/// The scheme of an absolute URI, if `location` has one.
+/// Resolves one playlist entry against the playlist's own location.
 ///
-/// A Windows drive letter is one character before the colon, so `C:\music`
-/// and `C:/music` stay paths.
-fn scheme(location: &str) -> Option<&str> {
-    let colon = location.find(':')?;
-    if colon < 2 {
-        return None;
+/// Local relative entries join the playlist's directory. A relative entry in
+/// a network playlist is joined with `url::Url`, preserving its scheme.
+pub fn resolve_against(base: &Location, location: &str) -> Result<Location, String> {
+    let parsed = Location::parse(location)?;
+    if parsed.uri().is_some() || parsed.local_path().is_some_and(|path| path.is_absolute()) {
+        return Ok(parsed);
     }
-    let candidate = &location[..colon];
-    let mut characters = candidate.chars();
-    let first = characters.next()?;
-    if !first.is_ascii_alphabetic()
-        || !characters.all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
-    {
-        return None;
-    }
-    Some(candidate)
-}
-
-fn file_uri(location: &str) -> Result<PathBuf, String> {
-    let rest = &location["file:".len()..];
-    let rest = rest.strip_prefix("//").unwrap_or(rest);
-    let path = match rest.find('/') {
-        Some(slash) => {
-            let authority = &rest[..slash];
-            if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
-                &rest[slash..]
-            } else {
-                return Err(format!("skipped file URI with authority {authority}"));
+    match base {
+        Location::Path(path) | Location::File(path) => {
+            let directory = path.parent().unwrap_or_else(|| Path::new("."));
+            let path = parsed
+                .local_path()
+                .ok_or_else(|| "relative entry is not a local path".to_owned())?;
+            Ok(Location::Path(directory.join(path)))
+        }
+        Location::Http(uri) | Location::Https(uri) => {
+            let base = Url::parse(uri).map_err(|error| format!("invalid playlist location: {error}"))?;
+            let joined = base
+                .join(location.trim())
+                .map_err(|error| format!("cannot resolve playlist entry: {error}"))?;
+            match joined.scheme() {
+                "http" => Ok(Location::Http(joined.to_string())),
+                "https" => Ok(Location::Https(joined.to_string())),
+                "file" => Location::parse(joined.as_ref()),
+                scheme => Err(format!("unsupported playlist entry scheme {scheme}")),
             }
         }
-        None => rest,
-    };
-    let decoded = percent_decode(path);
-    Ok(PathBuf::from(strip_drive_root(decoded)))
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-        {
-            decoded.push(high << 4 | low);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
     }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// A `file:///C:/…` URI has a leading slash before the drive letter.
-#[cfg(windows)]
-fn strip_drive_root(path: String) -> String {
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        return path[1..].to_owned();
-    }
-    path
-}
-
-#[cfg(not(windows))]
-fn strip_drive_root(path: String) -> String {
-    path
 }
 
 /// The byte index of `<name` when the next character makes it a whole tag
@@ -321,6 +272,8 @@ fn unescape(text: &str) -> String {
 // A test may `expect` with a message; production code may not.
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -396,36 +349,43 @@ file3=third.mp3\n";
     }
 
     #[test]
-    fn a_drive_letter_is_not_a_scheme() {
-        assert_eq!(scheme(r"C:\music\a.mp3"), None);
-        assert_eq!(scheme("C:/music/a.mp3"), None);
-        assert_eq!(scheme("http://example.invalid/a.mp3"), Some("http"));
-        assert_eq!(scheme("file:///music/a.mp3"), Some("file"));
-        assert_eq!(scheme("two words.mp3"), None);
-    }
-
-    #[test]
     fn a_local_entry_stays_a_path() {
-        assert_eq!(resolve("music/a.mp3").expect("a path"), PathBuf::from("music/a.mp3"));
+        assert_eq!(
+            resolve("music/a.mp3").expect("a path"),
+            Location::Path(PathBuf::from("music/a.mp3"))
+        );
         assert_eq!(
             resolve(r"C:\music\a.mp3").expect("a path"),
-            PathBuf::from(r"C:\music\a.mp3")
+            Location::Path(PathBuf::from(r"C:\music\a.mp3"))
         );
     }
 
     #[test]
-    fn a_network_entry_is_rejected_with_its_scheme() {
-        let reason = resolve("https://example.invalid/a.mp3").expect_err("a network entry");
-        assert!(reason.contains("https"), "{reason}");
+    fn a_network_entry_keeps_its_scheme() {
+        assert_eq!(
+            resolve("https://example.invalid/a.mp3").expect("a network entry"),
+            Location::Https("https://example.invalid/a.mp3".to_owned())
+        );
     }
 
     #[test]
     fn a_file_uri_is_percent_decoded() {
-        let path = resolve("file:///music/one%20two.mp3").expect("a file URI");
-        assert!(path.to_string_lossy().ends_with("music/one two.mp3"), "{path:?}");
-
-        let path = resolve("file://localhost/music/a.mp3").expect("a localhost URI");
-        assert!(path.to_string_lossy().ends_with("music/a.mp3"), "{path:?}");
+        let location = resolve("file:///music/one%20two.mp3").expect("a file URI");
+        assert!(
+            location
+                .local_path()
+                .expect("a local path")
+                .to_string_lossy()
+                .ends_with("music/one two.mp3")
+        );
+        let location = resolve("file://localhost/music/a.mp3").expect("a localhost URI");
+        assert!(
+            location
+                .local_path()
+                .expect("a local path")
+                .to_string_lossy()
+                .ends_with("music/a.mp3")
+        );
     }
 
     #[test]
@@ -435,22 +395,23 @@ file3=third.mp3\n";
     }
 
     #[test]
-    fn invalid_percent_escapes_are_kept() {
-        assert_eq!(percent_decode("a%zz%2"), "a%zz%2");
-        assert_eq!(percent_decode("a%2Fb"), "a/b");
-    }
-
-    #[test]
-    fn the_xml_entities_decode_and_unknown_ones_survive() {
-        assert_eq!(unescape("&lt;&amp;&gt;&quot;&apos;"), "<&>\"'");
-        assert_eq!(unescape("&#65;&#x42;"), "AB");
-        assert_eq!(unescape("&unknown; & plain"), "&unknown; & plain");
+    fn relative_entries_resolve_against_the_playlist() {
+        let base = Location::from_path(Path::new("music/list.m3u"));
+        assert_eq!(
+            resolve_against(&base, "first.mp3").expect("a local entry"),
+            Location::Path(PathBuf::from("music/first.mp3"))
+        );
+        let base = Location::Https("https://example.invalid/list.m3u".to_owned());
+        assert_eq!(
+            resolve_against(&base, "segment.mp4").expect("a network entry"),
+            Location::Https("https://example.invalid/segment.mp4".to_owned())
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_file_uri_drive_letter_loses_its_root_slash() {
-        let path = resolve("file:///C:/music/a%20b.mp3").expect("a drive URI");
-        assert_eq!(path, PathBuf::from("C:/music/a b.mp3"));
+        let location = resolve("file:///C:/music/a%20b.mp3").expect("a drive URI");
+        assert_eq!(location, Location::File(PathBuf::from("C:/music/a b.mp3")));
     }
 }

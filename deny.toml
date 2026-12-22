@@ -57,6 +57,8 @@ allow = [
     "MPL-2.0",
     "BSL-1.0",
     "Unlicense",
+    # webpki-roots supplies the TLS trust anchors for ADR 018 HTTP sources.
+    "CDLA-Permissive-2.0",
     # The safe FFmpeg wrapper and its sys crate. WTFPL is a permissive
     # public-domain-equivalent licence; the linked FFmpeg library's own LGPL
     # terms are a release concern, not a Cargo licence (ADR 003).

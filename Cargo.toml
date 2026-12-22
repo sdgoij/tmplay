@@ -11,6 +11,7 @@ members = [
     "crates/gpui_player",
     "crates/tmplay",
     "crates/media",
+    "crates/io",
     "crates/audio",
     "crates/testkit",
     "xtask",
@@ -52,12 +53,20 @@ player = { path = "crates/player" }
 playback = { path = "crates/playback", default-features = false }
 gpui-player = { path = "crates/gpui_player", default-features = false }
 media = { path = "crates/media", default-features = false }
+io = { path = "crates/io" }
 audio = { path = "crates/audio" }
 testkit = { path = "crates/testkit" }
 
 # The protocol requires base64, and zlib is the only compression it defines.
 base64 = "0.22"
 miniz_oxide = "0.9"
+url = "2.5"
+
+# HTTP transport (ADR 018 M2): no gzip, and an explicit ring provider so
+# ureq does not select its default AWS-LC backend.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 
 # `f=100` payloads. `png` is MIT OR Apache-2.0 and brings flate2/fdeflate and
 # crc32fast; it is the same crate the terminal side decodes with, and its fast

@@ -7,12 +7,15 @@
 //! promise: a file that the linked FFmpeg cannot open still ends the run with
 //! the media crate's error.
 
-mod format;
-
 use std::collections::HashSet;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+
+use std::path::Path;
+
+use io::Location;
+use io::playlist;
 
 use player::status::sanitise;
 
@@ -63,12 +66,14 @@ pub struct Options {
     pub depth: Option<usize>,
     /// Shuffle the queue once, before the first item plays.
     pub shuffle: bool,
+    /// HTTP cache budget in bytes; local playlists ignore it.
+    pub cache_bytes: Option<u64>,
 }
 
 /// The playable files a command line names, and what was skipped on the way.
 #[derive(Debug, Default)]
 pub struct Queue {
-    pub files: Vec<PathBuf>,
+    pub files: Vec<Location>,
     pub warnings: Vec<String>,
 }
 
@@ -76,18 +81,24 @@ pub struct Queue {
 ///
 /// A path that yields no media is a usage error: playing nothing is more
 /// likely a mistyped path than an intent.
-pub fn queue(path: &Path, options: Options) -> Result<Queue, Error> {
-    let mut expander = Expander::default();
-    if path.is_dir() {
+pub fn queue(location: impl Into<Location>, options: Options) -> Result<Queue, Error> {
+    let location = location.into();
+    let mut expander = Expander {
+        cache_bytes: options.cache_bytes,
+        ..Expander::default()
+    };
+    if let Some(path) = location.local_path()
+        && path.is_dir()
+    {
         expander.walk(path, options.depth)?;
-    } else if format::Kind::from_path(path).is_some() {
-        expander.playlist(path, true)?;
+    } else if playlist::Kind::from_location(&location).is_some() {
+        expander.playlist(&location, true)?;
     } else {
-        expander.files.push(path.to_path_buf());
+        expander.files.push(location.clone());
     }
 
     if expander.files.is_empty() {
-        let mut message = format!("no playable media in {}", path.display());
+        let mut message = format!("no playable media in {}", location.display());
         if let Some(warning) = expander.warnings.first() {
             message.push_str(": ");
             message.push_str(warning);
@@ -106,12 +117,14 @@ pub fn queue(path: &Path, options: Options) -> Result<Queue, Error> {
 /// Builds the queue from one root, carrying the warnings it collected.
 #[derive(Default)]
 struct Expander {
-    files: Vec<PathBuf>,
+    files: Vec<Location>,
     warnings: Vec<String>,
     /// The playlists being expanded. A reference cycle stops here instead of
     /// recursing forever; a playlist named twice in sequence is still played
     /// twice.
-    visiting: HashSet<PathBuf>,
+    visiting: HashSet<Location>,
+    /// The cache budget shared by playlist reads and the later media opens.
+    cache_bytes: Option<u64>,
 }
 
 impl Expander {
@@ -148,92 +161,125 @@ impl Expander {
                     Some(depth) => self.walk(&path, Some(depth - 1))?,
                     None => self.walk(&path, None)?,
                 }
-            } else if file_type.is_file() && (format::Kind::from_path(&path).is_some() || is_media(&path)) {
-                self.file(&path);
+            } else if file_type.is_file() && (playlist::Kind::from_path(&path).is_some() || is_media(&path)) {
+                self.file(Location::from_path(&path));
             }
         }
         Ok(())
     }
 
-    /// A file met by a walk or named inside another playlist.
-    fn file(&mut self, path: &Path) {
-        if format::Kind::from_path(path).is_some() {
-            match self.playlist(path, false) {
+    /// A location met by a walk or named inside another playlist.
+    fn file(&mut self, location: Location) {
+        if playlist::Kind::from_location(&location).is_some() {
+            match self.playlist(&location, false) {
                 Ok(()) => {}
                 // A nested playlist never reports a hard failure; keep the arm
                 // exhaustive without discarding a possible message.
                 Err(error) => self.warn(error.to_string()),
             }
         } else {
-            self.files.push(path.to_path_buf());
+            self.files.push(location);
         }
     }
 
     /// Expands a playlist. A named playlist's read error ends the run; one met
     /// during a walk or inside another playlist is a warning and is skipped.
-    fn playlist(&mut self, path: &Path, required: bool) -> Result<(), Error> {
-        // `canonicalize` makes a self-reference match the path that is already
-        // being expanded; a missing or inaccessible path keeps its own form,
-        // and the read below reports it.
-        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    fn playlist(&mut self, location: &Location, required: bool) -> Result<(), Error> {
+        // Local canonical keys preserve the existing cycle rule. Remote keys
+        // retain the URI so a nested remote playlist can be detected too.
+        let key = match location.local_path() {
+            Some(path) => Location::from_path(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            None => location.clone(),
+        };
         if !self.visiting.insert(key.clone()) {
-            self.warn(format!("{}: playlist cycle; skipped", path.display()));
+            self.warn(format!("{}: playlist cycle; skipped", location.display()));
             return Ok(());
         }
-        let result = self.expand(path, required);
+        let result = self.expand(location, required);
         self.visiting.remove(&key);
         result
     }
 
-    fn expand(&mut self, path: &Path, required: bool) -> Result<(), Error> {
-        let bytes = match fs::read(path) {
+    fn expand(&mut self, location: &Location, required: bool) -> Result<(), Error> {
+        let bytes = match read_bytes(location, self.cache_bytes) {
             Ok(bytes) => bytes,
             Err(error) if required => {
-                return Err(Error::Unreadable(sanitise(&format!("{}: {error}", path.display()))));
+                return Err(Error::Unreadable(sanitise(&format!("{}: {error}", location.display()))));
             }
             Err(error) => {
-                self.warn(format!("{}: {error}", path.display()));
+                self.warn(format!("{}: {error}", location.display()));
                 return Ok(());
             }
         };
-        let Some(kind) = format::Kind::from_path(path) else {
+        let Some(kind) = playlist::Kind::from_location(location) else {
             return Ok(());
         };
         let text = String::from_utf8_lossy(&bytes);
 
         // An HLS manifest shares the `.m3u8` extension but is one stream, not
         // a list of files to play one by one.
-        if format::is_stream_manifest(kind, &text) {
-            self.files.push(path.to_path_buf());
+        if playlist::is_stream_manifest(kind, &text) {
+            self.files.push(location.clone());
             return Ok(());
         }
 
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
-        for location in format::locations(kind, &text) {
-            let local = match format::resolve(&location) {
-                Ok(local) => local,
+        for entry in playlist::locations(kind, &text) {
+            let entry_location = match playlist::resolve_against(location, &entry) {
+                Ok(location) => location,
                 Err(reason) => {
-                    self.warn(format!("{}: {reason}", path.display()));
+                    self.warn(format!("{}: {reason}", location.display()));
                     continue;
                 }
             };
-            let local = if local.is_absolute() {
-                local
-            } else {
-                directory.join(local)
-            };
-            if !local.is_file() {
+            if entry_location.local_path().is_some_and(|path| !path.is_file()) {
                 self.warn(format!(
                     "{}: {} is not a file; skipped",
-                    path.display(),
-                    local.display()
+                    location.display(),
+                    entry_location.display()
                 ));
                 continue;
             }
-            self.file(&local);
+            self.file(entry_location);
         }
         Ok(())
     }
+}
+
+const MAX_PLAYLIST_BYTES: usize = 1024 * 1024;
+
+fn read_bytes(location: &Location, cache_bytes: Option<u64>) -> Result<Vec<u8>, std::io::Error> {
+    let bytes = if let Some(path) = location.local_path() {
+        let mut file = fs::File::open(path)?;
+        read_limited(&mut file, MAX_PLAYLIST_BYTES + 1)?
+    } else {
+        let cache_bytes = match cache_bytes {
+            Some(cache_bytes) => cache_bytes,
+            None => io::HttpOptions::default().cache_bytes,
+        };
+        let mut source = io::HttpSource::open_with_cache_bytes(location, cache_bytes)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        read_limited(&mut source, MAX_PLAYLIST_BYTES + 1)?
+    };
+    if bytes.len() > MAX_PLAYLIST_BYTES {
+        return Err(std::io::Error::other(format!(
+            "playlist exceeds the {MAX_PLAYLIST_BYTES}-byte read limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn read_limited<R: Read>(reader: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(limit);
+    let mut buffer = [0u8; 8192];
+    while bytes.len() < limit {
+        let wanted = buffer.len().min(limit - bytes.len());
+        let read = reader.read(&mut buffer[..wanted])?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    Ok(bytes)
 }
 
 fn is_media(path: &Path) -> bool {
@@ -248,7 +294,7 @@ fn is_media(path: &Path) -> bool {
 
 /// Shuffles a queue with a fresh seed. A looped queue calls this at the start
 /// of every cycle.
-pub fn shuffle(files: &mut [PathBuf]) {
+pub fn shuffle(files: &mut [Location]) {
     if files.len() > 1 {
         reorder(files, seed());
     }
@@ -256,7 +302,7 @@ pub fn shuffle(files: &mut [PathBuf]) {
 
 /// Fisher–Yates over a xorshift stream. A playlist order has no adversary, so
 /// the seed only has to vary between runs.
-fn reorder(files: &mut [PathBuf], seed: u64) {
+fn reorder(files: &mut [Location], seed: u64) {
     let mut state = seed | 1;
     for index in (1..files.len()).rev() {
         state ^= state << 13;
@@ -306,11 +352,12 @@ pub fn starts_new_cycle(departure: Departure, index: usize, total: usize, loopin
 }
 
 /// The queue position and the file name for the status row.
-pub fn item_label(path: &Path, index: usize, total: usize) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| path.to_string_lossy());
+pub fn item_label(location: &Location, index: usize, total: usize) -> String {
+    let name = location
+        .local_path()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| location.display());
     let name = sanitise(&name);
     if total > 1 {
         format!("{}/{} {name}", index + 1, total)
@@ -324,7 +371,9 @@ pub fn item_label(path: &Path, index: usize, total: usize) -> String {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use testkit::{HttpResponse, HttpServer};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -363,8 +412,12 @@ mod tests {
         }
     }
 
-    fn files(path: &Path, options: Options) -> Vec<PathBuf> {
+    fn files(path: &Path, options: Options) -> Vec<Location> {
         queue(path, options).expect("a queue").files
+    }
+
+    fn local(path: &Path) -> Location {
+        Location::from_path(path)
     }
 
     fn empty_message(error: Error) -> String {
@@ -386,7 +439,30 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.file("clip.mp4");
 
-        assert_eq!(files(&path, Options::default()), vec![path]);
+        assert_eq!(files(&path, Options::default()), vec![local(&path)]);
+    }
+
+    #[test]
+    fn an_hls_manifest_is_a_queue_of_one_stream() {
+        let scratch = Scratch::new();
+        let path = scratch.write("hls.m3u8", "#EXTM3U\n#EXTINF:1,\nsegment.mp4\n#EXT-X-ENDLIST\n");
+        assert_eq!(files(&path, Options::default()), vec![local(&path)]);
+    }
+
+    #[test]
+    fn a_remote_hls_manifest_is_a_queue_of_one_stream() {
+        let server = HttpServer::spawn(|request| {
+            let body = if request.path == "/hls.m3u8" {
+                b"#EXTM3U\n#EXTINF:1,\nsegment.mp4\n#EXT-X-ENDLIST\n".to_vec()
+            } else {
+                Vec::new()
+            };
+            HttpResponse::new(200, body)
+        })
+        .expect("loopback HLS playlist server");
+        let root = Location::Http(server.url_for("hls.m3u8"));
+        let queue = queue(root.clone(), Options::default()).expect("the HLS queue");
+        assert_eq!(queue.files, vec![root]);
     }
 
     #[test]
@@ -400,9 +476,9 @@ mod tests {
         assert_eq!(
             files(scratch.path(), Options::default()),
             vec![
-                scratch.path().join("a.mkv"),
-                scratch.path().join("b.mp4"),
-                scratch.path().join("song.flac"),
+                local(&scratch.path().join("a.mkv")),
+                local(&scratch.path().join("b.mp4")),
+                local(&scratch.path().join("song.flac")),
             ]
         );
     }
@@ -416,8 +492,8 @@ mod tests {
         assert_eq!(
             files(scratch.path(), Options::default()),
             vec![
-                scratch.path().join("album/deep/song.ogg"),
-                scratch.path().join("top.mp4"),
+                local(&scratch.path().join("album/deep/song.ogg")),
+                local(&scratch.path().join("top.mp4")),
             ]
         );
     }
@@ -431,7 +507,7 @@ mod tests {
 
         assert_eq!(
             files(scratch.path(), Options::default()),
-            vec![scratch.path().join("shown.mp4")]
+            vec![local(&scratch.path().join("shown.mp4"))]
         );
     }
 
@@ -443,7 +519,10 @@ mod tests {
 
         assert_eq!(
             files(scratch.path(), Options::default()),
-            vec![scratch.path().join("LOUD.MP4"), scratch.path().join("mixed.FlAc"),]
+            vec![
+                local(&scratch.path().join("LOUD.MP4")),
+                local(&scratch.path().join("mixed.FlAc")),
+            ]
         );
     }
 
@@ -469,9 +548,10 @@ mod tests {
                 Options {
                     depth: Some(0),
                     shuffle: false,
+                    cache_bytes: None,
                 },
             ),
-            vec![scratch.path().join("top.mp4")]
+            vec![local(&scratch.path().join("top.mp4"))]
         );
     }
 
@@ -488,9 +568,13 @@ mod tests {
                 Options {
                     depth: Some(1),
                     shuffle: false,
+                    cache_bytes: None,
                 },
             ),
-            vec![scratch.path().join("album/song.ogg"), scratch.path().join("top.mp4")]
+            vec![
+                local(&scratch.path().join("album/song.ogg")),
+                local(&scratch.path().join("top.mp4"))
+            ]
         );
     }
 
@@ -507,8 +591,8 @@ mod tests {
         assert_eq!(
             files(&list, Options::default()),
             vec![
-                scratch.path().join("music/first.mp3"),
-                scratch.path().join("music/second.mp3"),
+                local(&scratch.path().join("music/first.mp3")),
+                local(&scratch.path().join("music/second.mp3")),
             ]
         );
     }
@@ -523,7 +607,10 @@ mod tests {
 
         assert_eq!(
             files(&outer, Options::default()),
-            vec![scratch.path().join("one.mp3"), scratch.path().join("two.mp3")]
+            vec![
+                local(&scratch.path().join("one.mp3")),
+                local(&scratch.path().join("two.mp3"))
+            ]
         );
     }
 
@@ -536,7 +623,7 @@ mod tests {
 
         let queue = queue(&b, Options::default()).expect("the cycle still yields a queue");
 
-        assert_eq!(queue.files, vec![scratch.path().join("song.mp3")]);
+        assert_eq!(queue.files, vec![local(&scratch.path().join("song.mp3"))]);
         assert!(
             queue.warnings.iter().any(|warning| warning.contains("cycle")),
             "{:?}",
@@ -545,19 +632,25 @@ mod tests {
     }
 
     #[test]
-    fn a_network_entry_is_skipped_with_a_warning() {
+    fn a_network_entry_is_admitted_without_a_filesystem_check() {
         let scratch = Scratch::new();
         scratch.file("local.mp3");
         let list = scratch.write(
             "mixed.m3u",
-            "http://example.invalid/song.mp3\nlocal.mp3\nfile:///nowhere/missing.mp3\n",
+            "http://127.0.0.1/song.mp3\nlocal.mp3\nfile:///nowhere/missing.mp3\n",
         );
 
         let queue = queue(&list, Options::default()).expect("a queue");
 
-        assert_eq!(queue.files, vec![scratch.path().join("local.mp3")]);
+        assert_eq!(
+            queue.files,
+            vec![
+                Location::Http("http://127.0.0.1/song.mp3".to_owned()),
+                local(&scratch.path().join("local.mp3")),
+            ]
+        );
         assert!(
-            queue.warnings.iter().any(|warning| warning.contains("http")),
+            !queue.warnings.iter().any(|warning| warning.contains("remote; skipped")),
             "{:?}",
             queue.warnings
         );
@@ -573,25 +666,86 @@ mod tests {
         assert_eq!(
             files(scratch.path(), Options::default()),
             vec![
-                scratch.path().join("a.mp3"),
+                local(&scratch.path().join("a.mp3")),
                 // The playlist sorts as `m.m3u`, between `a.mp3` and `z.mp3`,
                 // and keeps its own order.
-                scratch.path().join("z.mp3"),
-                scratch.path().join("a.mp3"),
-                scratch.path().join("z.mp3"),
+                local(&scratch.path().join("z.mp3")),
+                local(&scratch.path().join("a.mp3")),
+                local(&scratch.path().join("z.mp3")),
             ]
         );
     }
 
     #[test]
-    fn a_named_playlist_with_no_local_entry_is_a_usage_error() {
+    fn a_named_playlist_with_only_a_remote_entry_is_a_queue() {
         let scratch = Scratch::new();
         let list = scratch.write("remote.m3u", "https://example.invalid/song.mp3\n");
 
-        let message = empty_message(queue(&list, Options::default()).expect_err("an empty queue"));
+        let queue = queue(&list, Options::default()).expect("a remote queue");
 
-        assert!(message.contains("no playable media"), "{message}");
-        assert!(message.contains("https"), "{message}");
+        assert_eq!(
+            queue.files,
+            vec![Location::Https("https://example.invalid/song.mp3".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_remote_playlist_root_and_nested_read_use_loopback_io() {
+        let server = HttpServer::spawn(|request| {
+            let body = match request.path.as_str() {
+                "/outer.m3u" => b"inner.m3u\n".to_vec(),
+                "/inner.m3u" => b"song.mp3\n".to_vec(),
+                _ => Vec::new(),
+            };
+            HttpResponse::new(200, body)
+        })
+        .expect("loopback playlist server");
+        let root = Location::Http(server.url_for("outer.m3u"));
+
+        let queue = queue(root, Options::default()).expect("the remote playlists expand");
+
+        assert_eq!(queue.files, vec![Location::Http(server.url_for("song.mp3"))]);
+        assert_eq!(server.requests().expect("request snapshot").len(), 2);
+    }
+
+    #[test]
+    fn a_remote_media_root_is_a_queue_of_one() {
+        let location = Location::Http("http://127.0.0.1/song.mp4".to_owned());
+        assert_eq!(
+            queue(location.clone(), Options::default())
+                .expect("a remote file")
+                .files,
+            vec![location]
+        );
+    }
+
+    #[test]
+    fn an_oversized_playlist_is_rejected_without_an_unbounded_read() {
+        let scratch = Scratch::new();
+        let list = scratch.write("large.m3u", vec![b'a'; MAX_PLAYLIST_BYTES + 1]);
+
+        let message = unreadable_message(queue(&list, Options::default()).expect_err("an oversized playlist"));
+        assert!(message.contains("read limit"), "{message}");
+    }
+
+    #[test]
+    fn a_remote_oversized_playlist_is_bounded_with_the_requested_cache() {
+        let server = HttpServer::spawn(|_| HttpResponse::new(200, vec![b'a'; MAX_PLAYLIST_BYTES + 1]))
+            .expect("loopback playlist server");
+        let root = Location::Http(server.url_for("large.m3u"));
+
+        let message = unreadable_message(
+            queue(
+                root,
+                Options {
+                    depth: None,
+                    shuffle: false,
+                    cache_bytes: Some(0),
+                },
+            )
+            .expect_err("an oversized remote playlist"),
+        );
+        assert!(message.contains("read limit"), "{message}");
     }
 
     #[test]
@@ -626,7 +780,7 @@ mod tests {
             let trailing = PathBuf::from(format!("{}{separator}", scratch.path().display()));
             assert_eq!(
                 files(&trailing, Options::default()),
-                vec![song.clone()],
+                vec![local(&song)],
                 "separator {separator:?}"
             );
         }
@@ -634,15 +788,17 @@ mod tests {
 
     #[test]
     fn a_seeded_reorder_keeps_every_item_and_repeats() {
-        let mut files: Vec<PathBuf> = (0..32).map(|index| PathBuf::from(format!("{index}.mp4"))).collect();
+        let mut files: Vec<Location> = (0..32)
+            .map(|index| Location::Path(PathBuf::from(format!("{index}.mp4"))))
+            .collect();
         let original = files.clone();
 
         reorder(&mut files, 7);
         let shuffled = files.clone();
         let mut multiset = shuffled.clone();
-        multiset.sort();
+        multiset.sort_by_key(|left| left.display());
         let mut expected = original.clone();
-        expected.sort();
+        expected.sort_by_key(|left| left.display());
         assert_eq!(multiset, expected);
         assert_ne!(shuffled, original, "the seeded order was not shuffled");
 
@@ -653,19 +809,19 @@ mod tests {
 
     #[test]
     fn an_empty_or_single_queue_needs_no_shuffle() {
-        let mut empty: Vec<PathBuf> = Vec::new();
+        let mut empty: Vec<Location> = Vec::new();
         reorder(&mut empty, 3);
         assert!(empty.is_empty());
 
-        let mut one = vec![PathBuf::from("only.mp4")];
+        let mut one = vec![Location::from_path(Path::new("only.mp4"))];
         reorder(&mut one, 3);
-        assert_eq!(one, vec![PathBuf::from("only.mp4")]);
+        assert_eq!(one, vec![Location::from_path(Path::new("only.mp4"))]);
 
         // The public entry point has the same guard.
         shuffle(&mut empty);
         shuffle(&mut one);
         assert!(empty.is_empty());
-        assert_eq!(one, vec![PathBuf::from("only.mp4")]);
+        assert_eq!(one, vec![Location::from_path(Path::new("only.mp4"))]);
     }
 
     #[test]
@@ -696,9 +852,9 @@ mod tests {
 
     #[test]
     fn a_queued_label_names_its_position() {
-        let path = Path::new("album/song.mp3");
-        assert_eq!(item_label(path, 1, 3), "2/3 song.mp3");
-        assert_eq!(item_label(path, 0, 1), "song.mp3");
+        let location = Location::from_path(Path::new("album/song.mp3"));
+        assert_eq!(item_label(&location, 1, 3), "2/3 song.mp3");
+        assert_eq!(item_label(&location, 0, 1), "song.mp3");
     }
 
     #[test]

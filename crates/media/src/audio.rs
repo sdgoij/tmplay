@@ -408,7 +408,9 @@ mod tests {
     fn the_decoder_keeps_the_stream_packet_timebase() {
         crate::init().expect("init");
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/audio/tone.mp3");
-        let input = ffmpeg::format::input(&path).expect("the fixture opens");
+        let location = io::Location::from_path(&path);
+        let source = io::open(&location).expect("the fixture source");
+        let input = crate::ffmpeg_backend::input_from_source(source, &location).expect("the fixture opens");
         let stream = input
             .streams()
             .best(ffmpeg::media::Type::Audio)

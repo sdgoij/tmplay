@@ -11,7 +11,6 @@
 //!
 //! [`Instant`]: std::time::Instant
 
-use std::path::Path;
 use std::time::Duration;
 
 use media::{Media, MediaInfo, Poll, VideoFrame};
@@ -40,6 +39,9 @@ pub struct Core {
     master: Master,
     pending: Option<Pending>,
     paused: bool,
+    /// An urgent transport miss is holding the picture without stopping the
+    /// audio device stream.
+    buffering: bool,
     muted: bool,
     volume: u8,
     /// The next frame becomes the wall clock's base when no device is playing.
@@ -54,9 +56,24 @@ pub struct Core {
 }
 
 impl Core {
-    /// Opens the file and probes it. No decode thread yet.
-    pub fn open(path: &Path) -> Result<Self, media::MediaError> {
-        let media = Media::open(path)?;
+    /// Opens a location and probes it. No decode thread yet.
+    pub fn open(location: impl Into<io::Location>) -> Result<Self, media::MediaError> {
+        Self::open_inner(location.into(), None)
+    }
+
+    /// Opens a location with a specific HTTP cache budget.
+    pub fn open_with_cache_bytes(
+        location: impl Into<io::Location>,
+        cache_bytes: u64,
+    ) -> Result<Self, media::MediaError> {
+        Self::open_inner(location.into(), Some(cache_bytes))
+    }
+
+    fn open_inner(location: io::Location, cache_bytes: Option<u64>) -> Result<Self, media::MediaError> {
+        let media = match cache_bytes {
+            Some(cache_bytes) => Media::open_with_cache_bytes(location, cache_bytes)?,
+            None => Media::open(location)?,
+        };
         let info = media.info().clone();
         Ok(Self {
             media,
@@ -66,6 +83,7 @@ impl Core {
             master: Master::wall(Duration::ZERO),
             pending: None,
             paused: false,
+            buffering: false,
             muted: false,
             volume: 100,
             first: true,
@@ -78,6 +96,21 @@ impl Core {
 
     pub fn info(&self) -> &MediaInfo {
         &self.info
+    }
+
+    /// A live transport snapshot for the stats-for-nerds overlay.
+    pub fn stats(&self) -> io::IoStats {
+        self.media.stats()
+    }
+
+    /// Transport rows are exposed only for non-local sources.
+    pub fn transport_stats(&self) -> Option<io::IoStats> {
+        self.media.transport_stats()
+    }
+
+    /// Whether an urgent page miss is holding the playback.
+    pub const fn buffering(&self) -> bool {
+        self.buffering
     }
 
     /// The audio queued ahead of the device, including a preroll hold.
@@ -154,15 +187,22 @@ impl Core {
     pub fn tick(&mut self, wall: Duration) -> Result<Option<VideoFrame>, media::MediaError> {
         self.degrade(wall);
 
+        let rebuffering = self.media.stats().rebuffering;
+        if self.buffering && !rebuffering && !self.paused {
+            self.resume_buffering(wall);
+        }
+
+        // Audio keeps draining during a rebuffer hold. The callback counts only
+        // delivered frames, so the audio playhead stops when the ring empties.
         if !self.paused
             && let Some(feed) = self.feed.as_mut()
         {
             feed.feed(&self.media, &mut self.master, wall)?;
         }
 
-        // A paused core keeps whatever it already holds and never polls: the
-        // decoder must not run ahead of a stopped picture.
-        if !self.paused && self.pending.is_none() {
+        // A paused or buffering core keeps whatever it already holds and never
+        // polls: the decoder must not run ahead of a stopped picture.
+        if !self.paused && !self.buffering && self.pending.is_none() {
             loop {
                 match self.media.video(Duration::ZERO) {
                     // A frame decoded for an earlier rectangle must never reach
@@ -206,17 +246,36 @@ impl Core {
             feed.begin(&mut self.master);
         }
 
+        // Enter only after the player has no pending frame and both decoder
+        // channels are drained. The prefetch check retains any item it inspects.
+        // Do this before the audio-to-wall tail hand-over: a held audio master
+        // must remain attached to the device while its ring drains.
+        if !self.paused
+            && !self.buffering
+            && self.media.stats().rebuffering
+            && self.pending.is_none()
+            && self.media.drained()
+        {
+            self.begin_buffering(wall);
+        }
+
         // An audio stream can end a few milliseconds before the container's
         // duration (frame rounding, resampler delay), and the playhead stops
         // when its ring empties. Once the decoder is done and the feed has
         // played out, carry the tail on the wall clock so the last frames and
-        // the nominal end still arrive.
-        if !self.paused && self.feed_enabled() && self.media.finished() && self.feed.as_ref().is_some_and(Feed::drained)
+        // the nominal end still arrive. A rebuffer hold must not hand over the
+        // audio clock while its ring is still draining.
+        if !self.paused
+            && !self.buffering
+            && self.feed_enabled()
+            && self.media.finished()
+            && self.feed.as_ref().is_some_and(Feed::drained)
         {
             self.master.hand_over(wall);
         }
 
-        if let Some(pending) = &self.pending
+        if !self.buffering
+            && let Some(pending) = &self.pending
             && pending.at <= self.master.now(wall)
         {
             let frame = self.pending.take().map(|pending| pending.frame);
@@ -246,7 +305,8 @@ impl Core {
     /// duration (or there is no duration to reach). This is the terminal's end
     /// condition, shared with the window.
     pub fn ended(&self, wall: Duration) -> bool {
-        self.media.finished()
+        !self.buffering
+            && self.media.finished()
             && self.pending.is_none()
             && self.feed.as_ref().is_none_or(Feed::drained)
             && self
@@ -358,6 +418,24 @@ impl Core {
         self.first = false;
     }
 
+    fn begin_buffering(&mut self, wall: Duration) {
+        self.buffering = true;
+        // The wall clock freezes. An audio master remains attached to the
+        // device: its callback keeps counting delivered ring frames, and the
+        // stream is deliberately not paused or restarted for this stall.
+        self.master.pause(wall);
+    }
+
+    fn resume_buffering(&mut self, wall: Duration) {
+        // For a wall clock this is the frozen held position. For an audio
+        // master it is the position reached by delivered ring frames. Rebasing
+        // at that current position prevents the hold from becoming A/V drift.
+        let position = self.master.now(wall);
+        self.master.set(position, wall);
+        self.master.resume(wall);
+        self.buffering = false;
+    }
+
     fn toggle_pause(&mut self, wall: Duration) {
         self.paused = !self.paused;
         if self.paused {
@@ -367,6 +445,10 @@ impl Core {
                 // stops, and the next tick stops feeding it.
                 let _ = sink.pause();
             }
+        } else if self.buffering {
+            // A user resume does not end an urgent transport hold. Keep the
+            // wall clock frozen and leave the device stream running.
+            self.master.pause(wall);
         } else {
             self.master.resume(wall);
             if let Some(sink) = self.feed.as_ref().and_then(Feed::sink) {
@@ -424,6 +506,8 @@ impl Core {
     /// Applies a seek to both decoders, the ring and the clock. This is the
     /// surface's `--start`: the window opens the first item at this position.
     pub fn seek(&mut self, target: Duration, wall: Duration) {
+        let was_buffering = self.buffering;
+        self.buffering = false;
         if let Some(feed) = self.feed.as_mut() {
             feed.begin_seek();
         }
@@ -434,6 +518,9 @@ impl Core {
             self.master = Master::Audio(sink.playhead());
         }
         self.master.set(target, wall);
+        if was_buffering && !self.paused {
+            self.master.resume(wall);
+        }
         self.pending = None;
         self.first = true;
     }
@@ -445,7 +532,12 @@ impl Core {
 mod tests {
     use super::*;
 
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
+
+    use testkit::{HttpRequest, HttpResponse, HttpServer, StallGate};
 
     use crate::testing::FakeSink;
 
@@ -454,9 +546,34 @@ mod tests {
     const TONE_OGG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/audio/tone.ogg");
     const TARGET: frame::Size = frame::Size::new(80, 45);
     const WAIT: Duration = Duration::from_secs(10);
+    const PAGE_BYTES: u64 = 256 * 1024;
+    const TRANSPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/transport/moov_tail.mp4");
 
     fn open(path: &str) -> Core {
         Core::open(Path::new(path)).expect("the fixture opens")
+    }
+
+    fn parse_range(value: &str) -> Option<(u64, u64)> {
+        let rest = value.trim().strip_prefix("bytes=")?;
+        let (start, end) = rest.split_once('-')?;
+        Some((start.parse().ok()?, end.parse().ok()?))
+    }
+
+    fn range_response(request: &HttpRequest, bytes: &[u8]) -> HttpResponse {
+        let Some(range) = request.range.as_ref() else {
+            return HttpResponse::new(200, bytes.to_vec()).header("Accept-Ranges", "bytes");
+        };
+        let Some((start, end)) = parse_range(range) else {
+            return HttpResponse::new(400, Vec::new());
+        };
+        if bytes.is_empty() || start >= bytes.len() as u64 {
+            return HttpResponse::new(416, Vec::new());
+        }
+        let end = end.min(bytes.len() as u64 - 1);
+        let body = bytes[start as usize..=end as usize].to_vec();
+        HttpResponse::new(206, body)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes {start}-{end}/{}", bytes.len()))
     }
 
     /// Ticks at `wall` until a frame becomes due, or fails the deadline.
@@ -940,6 +1057,136 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(core.buffered() >= Duration::from_millis(1));
+    }
+
+    #[test]
+    fn buffering_keeps_the_audio_stream_running_and_rebases_delivered_frames() {
+        let (state, consumed, sink) = FakeSink::new();
+        let mut core = open(AV);
+        core.start(TARGET, Some(Box::new(sink)), false)
+            .expect("the decode thread starts");
+        {
+            let mut state = state.lock().expect("the fake state");
+            state.playing = true;
+            state.queued = vec![0.0; 96_000]; // one second of stereo ring
+        }
+
+        let wall = Duration::from_millis(100);
+        core.master.set(Duration::from_millis(500), Duration::ZERO);
+        core.begin_buffering(wall);
+        assert!(core.buffering());
+        assert!(
+            state.lock().expect("the fake state").playing,
+            "the hold does not pause cpal"
+        );
+
+        // Model the callback delivering the ring: only delivered frames move
+        // the audio playhead while the transport hold is active.
+        {
+            let mut state = state.lock().expect("the fake state");
+            let frames = state.queued.len() / 2;
+            state.queued.clear();
+            consumed.fetch_add(u64::try_from(frames).expect("a frame count"), Ordering::Relaxed);
+        }
+        let held = core.master.now(wall);
+        assert!(
+            held > Duration::from_millis(500),
+            "delivered frames advance the playhead"
+        );
+
+        let resume_wall = wall + Duration::from_secs(1);
+        core.resume_buffering(resume_wall);
+        assert!(!core.buffering());
+        assert!(
+            state.lock().expect("the fake state").playing,
+            "resume does not restart cpal"
+        );
+        assert_eq!(
+            core.master.now(resume_wall),
+            held,
+            "delivered frames are not counted twice"
+        );
+        consumed.fetch_add(48_000, Ordering::Relaxed);
+        assert_eq!(
+            core.master.now(resume_wall),
+            held + Duration::from_secs(1),
+            "only newly delivered frames advance after resume"
+        );
+    }
+
+    #[test]
+    fn a_loopback_stall_holds_the_clock_without_drops_and_resumes_without_drift() {
+        let bytes = std::fs::read(TRANSPORT).expect("read the transport fixture");
+        let gate = StallGate::new();
+        let stalled = Arc::new(AtomicBool::new(false));
+        let server_bytes = bytes.clone();
+        let server_stalled = Arc::clone(&stalled);
+        let server_gate = Arc::clone(&gate);
+        let server = HttpServer::spawn(move |request| {
+            let response = range_response(&request, &server_bytes);
+            if server_stalled.load(Ordering::Relaxed) && request.range.is_some() {
+                return response.hold_until(Arc::clone(&server_gate));
+            }
+            response
+        })
+        .expect("loopback range server");
+        let location = io::Location::Http(server.url_for("moov_tail.mp4"));
+        let mut core = Core::open_with_cache_bytes(location, PAGE_BYTES).expect("the remote fixture opens");
+        assert!(core.transport_stats().is_some(), "remote sources expose transport rows");
+        core.start(TARGET, None, false).expect("the decode thread starts");
+
+        // Drain the decode queue with bounded channel waits, not sleeps. The
+        // seek then forces an urgent page miss in the one-page cache.
+        for _ in 0..150 {
+            match core.media.video(WAIT) {
+                Poll::Ready(_) => {}
+                other => panic!("a frame is missing: {other:?}"),
+            }
+        }
+        let requests_before = server.requests().expect("request snapshot").len();
+        stalled.store(true, Ordering::Relaxed);
+        let seek = Duration::from_secs(2);
+        let wall = Duration::from_secs(2);
+        core.seek(seek, wall);
+        server
+            .wait_for_requests(requests_before + 1)
+            .expect("the urgent request reaches the loopback server");
+
+        let held_wall = wall + Duration::from_millis(100);
+        let _ = core.tick(held_wall).expect("the playback ticks");
+        assert!(core.buffering(), "the urgent miss must enter the hold");
+        let held_position = core.position(held_wall);
+        let drops = core.drops();
+        let later = held_wall + Duration::from_secs(5);
+        let _ = core.tick(later).expect("the held playback ticks");
+        assert_eq!(core.position(later), held_position, "the wall clock is frozen");
+        assert_eq!(core.drops(), drops, "late-frame drops are suppressed");
+        assert_eq!(core.apply(Action::Quit, later), Some(Action::Quit));
+
+        gate.release();
+        stalled.store(false, Ordering::Relaxed);
+        match core.media.video(WAIT) {
+            Poll::Ready(_) => {}
+            other => panic!("the released response did not produce a frame: {other:?}"),
+        }
+        let resume_wall = later + Duration::from_millis(100);
+        let _ = core.tick(resume_wall).expect("the resumed playback ticks");
+        assert!(
+            !core.buffering(),
+            "the released response must end the hold: {:?}",
+            core.stats()
+        );
+        assert_eq!(
+            core.position(resume_wall),
+            held_position,
+            "resume rebases at the held position"
+        );
+        let after = resume_wall + Duration::from_millis(100);
+        assert_eq!(
+            core.position(after),
+            held_position + Duration::from_millis(100),
+            "only post-resume wall time advances"
+        );
     }
 
     #[test]

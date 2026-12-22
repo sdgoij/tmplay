@@ -76,8 +76,8 @@ test: _ffmpeg
 test-long: _ffmpeg
     {{cargo}} test --workspace --release -- --include-ignored
 
-# Build the player with the pure-Rust media backend: no FFmpeg and no C
-# toolchain (ADR 0014).
+# Build the player with the pure-Rust media backend: no FFmpeg/media C build.
+# ADR 018's TLS ring may use the host C compiler or assembler (ADR 014).
 build-rust:
     {{cargo}} build -p tmplay --no-default-features --features pure-rust
 

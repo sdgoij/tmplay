@@ -8,9 +8,11 @@
 // The index diagnostics and cluster timestamps are also inspected by unit tests.
 #![allow(dead_code)]
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+
+use ::io as media_io;
+
+use crate::types::IoSource;
 
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
@@ -109,9 +111,12 @@ struct SliceHeader {
 ///
 /// Returns `None` when the file is malformed, has no Cues element, or has no
 /// cue point for `track_id`.
-pub(crate) fn mkv_seek_index(path: &Path, track_id: u32) -> Option<MkvSeekIndex> {
-    let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
+pub(crate) fn mkv_seek_index(source: IoSource, track_id: u32) -> Option<MkvSeekIndex> {
+    if !source.is_seekable() {
+        return None;
+    }
+    let file_len = source.byte_len()?;
+    let mut file = source;
     let container = parse_container(&mut file, file_len)?;
     let scan_limit = container.segment_end.map_or(file_len, |end| end.min(file_len));
     if container.segment_data_start > scan_limit {
@@ -219,21 +224,27 @@ pub(crate) fn mkv_seek_index(path: &Path, track_id: u32) -> Option<MkvSeekIndex>
 
 /// Opens a fresh Symphonia reader over a virtual Matroska stream beginning at
 /// `cluster_offset`.
-pub(crate) fn open_mkv_at_cluster(path: &Path, cluster_offset: u64) -> Result<MkvAtCluster, MediaError> {
-    let mut file = File::open(path).map_err(|error| open_error(path, error.to_string()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|error| open_error(path, error.to_string()))?
-        .len();
+pub(crate) fn open_mkv_at_cluster(
+    source: IoSource,
+    location: &media_io::Location,
+    cluster_offset: u64,
+) -> Result<MkvAtCluster, MediaError> {
+    if !source.is_seekable() {
+        return Err(open_error(location, "the media source is not seekable"));
+    }
+    let file_len = source
+        .byte_len()
+        .ok_or_else(|| open_error(location, "the media source has no byte length"))?;
+    let mut file = source;
     let container =
-        parse_container(&mut file, file_len).ok_or_else(|| open_error(path, "malformed Matroska header"))?;
+        parse_container(&mut file, file_len).ok_or_else(|| open_error(location, "malformed Matroska header"))?;
 
     let ebml_raw =
-        read_bytes_at(&mut file, 0, container.ebml_end).map_err(|error| open_error(path, error.to_string()))?;
+        read_bytes_at(&mut file, 0, container.ebml_end).map_err(|error| open_error(location, error.to_string()))?;
 
     let scan_limit = container.segment_end.map_or(file_len, |end| end.min(file_len));
     if container.segment_data_start > scan_limit {
-        return Err(open_error(path, "malformed Matroska segment"));
+        return Err(open_error(location, "malformed Matroska segment"));
     }
 
     let mut pre_bytes = Vec::new();
@@ -243,32 +254,33 @@ pub(crate) fn open_mkv_at_cluster(path: &Path, cluster_offset: u64) -> Result<Mk
     let mut pos = container.segment_data_start;
     while pos < scan_limit {
         let header = read_header_at(&mut file, pos)
-            .map_err(|error| open_error(path, error.to_string()))?
-            .ok_or_else(|| open_error(path, "truncated Matroska element"))?;
+            .map_err(|error| open_error(location, error.to_string()))?
+            .ok_or_else(|| open_error(location, "truncated Matroska element"))?;
         if header.id == ID_CLUSTER {
             break;
         }
         let size = header
             .size
-            .ok_or_else(|| open_error(path, "unsupported unknown-size Matroska element"))?;
+            .ok_or_else(|| open_error(location, "unsupported unknown-size Matroska element"))?;
         let data_start = pos
             .checked_add(header.header_len)
-            .ok_or_else(|| open_error(path, "Matroska element offset overflow"))?;
+            .ok_or_else(|| open_error(location, "Matroska element offset overflow"))?;
         let end = data_start
             .checked_add(size)
-            .ok_or_else(|| open_error(path, "Matroska element size overflow"))?;
+            .ok_or_else(|| open_error(location, "Matroska element size overflow"))?;
         if end > scan_limit || end <= pos {
-            return Err(open_error(path, "truncated Matroska element"));
+            return Err(open_error(location, "truncated Matroska element"));
         }
         if is_metadata_element(header.id) {
             let raw_len = header
                 .header_len
                 .checked_add(size)
-                .ok_or_else(|| open_error(path, "Matroska element size overflow"))?;
-            let raw = read_bytes_at(&mut file, pos, raw_len).map_err(|error| open_error(path, error.to_string()))?;
+                .ok_or_else(|| open_error(location, "Matroska element size overflow"))?;
+            let raw =
+                read_bytes_at(&mut file, pos, raw_len).map_err(|error| open_error(location, error.to_string()))?;
             if header.id == ID_INFO {
                 let header_len = usize::try_from(header.header_len)
-                    .map_err(|_| open_error(path, "Matroska element header too large"))?;
+                    .map_err(|_| open_error(location, "Matroska element header too large"))?;
                 if let Some(payload) = raw.get(header_len..)
                     && let Some(scale) = parse_timestamp_scale(payload)
                 {
@@ -282,28 +294,28 @@ pub(crate) fn open_mkv_at_cluster(path: &Path, cluster_offset: u64) -> Result<Mk
         pos = end;
     }
     if !saw_tracks {
-        return Err(open_error(path, "Matroska file has no Tracks element"));
+        return Err(open_error(location, "Matroska file has no Tracks element"));
     }
 
     if cluster_offset >= file_len {
-        return Err(open_error(path, "cluster offset is past end of file"));
+        return Err(open_error(location, "cluster offset is past end of file"));
     }
     let cluster_header = read_header_at(&mut file, cluster_offset)
-        .map_err(|error| open_error(path, error.to_string()))?
-        .ok_or_else(|| open_error(path, "truncated Matroska cluster"))?;
+        .map_err(|error| open_error(location, error.to_string()))?
+        .ok_or_else(|| open_error(location, "truncated Matroska cluster"))?;
     if cluster_header.id != ID_CLUSTER {
-        return Err(open_error(path, "offset is not a Matroska cluster"));
+        return Err(open_error(location, "offset is not a Matroska cluster"));
     }
     let cluster_data_start = cluster_offset
         .checked_add(cluster_header.header_len)
-        .ok_or_else(|| open_error(path, "Matroska cluster offset overflow"))?;
+        .ok_or_else(|| open_error(location, "Matroska cluster offset overflow"))?;
     let cluster_limit = match cluster_header.size {
         Some(size) => {
             let end = cluster_data_start
                 .checked_add(size)
-                .ok_or_else(|| open_error(path, "Matroska cluster size overflow"))?;
+                .ok_or_else(|| open_error(location, "Matroska cluster size overflow"))?;
             if end > file_len {
-                return Err(open_error(path, "truncated Matroska cluster"));
+                return Err(open_error(location, "truncated Matroska cluster"));
             }
             end
         }
@@ -314,42 +326,42 @@ pub(crate) fn open_mkv_at_cluster(path: &Path, cluster_offset: u64) -> Result<Mk
     let mut child_pos = cluster_data_start;
     while child_pos < cluster_limit {
         let child = read_header_at(&mut file, child_pos)
-            .map_err(|error| open_error(path, error.to_string()))?
-            .ok_or_else(|| open_error(path, "truncated Matroska cluster child"))?;
+            .map_err(|error| open_error(location, error.to_string()))?
+            .ok_or_else(|| open_error(location, "truncated Matroska cluster child"))?;
         let child_size = child
             .size
-            .ok_or_else(|| open_error(path, "unsupported unknown-size cluster child"))?;
+            .ok_or_else(|| open_error(location, "unsupported unknown-size cluster child"))?;
         let child_data = child_pos
             .checked_add(child.header_len)
-            .ok_or_else(|| open_error(path, "Matroska cluster child offset overflow"))?;
+            .ok_or_else(|| open_error(location, "Matroska cluster child offset overflow"))?;
         let child_end = child_data
             .checked_add(child_size)
-            .ok_or_else(|| open_error(path, "Matroska cluster child size overflow"))?;
+            .ok_or_else(|| open_error(location, "Matroska cluster child size overflow"))?;
         if child_end > cluster_limit {
-            return Err(open_error(path, "truncated Matroska cluster child"));
+            return Err(open_error(location, "truncated Matroska cluster child"));
         }
         if child.id == ID_CLUSTER_TIMESTAMP {
-            let raw =
-                read_uint_at(&mut file, child_data, child_size).map_err(|error| open_error(path, error.to_string()))?;
+            let raw = read_uint_at(&mut file, child_data, child_size)
+                .map_err(|error| open_error(location, error.to_string()))?;
             cluster_ticks = Some(raw);
             break;
         }
         child_pos = child_end;
     }
-    let cluster_ticks = cluster_ticks.ok_or_else(|| open_error(path, "Matroska cluster has no Timestamp"))?;
+    let cluster_ticks = cluster_ticks.ok_or_else(|| open_error(location, "Matroska cluster has no Timestamp"))?;
     let cluster_timestamp_ns = cluster_ticks
         .checked_mul(timestamp_scale)
-        .ok_or_else(|| open_error(path, "Matroska cluster timestamp overflow"))?;
+        .ok_or_else(|| open_error(location, "Matroska cluster timestamp overflow"))?;
 
     let tail_len = file_len
         .checked_sub(cluster_offset)
-        .ok_or_else(|| open_error(path, "cluster offset is past end of file"))?;
-    let pre_len = u64::try_from(pre_bytes.len()).map_err(|_| open_error(path, "Matroska metadata too large"))?;
+        .ok_or_else(|| open_error(location, "cluster offset is past end of file"))?;
+    let pre_len = u64::try_from(pre_bytes.len()).map_err(|_| open_error(location, "Matroska metadata too large"))?;
     let segment_size = pre_len
         .checked_add(tail_len)
-        .ok_or_else(|| open_error(path, "Matroska segment size overflow"))?;
+        .ok_or_else(|| open_error(location, "Matroska segment size overflow"))?;
     if segment_size >= MAX_DEFINITE_SEGMENT_SIZE {
-        return Err(open_error(path, "Matroska segment is too large"));
+        return Err(open_error(location, "Matroska segment is too large"));
     }
 
     let mut prefix = Vec::with_capacity(ebml_raw.len().saturating_add(12).saturating_add(pre_bytes.len()));
@@ -361,37 +373,38 @@ pub(crate) fn open_mkv_at_cluster(path: &Path, cluster_offset: u64) -> Result<Mk
     prefix.extend_from_slice(&size_bytes);
     prefix.extend_from_slice(&pre_bytes);
 
-    let prefix_len = u64::try_from(prefix.len()).map_err(|_| open_error(path, "Matroska prefix too large"))?;
+    let prefix_len = u64::try_from(prefix.len()).map_err(|_| open_error(location, "Matroska prefix too large"))?;
     let virtual_len = prefix_len
         .checked_add(tail_len)
-        .ok_or_else(|| open_error(path, "Matroska stream length overflow"))?;
+        .ok_or_else(|| open_error(location, "Matroska stream length overflow"))?;
     let virtual_mkv = VirtualMkv {
         file,
         prefix,
         tail_offset: cluster_offset,
         pos: 0,
         len: virtual_len,
+        file_pos: None,
     };
     let source = MediaSourceStream::new(Box::new(virtual_mkv), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mkv");
     let reader = symphonia::default::get_probe()
         .probe(&hint, source, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|error| open_error(path, error.to_string()))?;
+        .map_err(|error| open_error(location, error.to_string()))?;
     Ok(MkvAtCluster {
         reader,
         cluster_timestamp_ns,
     })
 }
 
-fn open_error(path: &Path, message: impl Into<String>) -> MediaError {
+fn open_error(location: &media_io::Location, message: impl Into<String>) -> MediaError {
     MediaError::Open {
-        path: path.to_path_buf(),
+        location: location.clone(),
         message: message.into(),
     }
 }
 
-fn parse_container(file: &mut File, file_len: u64) -> Option<Container> {
+fn parse_container(file: &mut IoSource, file_len: u64) -> Option<Container> {
     if file_len == 0 {
         return None;
     }
@@ -433,14 +446,19 @@ fn is_top_level_id(id: u64) -> bool {
     )
 }
 
-fn is_cues_at(file: &mut File, offset: u64) -> bool {
+fn is_cues_at(file: &mut IoSource, offset: u64) -> bool {
     match read_header_at(file, offset) {
         Ok(Some(header)) => header.id == ID_CUES && header.size.is_some(),
         _ => false,
     }
 }
 
-fn scan_for_cues(file: &mut File, segment_data_start: u64, scan_limit: u64, timestamp_scale: &mut u64) -> Option<u64> {
+fn scan_for_cues(
+    file: &mut IoSource,
+    segment_data_start: u64,
+    scan_limit: u64,
+    timestamp_scale: &mut u64,
+) -> Option<u64> {
     let mut pos = segment_data_start;
     while pos < scan_limit {
         let header = read_header_at(file, pos).ok()??;
@@ -473,7 +491,7 @@ fn scan_for_cues(file: &mut File, segment_data_start: u64, scan_limit: u64, time
     None
 }
 
-fn skip_unknown_cluster(file: &mut File, start: u64, limit: u64) -> Option<u64> {
+fn skip_unknown_cluster(file: &mut IoSource, start: u64, limit: u64) -> Option<u64> {
     let mut pos = start;
     while pos < limit {
         let header = read_header_at(file, pos).ok()??;
@@ -496,7 +514,7 @@ fn parse_cues(
     track_id: u32,
     timestamp_scale: u64,
     segment_data_start: u64,
-    file: &mut File,
+    file: &mut IoSource,
     file_len: u64,
 ) -> Option<Vec<MkvKeyframe>> {
     let limit = payload.len();
@@ -526,7 +544,7 @@ fn parse_cue_point(
     track_id: u32,
     timestamp_scale: u64,
     segment_data_start: u64,
-    file: &mut File,
+    file: &mut IoSource,
     file_len: u64,
 ) -> Option<MkvKeyframe> {
     let limit = data.len();
@@ -582,7 +600,7 @@ fn parse_cue_track_positions(data: &[u8], track_id: u32) -> Option<u64> {
 }
 
 fn read_cluster_timestamp_ns(
-    file: &mut File,
+    file: &mut IoSource,
     file_len: u64,
     cluster_offset: u64,
     timestamp_scale: u64,
@@ -762,7 +780,7 @@ fn parse_slice_size(data: &[u8], pos: usize, limit: usize) -> Option<(Option<u64
     Some((size, len))
 }
 
-fn read_header_at(file: &mut File, offset: u64) -> io::Result<Option<Header>> {
+fn read_header_at(file: &mut IoSource, offset: u64) -> io::Result<Option<Header>> {
     file.seek(SeekFrom::Start(offset))?;
     read_header(file)
 }
@@ -839,7 +857,7 @@ fn read_size<R: Read>(reader: &mut R) -> io::Result<(Option<u64>, u8)> {
     Ok((size, len as u8))
 }
 
-fn read_bytes_at(file: &mut File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+fn read_bytes_at(file: &mut IoSource, offset: u64, len: u64) -> io::Result<Vec<u8>> {
     let len = usize::try_from(len).map_err(|_| invalid_data("Matroska element is too large"))?;
     let mut data = vec![0u8; len];
     file.seek(SeekFrom::Start(offset))?;
@@ -847,7 +865,7 @@ fn read_bytes_at(file: &mut File, offset: u64, len: u64) -> io::Result<Vec<u8>> 
     Ok(data)
 }
 
-fn read_uint_at(file: &mut File, offset: u64, len: u64) -> io::Result<u64> {
+fn read_uint_at(file: &mut IoSource, offset: u64, len: u64) -> io::Result<u64> {
     if len > 8 {
         return Err(invalid_data("Matroska integer is too long"));
     }
@@ -870,7 +888,9 @@ fn invalid_data(message: &'static str) -> io::Error {
 }
 
 struct VirtualMkv {
-    file: File,
+    file: IoSource,
+    /// Unknown until the first tail read establishes the underlying cursor.
+    file_pos: Option<u64>,
     prefix: Vec<u8>,
     tail_offset: u64,
     pos: u64,
@@ -910,8 +930,12 @@ impl Read for VirtualMkv {
                     .tail_offset
                     .checked_add(tail_pos)
                     .ok_or_else(|| invalid_data("synthetic Matroska offset overflow"))?;
-                self.file.seek(SeekFrom::Start(file_offset))?;
+                if self.file_pos != Some(file_offset) {
+                    self.file_pos = Some(self.file.seek(SeekFrom::Start(file_offset))?);
+                }
                 let read = self.file.read(&mut buf[written..written + take])?;
+                let file_pos = self.file_pos.unwrap_or(file_offset);
+                self.file_pos = Some(file_pos + read as u64);
                 self.pos += read as u64;
                 written += read;
             }
@@ -951,8 +975,12 @@ impl MediaSource for VirtualMkv {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
-    use std::path::PathBuf;
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use symphonia::core::units::TimeBase;
 
@@ -973,15 +1001,66 @@ mod tests {
         duration: Option<u64>,
     }
 
+    struct TestSource {
+        cursor: Cursor<Vec<u8>>,
+        seekable: bool,
+        len: Option<u64>,
+        seek_count: Arc<AtomicUsize>,
+    }
+
+    impl std::io::Read for TestSource {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.cursor, buffer)
+        }
+    }
+
+    impl std::io::Seek for TestSource {
+        fn seek(&mut self, whence: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.seek_count.fetch_add(1, Ordering::Relaxed);
+            std::io::Seek::seek(&mut self.cursor, whence)
+        }
+    }
+
+    impl media_io::MediaSource for TestSource {
+        fn byte_len(&self) -> Option<u64> {
+            self.len
+        }
+
+        fn is_seekable(&self) -> bool {
+            self.seekable
+        }
+
+        fn stats(&self) -> media_io::IoStats {
+            media_io::IoStats::default()
+        }
+
+        fn reopen(&self) -> Option<IoSource> {
+            None
+        }
+    }
+
     fn fixture(relative: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(relative)
     }
 
+    fn source(path: &Path) -> IoSource {
+        match media_io::open(&media_io::Location::from_path(path)) {
+            Ok(source) => source,
+            Err(error) => panic!("opening fixture {}: {error}", path.display()),
+        }
+    }
+
+    fn seek_index(path: &Path, track_id: u32) -> Option<MkvSeekIndex> {
+        mkv_seek_index(source(path), track_id)
+    }
+
+    fn open_cluster(path: &Path, offset: u64) -> Result<MkvAtCluster, MediaError> {
+        open_mkv_at_cluster(source(path), &media_io::Location::from_path(path), offset)
+    }
+
     fn open_fixture(path: &Path) -> Box<dyn FormatReader> {
-        let Ok(file) = File::open(path) else {
-            panic!("opening fixture {}", path.display());
-        };
-        let source = MediaSourceStream::new(Box::new(file), Default::default());
+        let source = source(path);
+        let source = MediaSourceStream::new(Box::new(crate::pure::SymphoniaSource(source)), Default::default());
         let mut hint = Hint::new();
         hint.with_extension("mkv");
         match symphonia::default::get_probe().probe(&hint, source, FormatOptions::default(), MetadataOptions::default())
@@ -1031,15 +1110,58 @@ mod tests {
     fn assert_rejected(name: &str, bytes: &[u8]) {
         let path = temp_path(name);
         assert!(std::fs::write(&path, bytes).is_ok(), "writing temporary input");
-        assert!(mkv_seek_index(&path, 1).is_none());
-        assert!(open_mkv_at_cluster(&path, 0).is_err());
+        assert!(seek_index(&path, 1).is_none());
+        assert!(open_cluster(&path, 0).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn virtual_stream_seeks_only_when_the_tail_cursor_changes() {
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let tail = b"tail bytes".to_vec();
+        let source: IoSource = Box::new(TestSource {
+            cursor: Cursor::new(tail.clone()),
+            seekable: true,
+            len: Some(tail.len() as u64),
+            seek_count: Arc::clone(&seeks),
+        });
+        let prefix = b"pre".to_vec();
+        let len = (prefix.len() + tail.len()) as u64;
+        let mut stream = VirtualMkv {
+            file: source,
+            file_pos: None,
+            prefix,
+            tail_offset: 0,
+            pos: 0,
+            len,
+        };
+
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 2];
+        loop {
+            let read = stream.read(&mut buffer).expect("reading the virtual stream");
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        assert_eq!(bytes, b"pretail bytes");
+        assert_eq!(seeks.load(Ordering::Relaxed), 1);
+
+        stream.seek(SeekFrom::Start(3)).expect("seeking the virtual stream");
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).expect("reading the first tail byte");
+        assert_eq!(byte[0], b't');
+        assert_eq!(seeks.load(Ordering::Relaxed), 2);
+        stream.read_exact(&mut byte).expect("reading the next tail byte");
+        assert_eq!(byte[0], b'a');
+        assert_eq!(seeks.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn vp9_seek_index_lists_cues_and_picks_clusters() {
         let path = fixture("vp9/vp9_10bit.mkv");
-        let Some(index) = mkv_seek_index(&path, 1) else {
+        let Some(index) = seek_index(&path, 1) else {
             panic!("vp9 seek index");
         };
         assert_eq!(index.track_id, 1);
@@ -1080,7 +1202,7 @@ mod tests {
     #[test]
     fn av1_and_hevc_cues_share_one_cluster() {
         let av1 = fixture("av1/av1_10bit.mkv");
-        let Some(av1_index) = mkv_seek_index(&av1, 1) else {
+        let Some(av1_index) = seek_index(&av1, 1) else {
             panic!("av1 seek index");
         };
         assert_eq!(av1_index.keyframes.len(), 2);
@@ -1095,7 +1217,7 @@ mod tests {
         assert_eq!(av1_target.time_ns, 500_000_000);
 
         let hevc = fixture("hevc/hevc_10bit.mkv");
-        let Some(hevc_index) = mkv_seek_index(&hevc, 1) else {
+        let Some(hevc_index) = seek_index(&hevc, 1) else {
             panic!("hevc seek index");
         };
         assert_eq!(hevc_index.keyframes.len(), 2);
@@ -1120,7 +1242,7 @@ mod tests {
         let MkvAtCluster {
             mut reader,
             cluster_timestamp_ns,
-        } = match open_mkv_at_cluster(&path, 6303) {
+        } = match open_cluster(&path, 6303) {
             Ok(opened) => opened,
             Err(error) => panic!("opening vp9 cluster failed: {error}"),
         };
@@ -1149,7 +1271,7 @@ mod tests {
         let MkvAtCluster {
             mut reader,
             cluster_timestamp_ns,
-        } = match open_mkv_at_cluster(&av1, 550) {
+        } = match open_cluster(&av1, 550) {
             Ok(opened) => opened,
             Err(error) => panic!("opening av1 cluster failed: {error}"),
         };
@@ -1164,7 +1286,7 @@ mod tests {
         let MkvAtCluster {
             mut reader,
             cluster_timestamp_ns,
-        } = match open_mkv_at_cluster(&hevc, 2988) {
+        } = match open_cluster(&hevc, 2988) {
             Ok(opened) => opened,
             Err(error) => panic!("opening hevc cluster failed: {error}"),
         };
@@ -1175,16 +1297,51 @@ mod tests {
     }
 
     #[test]
+    fn cluster_open_rejects_sources_without_seek_or_length() {
+        let location = media_io::Location::from_path(Path::new("clip.mkv"));
+        let non_seekable: IoSource = Box::new(TestSource {
+            cursor: Cursor::new(Vec::new()),
+            seekable: false,
+            len: Some(0),
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let error = match open_mkv_at_cluster(non_seekable, &location, 0) {
+            Ok(_) => panic!("a non-seekable source must not open a cluster"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, MediaError::Open { location: reported, .. } if reported == &location),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("not seekable"));
+
+        let unknown_length: IoSource = Box::new(TestSource {
+            cursor: Cursor::new(Vec::new()),
+            seekable: true,
+            len: None,
+            seek_count: Arc::new(AtomicUsize::new(0)),
+        });
+        let error = match open_mkv_at_cluster(unknown_length, &location, 0) {
+            Ok(_) => panic!("an unknown-length source must not open a cluster"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, MediaError::Open { location: reported, .. } if reported == &location),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("no byte length"));
+    }
+
+    #[test]
     fn malformed_and_missing_matroska_inputs_fail_cleanly() {
         let missing = Path::new("no-such-matroska-file.mkv");
-        assert!(mkv_seek_index(missing, 1).is_none());
-        assert!(open_mkv_at_cluster(missing, 0).is_err());
+        assert!(media_io::open(&media_io::Location::from_path(missing)).is_err());
 
         let vp9 = fixture("vp9/vp9_10bit.mkv");
-        assert!(mkv_seek_index(&vp9, 99).is_none());
-        assert!(open_mkv_at_cluster(&vp9, 0).is_err());
-        assert!(open_mkv_at_cluster(&vp9, 52).is_err());
-        assert!(open_mkv_at_cluster(&vp9, u64::MAX).is_err());
+        assert!(seek_index(&vp9, 99).is_none());
+        assert!(open_cluster(&vp9, 0).is_err());
+        assert!(open_cluster(&vp9, 52).is_err());
+        assert!(open_cluster(&vp9, u64::MAX).is_err());
 
         let garbage = [0xFFu8; 32];
         assert!(slice_child(&garbage, 0, garbage.len()).is_none());

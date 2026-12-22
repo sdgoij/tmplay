@@ -4,6 +4,10 @@
 //! child's bytes, and can send a key. It is a reply state machine, not a screen
 //! emulator. Only tests depend on this crate.
 
+mod loopback_http;
+
+pub use loopback_http::{HttpRequest, HttpResponse, HttpServer, StallGate};
+
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver};

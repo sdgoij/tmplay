@@ -5,18 +5,18 @@
 //! failing decoder is 4 (see `docs/plan.md`).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
 
 use frame::Size;
+use io::Location;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaError {
     /// The global libav initialisation failed, which is a link-level problem.
     Init { message: String },
     /// The container could not be opened or read.
-    Open { path: PathBuf, message: String },
+    Open { location: Location, message: String },
     /// The container opened but has no usable audio or video stream.
-    NoStream { path: PathBuf },
+    NoStream { location: Location },
     /// No decoder for the stream's codec is compiled into this FFmpeg.
     CodecUnavailable { codec: String },
     /// A decoder exists but could not be opened for this stream.
@@ -42,17 +42,16 @@ pub enum MediaError {
 }
 
 impl MediaError {
-    #[cfg(feature = "ffmpeg")]
-    pub(crate) fn open(path: &Path, error: impl fmt::Display) -> Self {
+    pub(crate) fn open(location: &Location, error: impl fmt::Display) -> Self {
         Self::Open {
-            path: path.to_path_buf(),
+            location: location.clone(),
             message: error.to_string(),
         }
     }
 
-    pub(crate) fn no_stream(path: &Path) -> Self {
+    pub(crate) fn no_stream(location: &Location) -> Self {
         Self::NoStream {
-            path: path.to_path_buf(),
+            location: location.clone(),
         }
     }
 
@@ -89,11 +88,11 @@ impl fmt::Display for MediaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Init { message } => write!(formatter, "FFmpeg did not initialise: {message}"),
-            Self::Open { path, message } => {
-                write!(formatter, "cannot open {}: {message}", path.display())
+            Self::Open { location, message } => {
+                write!(formatter, "cannot open {}: {message}", location.display())
             }
-            Self::NoStream { path } => {
-                write!(formatter, "{} has no audio or video stream", path.display())
+            Self::NoStream { location } => {
+                write!(formatter, "{} has no audio or video stream", location.display())
             }
             Self::CodecUnavailable { codec } => {
                 write!(formatter, "no decoder for {codec} is linked into this build")
@@ -138,7 +137,8 @@ mod tests {
 
     #[test]
     fn a_missing_stream_names_the_file() {
-        let error = MediaError::no_stream(Path::new("clip.mkv"));
+        let location = Location::from_path(std::path::Path::new("clip.mkv"));
+        let error = MediaError::no_stream(&location);
         assert_eq!(error.to_string(), "clip.mkv has no audio or video stream");
     }
 

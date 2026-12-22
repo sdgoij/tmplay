@@ -34,6 +34,21 @@ pub struct Audio {
     pub channels: u16,
 }
 
+/// Transport telemetry shown only for a non-local source. This is a plain
+/// report value, so `player` does not depend on the `io` crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transport {
+    pub cache_bytes: u64,
+    pub cached_pages: usize,
+    pub cache_budget_pages: usize,
+    pub cache_budget_bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes_read: u64,
+    pub bytes_in_flight: u64,
+    pub rebuffering: bool,
+}
+
 /// Everything the overlay shows about the current playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -44,6 +59,10 @@ pub struct Report {
     pub elapsed: Duration,
     pub duration: Option<Duration>,
     pub paused: bool,
+    /// An urgent transport miss is holding the picture.
+    pub buffering: bool,
+    /// Cache and transport counters for HTTP/HTTPS sources.
+    pub transport: Option<Transport>,
     pub muted: bool,
     pub volume: u8,
     pub video: Option<Video>,
@@ -79,6 +98,9 @@ impl Report {
             .duration
             .map_or_else(String::new, |duration| format!(" / {}", clock(duration)));
         let mut state = String::from(if self.paused { "paused" } else { "playing" });
+        if self.buffering {
+            state.push_str("  buffering");
+        }
         state.push_str(&format!("  vol:{}%", self.volume));
         if self.muted {
             state.push_str("  muted");
@@ -102,6 +124,26 @@ impl Report {
         }
         if let Some(buffered) = self.buffered {
             fields.push(("buffer", format!("{} ms", buffered.as_millis())));
+        }
+        if let Some(transport) = &self.transport {
+            fields.push((
+                "cache",
+                format!(
+                    "{} bytes  {}/{} pages  budget={} bytes",
+                    transport.cache_bytes,
+                    transport.cached_pages,
+                    transport.cache_budget_pages,
+                    transport.cache_budget_bytes
+                ),
+            ));
+            let buffering = if transport.rebuffering { "  buffering" } else { "" };
+            fields.push((
+                "io",
+                format!(
+                    "hits={}  misses={}  read={} bytes  in_flight={} bytes{buffering}",
+                    transport.hits, transport.misses, transport.bytes_read, transport.bytes_in_flight
+                ),
+            ));
         }
         fields.push(("target", target));
         for (key, value) in &self.extra {
@@ -164,6 +206,8 @@ mod tests {
             elapsed: Duration::from_millis(12_400),
             duration: Some(Duration::from_secs(90)),
             paused: false,
+            buffering: false,
+            transport: None,
             muted: false,
             volume: 100,
             video: Some(Video {
@@ -254,6 +298,34 @@ mod tests {
         report.muted = true;
         report.volume = 40;
         assert_eq!(field(&report, "state"), "paused  vol:40%  muted");
+    }
+
+    #[test]
+    fn buffering_is_named_in_the_state() {
+        let mut report = report();
+        report.buffering = true;
+        assert!(field(&report, "state").contains("buffering"));
+    }
+
+    #[test]
+    fn transport_rows_show_cache_counters_and_a_buffering_marker() {
+        let mut report = report();
+        report.transport = Some(Transport {
+            cache_bytes: 256 * 1024,
+            cached_pages: 1,
+            cache_budget_pages: 2,
+            cache_budget_bytes: 2 * 256 * 1024,
+            hits: 3,
+            misses: 4,
+            bytes_read: 512 * 1024,
+            bytes_in_flight: 256 * 1024,
+            rebuffering: true,
+        });
+        assert_eq!(field(&report, "cache"), "262144 bytes  1/2 pages  budget=524288 bytes");
+        assert_eq!(
+            field(&report, "io"),
+            "hits=3  misses=4  read=524288 bytes  in_flight=262144 bytes  buffering"
+        );
     }
 
     #[test]

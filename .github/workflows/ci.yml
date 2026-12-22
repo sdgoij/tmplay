@@ -283,11 +283,10 @@ jobs:
       - name: Run the release suite, ignored cases included
         run: just test-long
 
-  # The pure-Rust backend (ADR 0014) with no FFmpeg tools, prefix or C codec
-  # build. The job runs on every push, pull request and tag beside the FFmpeg
-  # gate, and installs only what GPUI and cpal need to link a Rust binary. It
-  # must never fetch a prefix or install nasm, meson or ninja: its point is that
-  # a clean Rust checkout builds and tests tmplay with ordinary Rust tools.
+  # The pure-Rust media backend (ADR 0014) with no FFmpeg tools, prefix or
+  # media C build. ADR 018's TLS ring may use the host C compiler/assembler;
+  # the job still never fetches a prefix or installs nasm, meson or ninja for
+  # the media backend.
   pure:
     name: Pure Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -301,7 +300,8 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show
       # `cpal` links ALSA and GPUI links fontconfig, X11 and Wayland. The
-      # FFmpeg toolchain (nasm, yasm, meson, ninja) is deliberately absent.
+      # FFmpeg/media toolchain (nasm, yasm, meson, ninja) is deliberately
+      # absent; ring TLS uses the host C compiler where required.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -568,9 +568,10 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The same archive from the pure-Rust backend: no FFmpeg fetch, tools or
-  # licence files, and a `...-pure` name so it sits beside the FFmpeg archive in
-  # the release. It waits for both test suites and the pure gate like `archive`.
+  # The same archive from the pure-Rust media backend: no FFmpeg fetch, media
+  # tools or FFmpeg licence files, and a `...-pure` name so it sits beside the
+  # FFmpeg archive in the release. TLS ring may use the host C toolchain. It
+  # waits for both test suites and the pure gate like `archive`.
   archive_pure:
     name: Pure archive (${{ matrix.os }})
     needs: [preflight, gate, long, pure]
@@ -601,8 +602,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup show
-      # The pure archive links no FFmpeg: only cpal's ALSA and GPUI's X11,
-      # Wayland and font packages are needed on Linux.
+      # The pure archive links no FFmpeg/media C build: cpal's ALSA and GPUI's
+      # X11, Wayland and font packages are needed on Linux; ring TLS may use
+      # the host C compiler.
       - name: Install the Linux build dependencies
         if: runner.os == 'Linux'
         run: |

@@ -2,11 +2,12 @@
 
 tmplay itself is MIT OR Apache-2.0; see `LICENSE.md`.
 
-This archive is a pure-Rust build (`--no-default-features --features pure-rust`,
-ADR 014). It links no FFmpeg, no dav1d and no third-party C library: the
-executable is decoded and resampled entirely by Rust crates. On macOS the
-executable still loads Apple's system frameworks, which Apple does not provide
-as static libraries.
+This archive is a pure-Rust media build (`--no-default-features --features
+pure-rust`, ADR 014). It links no FFmpeg, no dav1d and no FFmpeg/media C build:
+the executable is decoded and resampled by Rust crates. ADR 018's HTTP/TLS
+transport uses `ring`, which carries small C/assembly crypto cores and may
+require a host C compiler or assembler. On macOS the executable still loads
+Apple's system frameworks, which Apple does not provide as static libraries.
 
 ## Media crates
 
@@ -28,10 +29,16 @@ The backend depends on these crates, pinned in the workspace's `Cargo.lock`:
 | `oxideav-core` | codec types used by `oxideav-ac3` | MIT |
 | `lofty` | embedded cover and tag reading | MIT OR Apache-2.0 |
 | `image` | embedded JPEG/PNG cover decoding | MIT OR Apache-2.0 |
+| `url` | media location and playlist URI resolution | MIT OR Apache-2.0 |
+| `ureq` | blocking HTTP transport | MIT OR Apache-2.0 |
+| `rustls` | TLS client configuration | Apache-2.0 OR ISC OR MIT |
+| `ring` | rustls cryptography provider | ISC |
+| `webpki-roots` | TLS trust anchors | CDLA-Permissive-2.0 |
 
 Symphonia is MPL-2.0; the corresponding source for the pinned version is
 available from <https://crates.io/crates/symphonia> and
 <https://github.com/pdeljanov/Symphonia>. The remaining crates are under
 permissive licences listed above; their source is available from crates.io at
 the versions in `Cargo.lock`. The workspace's `deny.toml` policy checks the
-full dependency graph's licences and advisories on every change.
+full dependency graph's licences and advisories on every change. The TLS
+dependencies are included because the pure archive also supports remote media.

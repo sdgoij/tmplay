@@ -401,6 +401,7 @@ fn sample_duration(samples: usize) -> Duration {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::atomic::Ordering;
 
     use frame::Size;
@@ -411,7 +412,7 @@ mod tests {
     const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/fixtures/av/av.mp4");
 
     fn open() -> Media {
-        let mut media = Media::open(FIXTURE).expect("the fixture opens");
+        let mut media = Media::open(Path::new(FIXTURE)).expect("the fixture opens");
         media.start(Size::new(80, 45), true).expect("the decode thread starts");
         media
     }

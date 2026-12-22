@@ -7,16 +7,15 @@
 //! E-AC-3 adaptive hybrid transform) and downmixes it to stereo,
 //! `yuv`/`pic-scale` convert and resize pictures, and `rubato` resamples audio
 //! to the device rate. Container metadata that Symphonia drops (Matroska
-//! colour, MP4 rotation) is read directly. No C toolchain or FFmpeg library is
-//! involved.
+//! colour, MP4 rotation) is read directly. No FFmpeg/media C build is involved;
+//! ADR 018's TLS ring may use the host C compiler or assembler.
 
 mod audio;
 mod metadata;
 mod mkv;
 mod video;
 
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread;
@@ -27,35 +26,120 @@ use symphonia::core::codecs::video::well_known::CODEC_ID_VP9;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackFlags};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource as SymphoniaMediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
+
+use io as media_io;
+use media_io::Location;
 
 use crate::error::MediaError;
 use crate::media::{
     AudioInfo, Command, Engine, Flushed, MediaInfo, Opened, Queued, Queues, SEND_POLL, Step, VideoInfo, send_queued,
 };
 use crate::rate::FrameRate;
-use crate::types::{AudioChunk, VideoFrame};
+use crate::types::{AudioChunk, IoSource, VideoFrame};
 
 use audio::AudioTrack;
 use video::{VideoTiming, VideoTrack};
 
-pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
-    let mut format = open_format(path)?;
+pub(crate) struct SymphoniaSource(pub(crate) IoSource);
+
+impl Read for SymphoniaSource {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Seek for SymphoniaSource {
+    fn seek(&mut self, whence: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(whence)
+    }
+}
+
+impl SymphoniaMediaSource for SymphoniaSource {
+    fn is_seekable(&self) -> bool {
+        self.0.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.0.byte_len()
+    }
+}
+
+fn reopen_handle(source: &Option<IoSource>) -> Option<IoSource> {
+    source.as_ref().and_then(|source| source.reopen())
+}
+
+fn open_reopened_format(source: &Option<IoSource>, location: &Location) -> Result<Box<dyn FormatReader>, MediaError> {
+    let Some(source) = reopen_handle(source) else {
+        return Err(MediaError::open(location, "the media source cannot be reopened"));
+    };
+    open_format(source, location)
+}
+
+pub(crate) fn open(location: &Location) -> Result<Opened, MediaError> {
+    let source = media_io::open(location).map_err(|error| MediaError::open(location, error))?;
+    open_source(location, source)
+}
+
+pub(crate) fn open_with_cache_bytes(location: &Location, cache_bytes: u64) -> Result<Opened, MediaError> {
+    let source =
+        media_io::open_with_cache_bytes(location, cache_bytes).map_err(|error| MediaError::open(location, error))?;
+    open_source(location, source)
+}
+
+fn open_source(location: &Location, source: IoSource) -> Result<Opened, MediaError> {
+    if source.content_hint() == Some("ts") {
+        return Err(MediaError::codec_unavailable("mpeg-ts"));
+    }
+    let stats = source.stats_handle();
+    let reopen_source = source.reopen();
+    let mut format = open_format(source, location)?;
     let tracks = format.tracks().to_vec();
     let video_choice = video_track(&tracks);
     let audio_choice = audio_track(&tracks);
     if video_choice.is_none() && audio_choice.is_none() {
-        return Err(MediaError::no_stream(path));
+        return Err(MediaError::no_stream(location));
     }
 
     let video = match &video_choice {
         Some((id, params, time_base)) => {
-            let probe = probe_video(format.as_mut(), *id, *time_base)?;
-            let rotation = metadata::mp4_rotation(path, *id);
-            let hdr = metadata::hdr(metadata::mkv_colour(path, *id));
-            let timeline = metadata::mp4_timeline(path, *id);
+            let timeline = match reopen_handle(&reopen_source) {
+                Some(source) => metadata::mp4_timeline(source, *id),
+                None => None,
+            };
+            let timeline_rate = timeline.as_ref().and_then(metadata::Mp4Timeline::average_rate);
+            let probe = if timeline_rate.is_some() && params.codec != CODEC_ID_VP9 {
+                // VideoTrack already prefers the MP4 timeline's average rate.
+                // Avoid reading the first packet solely to rediscover it; this
+                // keeps a remote moov-at-tail probe bounded.
+                format
+                    .as_mut()
+                    .seek(
+                        SeekMode::Accurate,
+                        SeekTo::Time {
+                            time: Time::ZERO,
+                            track_id: None,
+                        },
+                    )
+                    .map_err(MediaError::seek)?;
+                VideoProbe {
+                    rate: timeline_rate,
+                    first_packet: Vec::new(),
+                }
+            } else {
+                probe_video(format.as_mut(), *id, *time_base)?
+            };
+            let rotation = match reopen_handle(&reopen_source) {
+                Some(source) => metadata::mp4_rotation(source, *id),
+                None => frame::Rotation::None,
+            };
+            let colour = match reopen_handle(&reopen_source) {
+                Some(source) => metadata::mkv_colour(source, *id),
+                None => None,
+            };
+            let hdr = metadata::hdr(colour);
             let vp9_bit_depth = if params.codec == CODEC_ID_VP9 {
                 vp9_header_bit_depth(&probe.first_packet)
             } else {
@@ -88,8 +172,11 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
     };
     // Only an audio-only file can show the artwork; a real video has its own
     // picture and does not need a second pass over the file.
-    let cover = if video.is_none() {
-        crate::cover::load_lofty(path)
+    let cover = if crate::cover::should_probe(location, video.is_some()) {
+        match reopen_handle(&reopen_source) {
+            Some(source) => crate::cover::load_lofty(source),
+            None => None,
+        }
     } else {
         None
     };
@@ -123,7 +210,8 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
 
     Ok(Opened {
         engine: Box::new(PureEngine {
-            path: path.to_path_buf(),
+            location: location.clone(),
+            reopen_source,
             format,
             video,
             audio,
@@ -132,25 +220,19 @@ pub(crate) fn open(path: &Path) -> Result<Opened, MediaError> {
         }),
         info,
         cover,
+        stats,
     })
 }
 
-fn open_format(path: &Path) -> Result<Box<dyn FormatReader>, MediaError> {
-    let file = File::open(path).map_err(|error| MediaError::Open {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
+fn open_format(source: IoSource, location: &Location) -> Result<Box<dyn FormatReader>, MediaError> {
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+    if let Some(extension) = source.content_hint() {
         hint.with_extension(extension);
     }
+    let source = MediaSourceStream::new(Box::new(SymphoniaSource(source)), Default::default());
     symphonia::default::get_probe()
         .probe(&hint, source, FormatOptions::default(), MetadataOptions::default())
-        .map_err(|error| MediaError::Open {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        })
+        .map_err(|error| MediaError::open(location, error))
 }
 
 fn container_duration(format: &dyn FormatReader) -> Option<Duration> {
@@ -260,7 +342,8 @@ fn vp9_header_bit_depth(packet: &[u8]) -> Option<u8> {
 }
 
 struct PureEngine {
-    path: PathBuf,
+    location: Location,
+    reopen_source: Option<IoSource>,
     format: Box<dyn FormatReader>,
     video: Option<VideoTrack>,
     audio: Option<AudioTrack>,
@@ -403,6 +486,10 @@ impl Engine for PureEngine {
 }
 
 impl PureEngine {
+    fn reopen_format(&self) -> Result<Box<dyn FormatReader>, MediaError> {
+        open_reopened_format(&self.reopen_source, &self.location)
+    }
+
     fn route(&mut self, packet: &symphonia::core::packet::Packet, queue: &mut Queues) -> Result<(), MediaError> {
         if let Some(video) = &mut self.video
             && packet.track_id == video.track_id
@@ -422,8 +509,9 @@ impl PureEngine {
         if short_name == "isomp4" {
             // Symphonia's isomp4 reader drops its pending mdat atom when it reaches
             // EOF, so a later seek needs a fresh reader to read samples again.
-            if self.at_eof {
-                self.format = open_format(&self.path)?;
+            let reopened = self.at_eof;
+            if reopened {
+                self.format = self.reopen_format()?;
                 self.at_eof = false;
             }
             // Symphonia's seek iterates stts decode timestamps and ignores stss,
@@ -439,32 +527,35 @@ impl PureEngine {
                 self.format
                     .seek(SeekMode::Accurate, SeekTo::Timestamp { ts, track_id })
                     .map_err(MediaError::seek)?;
-            } else {
-                let time = Time::try_from_nanos_u128(u128::from(position_nanos)).unwrap_or(Time::MAX);
-                self.format
-                    .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })
-                    .map_err(MediaError::seek)?;
+            } else if !reopened {
+                // Fragmented MP4 has no regular stts sample table. A fresh reader
+                // plus the presentation floor is the reliable seek path; asking
+                // Symphonia to seek before it has read a fragment can reach EOF.
+                self.format = self.reopen_format()?;
+                self.at_eof = false;
             }
         } else if short_name == "matroska" {
             // Symphonia's Matroska seeker miscomputes cue timestamps after the
             // first cluster; the cue index picks a cluster and a virtual stream
             // reopens a fresh reader there.
             let opened = self.video.as_ref().and_then(|video| {
-                let index = mkv::mkv_seek_index(&self.path, video.track_id)?;
+                let index_source = reopen_handle(&self.reopen_source)?;
+                let index = mkv::mkv_seek_index(index_source, video.track_id)?;
                 let keyframe = index.target_at_or_before(position_nanos)?;
-                mkv::open_mkv_at_cluster(&self.path, keyframe.cluster_offset).ok()
+                let cluster_source = reopen_handle(&self.reopen_source)?;
+                mkv::open_mkv_at_cluster(cluster_source, &self.location, keyframe.cluster_offset).ok()
             });
             if let Some(opened) = opened {
                 self.format = opened.reader;
             } else {
                 // No cue index or an unreadable cluster: restart from the
                 // beginning and let the presentation floor drop earlier frames.
-                self.format = open_format(&self.path)?;
+                self.format = self.reopen_format()?;
             }
             self.at_eof = false;
         } else {
             if self.at_eof {
-                self.format = open_format(&self.path)?;
+                self.format = self.reopen_format()?;
                 self.at_eof = false;
             }
             let time = Time::try_from_nanos_u128(u128::from(position_nanos)).unwrap_or(Time::MAX);
@@ -527,5 +618,60 @@ impl PureEngine {
             Flushed::Closed => Ok(Step::Stop),
             Flushed::Command(command) => self.handle(command, queue),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct NoReopen(Cursor<Vec<u8>>);
+
+    impl std::io::Read for NoReopen {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.0, buffer)
+        }
+    }
+
+    impl std::io::Seek for NoReopen {
+        fn seek(&mut self, whence: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.0, whence)
+        }
+    }
+
+    impl media_io::MediaSource for NoReopen {
+        fn byte_len(&self) -> Option<u64> {
+            Some(0)
+        }
+
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn stats(&self) -> media_io::IoStats {
+            media_io::IoStats::default()
+        }
+
+        fn reopen(&self) -> Option<IoSource> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_missing_reopen_handle_is_an_open_error() {
+        let source: IoSource = Box::new(NoReopen(Cursor::new(Vec::new())));
+        let reopen_source = source.reopen();
+        let location = Location::from_path(std::path::Path::new("clip.mp4"));
+        let error = match open_reopened_format(&reopen_source, &location) {
+            Ok(_) => panic!("a missing reopen handle must not open a reader"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, MediaError::Open { location: reported, .. } if reported == &location),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("cannot be reopened"));
     }
 }

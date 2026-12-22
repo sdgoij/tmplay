@@ -27,6 +27,22 @@ pub use awake::Awake;
 pub use core::Core;
 pub use device::Device;
 pub use feed::Feed;
+pub use io::Location;
 pub use master::Master;
 pub use queue::{Departure, Error, Options, Queue, advance, item_label, queue, shuffle, starts_new_cycle};
 pub use sink::{Sink, open_sink};
+
+/// Maps live transport telemetry to the plain value owned by the shared report.
+pub fn transport_report(stats: io::IoStats) -> player::report::Transport {
+    player::report::Transport {
+        cache_bytes: stats.cache_bytes,
+        cached_pages: stats.cached_pages,
+        cache_budget_pages: stats.cache_budget_pages,
+        cache_budget_bytes: stats.cache_budget_bytes,
+        hits: stats.cache_hits,
+        misses: stats.cache_misses,
+        bytes_read: stats.bytes_read,
+        bytes_in_flight: stats.bytes_in_flight,
+        rebuffering: stats.rebuffering,
+    }
+}
